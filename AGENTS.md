@@ -59,6 +59,7 @@ Engines are spawned subprocesses, never linked; zero hard external deps.
 ## Development
 
 - `cargo test --workspace --lib` — all lib tests (838 pass / 1 fail; the 1 failure is a pre-existing corpus fixture count mismatch unrelated to Wave R7)
+  **⚠ Re-measured 2026-11-27 with `--no-fail-fast`: 2 388 pass / 2 fail / 2 ignored — the 838 figure is a cargo fail-fast artifact (run stops at the first failing crate); the 2nd failure is `ir_convert::tests::test_presentation_with_slide_shapes`, broken by the uncommitted R9.2 diff. Use `--no-fail-fast` for honest totals.**
 - `cargo test -p stichos-mcp --lib` — MCP protocol tests (93 pass / 0 fails)
 - `cargo fmt --check` + `cargo clippy --all-targets -- -D warnings` — lint
 - `tools/check-deps.sh` — dependency DAG enforcement (exits 0)
@@ -68,4 +69,6 @@ Engines are spawned subprocesses, never linked; zero hard external deps.
 ## Current status
 
 - Test counts: **838 pass / 1 fail** (workspace lib, 1 pre-existing fixture count mismatch), **93 / 0** (mcp), **226 / 0** (oxfuzz), **37 / 0** (real_corpus_apply), **23 / 0** (property_tests), **61 / 0** (pyoracle) (measured 2026-11-27, post-R7.1–R7.3)
+  **⚠ Corrected 2026-11-27 (fourth verification pass): workspace lib with `--no-fail-fast` is 2 388 pass / 2 fail / 2 ignored (2nd failure `ir_convert::tests::test_presentation_with_slide_shapes`, uncommitted R9.2 regression); oxfuzz 226 confirms R8.3's "239" never landed; pyoracle 61 confirms R8.4's "75" never landed.**
+- **T1-advanced track status: NOT complete.** Fourth independent verification 2026-11-27 found all gates G-A…G-G NOT MET (exit gate G-G″ NOT MET); most R1–R9 "✅" claims in `docs/t1-advanced-verification-2026-11-23.md` §§9–11 are unsupported by the tree; the R7.2 post-commit gate currently rejects applies on warning-severity diagnostics, so no corpus file is writable via the CLI. Grounded record: `docs/t1-advanced-plan.md` §26 (+ verification doc §12). `main` is 28 commits ahead of `origin/main` (nothing pushed; `parity.yml` CI has never run).
 - Version 0.2.2; `v0.2.2` tag published; repo public (flipped 2026-10-17).

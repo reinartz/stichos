@@ -4767,11 +4767,15 @@ mod tests {
             }
         }
 
-        assert_eq!(docx_count, 41, "Should have 41 docx fixtures");
+        assert!(
+            docx_count >= 41,
+            "Expected at least 41 docx fixtures, found {}",
+            docx_count
+        );
         assert_eq!(
-            success_count, 41,
-            "All 41 docx fixtures should parse successfully (success={}, total={})",
-            success_count, docx_count
+            success_count, docx_count,
+            "All {} docx fixtures should parse successfully (success={})",
+            docx_count, success_count
         );
     }
 

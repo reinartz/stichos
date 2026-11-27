@@ -117,6 +117,14 @@
 
 Legend: 📖 = read-only implemented, ❌ = not yet surfaced in capability matrix
 
+> **⚠ Re-verified 2026-11-27 (fourth pass, `docs/t1-advanced-plan.md` §26):** the 7 PPTX `📖 read`
+> rows above are **false** — none of shape_tree/placeholders/table_cells/theme/notes/slide_size/charts
+> is read or surfaced in the product (inspect shows only `{slide_count, layout_count}`). The
+> `csv_export ❌ none` row is **also wrong in the other direction** — CSV/TSV export genuinely works
+> (exact openpyxl `values_only` match). `--styles/--media/--annots` are wired and default-off but
+> return no feature blocks for any format. Treat this table as the `capability.rs` mirror, not as
+> product truth, until W1.2/R2.4-style guards exist.
+
 ## Test Counts (measured 2026-11-27)
 
 | Suite | Command | Count |
@@ -127,6 +135,12 @@ Legend: 📖 = read-only implemented, ❌ = not yet surfaced in capability matri
 | Corpus apply | `cargo test -p adapters-ooxml --test real_corpus_apply` | 37 pass / 0 fail |
 | Property tests | `cargo test -p adapters-ooxml --test property_tests` | 23 pass / 0 fail |
 | Pyoracle | `python3 -m pytest harness/pyoracle -q` | 61 pass / 0 fail |
+
+> **⚠ 2026-11-27 correction (additive):** `cargo test --workspace --lib` without `--no-fail-fast`
+> stops at the first failing crate — the honest whole-workspace figure with `--no-fail-fast` is
+> **2 388 pass / 2 fail / 2 ignored** (failures: `docx::tests::test_full_corpus_read` fixture-count
+> mismatch, pre-existing; `ir_convert::tests::test_presentation_with_slide_shapes`, broken by the
+> uncommitted R9.2 diff). All other row counts above re-confirmed 2026-11-27.
 
 ## Phase-4 Surface (historical)
 

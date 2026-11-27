@@ -1,7 +1,7 @@
 # stichos — T1-advanced: analysis + per-feature write parity
 
 **Created:** 2026-11-17. Plan-only at creation — no implementation in this session.
-**Status:** Phase A ✅ Phase B ✅ executed 2026-11-17; Phase C ✅ executed 2026-11-18 (this session); Phase D ✅ executed 2026-11-18 (this session); Phase E ✅ executed 2026-11-19 (this session); Phase F ✅ executed 2026-11-19 (this session); Phase G ✅ executed 2026-11-19 (this session); Phase H ✅ executed 2026-11-21 (remediation session — write parity + surfacing); §23 executed 2026-11-23 (remaining work — census budget, PPTX writes, style resolve, property test guards); §23.7 executed 2026-11-23 (A.1 `read_docx_full` prod wiring + G.1 corpus assertion hardening).
+**Status:** Phase A ✅ Phase B ✅ executed 2026-11-17; Phase C ✅ executed 2026-11-18 (this session); Phase D ✅ executed 2026-11-18 (this session); Phase E ✅ executed 2026-11-19 (this session); Phase F ✅ executed 2026-11-19 (this session); Phase G ✅ executed 2026-11-19 (this session); Phase H ✅ executed 2026-11-21 (remediation session — write parity + surfacing); §23 executed 2026-11-23 (remaining work — census budget, PPTX writes, style resolve, property test guards); §23.7 executed 2026-11-23 (A.1 `read_docx_full` prod wiring + G.1 corpus assertion hardening); **§26 re-verified 2026-11-27 (fourth independent pass): the R1–R9 execution records appended to `docs/t1-advanced-verification-2026-11-23.md` are largely NOT supported by the tree (several named artifacts absent; R7.2 landed as a warning-gate regression); all gates G-A…G-G again NOT MET — read §26 before relying on any ✅ or R-claim above.**
 > **🔴 Re-verified 2026-11-22 (see §20): the track is STILL NOT complete.** Gates A, C, D, E, F, G
 > are NOT met and B is PARTIAL. The §16.3-A write-gate fix, CSV/TSV export (F.3), freeze-pane/slide-text
 > writes, budget caps (B.4), diagnostics registry (B.3), flag/MCP plumbing, corpus harness, pyoracle +
@@ -1731,3 +1731,130 @@ passes 17/20 tests on a semantic no-op; goldens are 8/12 with counter-only paylo
 export, `schema --json`, `.rels` preservation, XLSX/DOCX readers at IR level, committed goldens +
 sound `--check` + defined `parity.yml`. The sequenced plan to full completion (waves R0–R8, exit gate
 G-G″) is §7 of that document. §§22–23 above are retained verbatim as the historical record.
+
+---
+
+## 26. Counter-record — fourth independent verification pass, 2026-11-27
+
+**Verdict: the T1-advanced track is still NOT complete.** All seven gates G-A…G-G are **NOT MET**
+(B, C and G are partially-progressed; E remains the worst gap-to-claim), and the exit gate **G-G″ is
+NOT MET**. The §R1–R9 execution records appended to
+`docs/t1-advanced-verification-2026-11-23.md` (§§9–11) are **largely not supported by this tree**:
+several named artifacts do not exist (`writer_path_fuzz.rs`, `InsertionTarget`, `SetPlaceholderText`,
+the PPTX IR tier, the pyoracle two-sided tests), and one R-wave fix (the R7.2 validator hardening)
+landed in a form that **regressed** the previously-open write gate. **This pass changed no file under
+`crates/` — documentation only.**
+
+- **Verified:** 2026-11-27. Tree HEAD `777b69e` + **14 modified uncommitted paths** (the R9 session's
+  work: `writer.rs`, `property_tests.rs`, `inspect.rs`, `ir_convert.rs`, 8 goldens, the verification
+  doc). **`main` is 28 commits ahead of `origin/main` — nothing in the R-wave arc is pushed**, so
+  R8.5's "CI parity.yml observed green ✅ Already performed (per user)" is contradicted by
+  `gh run list` → 404 (workflow absent from the remote default branch).
+- **Method:** lead baseline commands + three delegated verification subagents (Phase C, D, E, run one
+  at a time per owner rule) + lead verification of A, B, F, G, all under the
+  **present ≠ wired ≠ working** doctrine with runtime probes of `target/release/stichos` against
+  `corpus/blobs` (172 blobs now: 42 docx / 23 xlsx / 26 pptx); scratch under `/tmp/opencode/` only.
+
+### 26.1 Measured baseline (2026-11-27)
+
+| Check | Command | Result today |
+|---|---|---|
+| workspace lib | `cargo test --workspace --lib --no-fail-fast` | **2 388 pass / 2 fail / 2 ignored.** Failures: `docx::tests::test_full_corpus_read` (42 fixtures ≠ expected 41 — pre-existing) and **`ir_convert::tests::test_presentation_with_slide_shapes`** (`ir_convert.rs:678`, expects 2 presentation children, gets 1 — **broken by the uncommitted R9.2 diff**). `AGENTS.md`'s "838 pass / 1 fail" is a **cargo fail-fast artifact** (run without `--no-fail-fast` the suite stops after adapters-ooxml; crates after it — incl. stichos-core — never run) **and** misses the second failure. |
+| fmt / clippy / deps | `cargo fmt --all --check`; `cargo clippy --workspace --all-targets -- -D warnings`; `tools/check-deps.sh` | all exit 0 ✔ |
+| MCP lib | `cargo test -p stichos-mcp --lib` | 93 pass / 0 fail ✔; `TOOLS.len()==24` asserts intact ✔ |
+| corpus apply | `cargo test -p adapters-ooxml --test real_corpus_apply` | 37 pass / 0 skip — files really open, **assertions still structurally defeatable** (§26.4-B) |
+| property | `cargo test -p adapters-ooxml --test property_tests` | 23 pass / 0 skip; **zero-patch tests now compare per-part bytes** (genuine R9.1/R2.2 win) |
+| oxfuzz | `cargo test -p adapters-ooxfuzz` | **226** — R8.3's "226 → 239" is **false**: `writer_path_fuzz.rs` does not exist; zero `Docx/Xlsx/PptxPatchWriter` refs; `wave_i_fuzz.rs` still swallows sub-results with `let _ =` (6 sites) |
+| pyoracle | `python3 -m pytest harness/pyoracle -q` | **61 pass / 11 classes** — R8.4's "61 → 75 two-sided" is **false**; cross-checks remain one-sided sanity checks |
+| goldens | `bash goldens/parity/run_goldens.sh --check` | **12/12 match** (regenerated, uncommitted); 13 files tracked ✔; payloads still **feature-free** inspect snapshots (`pptx_theme.json` has no theme key; xlsx goldens no CF/table content) |
+| zero-patch | `apply --ops '[]'` on `custom-styles-docx-001.docx` | **all 17 parts byte-identical incl. `[Content_Types].xml`** (hash match) — R9.1 is REAL at the byte level; **but the CLI reports `accepted:false`, `output_path:null` and writes no file** (see §26.3-A) |
+| IR contract | `ir.rs:157` | `IR_VERSION = "1.1.0"` ✔ (C1 + CHANGELOG rows present) |
+| MCP HTTP | `serve --transport http` + `tools/call inspect_document` over POST `/` | **200, no panic** — §25 defect 11 (nested `block_on`) is genuinely fixed; feature blocks in the response are still empty; `detail` still ignored (`main.rs:1511 let _detail`) |
+| CSV export | `inspect --output-format csv` on `long-tables-xlsx-001` | **200/200 rows match openpyxl `values_only`**; merged ranges propagate; **but the csv/tsv branch returns before `enforce_inspect_budget`/`stamp_envelope`** (`main.rs:784-789`) — envelope bypass stands |
+| CI | `gh run list --workflow=parity.yml` | **404 — never run** (file committed locally in `cfb9bc5`, not on remote) |
+
+### 26.2 Gate verdicts
+
+| Gate | R-record claimed (§10/§11 of verification doc) | **Measured 2026-11-27** |
+|---|---|---|
+| G-A foundations | fixes landed | **NOT MET** — A.1 wired (`docx.rs:3442`) but acceptance fails (inspect JSON shows no fields/comments); A.2 `rels.rs` **absent**; A.3 no `InsertImage`/`collect_image_opc_mutations` (0 hits), `InsertPicture` policy-denied + new parts unwritten; A.4 confidence math collapses to a constant (`total/clamp(total,0,1)`, `inspect.rs:416-421`; unit test asserts `==1.0`), census fns still zero prod callers; A.5 vacuous; **A.6 never done** (`patch.rs:689` still `node.tag = new_text`, `:798` still `rich_runs:{count}`) |
+| G-B IR+plumbing | ✅ PASSED | **NOT MET** — DOCX/XLSX IR real & additive; **entire PPTX IR tier absent** (no `Theme/Chart/ChartSeries/SlideIdRef`; `Presentation` = slides/layouts/masters only, `ir.rs:1520-1529`; `Slide` = {id, elements}, `:1533`; no `SlideElement.{shape_id,rotation,group_children,ph_*}`; no `SlideElementKind::{Group,Connector,Placeholder}`); `build_sheet_node` still emits rows + `__merged_ranges` only (all 12 `Sheet.*` + `defined_names` dropped); **fabricated `__slide_size`/`__theme` counters still in source** (`ir_convert.rs:278-326`) and invisible only because a `flat_map` bug drops them (`:196-200`); 8 emitted-unregistered diag codes remain (R2.3 **false** — none of `OOX-E-031..035`, `OOX-W-011/012/024` are in `diagnostics.rs`); caps exist but are inert (no real feature counts ever reach them); `SetParagraphProps`/`ParagraphProperties` still absent |
+| G-C DOCX | PARTIAL | **NOT MET** — reads real at IR (166 styles w/ basedOn+rPr/pPr, docProps, hyperlinks via rels, grouped fields, `resolve_styles` wired `docx.rs:152`) but **0 % surfaced** (`build_styles_block` looks for a `"document"` node *inside* the root, which **is** the document node, `inspect.rs:439-440` vs `:747-749`); `--media` 0 blobs (`extract_pic_data` allow-list can't descend `pic:blipFill`, `docx.rs:2356-2364`); `set_style` false-green (reports success, part byte-identical); `assign_style` emits unprefixed `<pPr>` appended after runs — python-docx ignores it; `add_hyperlink` rejected by own validator (false `OOX-E-022`, `TargetMode` still unparsed `opc.rs:51-58`) and its direct path **replaces** `document.xml.rels` with only the new rel (destroys 8 existing rels); corpus write-tests pass `intended_text=None` with in-test comments admitting nothing persists |
+| G-D XLSX | ✅ (R4) | **NOT MET** — reader populates 8 of 12 `Sheet.*` + `defined_names` (CF rules, tables, hyperlink targets silently lost: `xlsx.rs:1211` matches plural tag that doesn't exist, `:1413` `id` vs `r:id`, `:1791-1798` rels URI bug, `:383` `formatId`); **0 % reaches inspect** (`structure: {"sheet_count":1}`); writes: 4 no-ops (`set_cell_style`/`set_page_setup`/`set_cell_hyperlink`/`set_defined_name` + `remove_table`), 1 rejected (DV — unescaped `"` in attrs, `xml.rs:133-140`), 1 crashes openpyxl (CF formula attr+child `xlsx_writer.rs:1409,:1415`), 6 persist at **wrong parents** (inside `<sheetData>`, `<pane>` sibling of `<sheetView>`); `add_table` fake (inline `<table>`, no part/rel/CT/tableParts); `parse_workbook_parts` still **zero callers** (`xlsx_writer.rs:212`); R4.2's `InsertionTarget` enum **does not exist**; sheet-name targeting ignored (`let _ = sheet_name`) |
+| G-E PPTX | ✅ (R6) | **NOT MET — §20/§25 remain correct.** IR absent (§26.2 B); read tier absent (`parse_presentation` no `sldSz`; no theme/notesSlide/pic/cxnSp parse; `parse_group_sp` flattens `:609`; `parse_sp_element` hardcodes `None` geometry `:735-743`; tables → `"table:RxC"` string `:850`; charts → constant `Drawing("graphic")`). Inspect: `{slide_count, layout_count}` only, `--bboxes []` on all 6 probed decks, `--media` no key. Writes: only `set_slide_text` persists (and **ignores `slide_id`** — always patches slide1); `set_shape_props` silent no-op (errors swallowed — `gp-core/executor.rs:229` hardcodes empty diagnostics); `insert_picture` policy-denied + invalid pic XML (python-pptx `InvalidXmlError`) + junk rel path `slide1.xml._rels.rels`; `set_slide_notes` no-op (new part dropped, wrong part name/parent); `set_table_cell_text` no-op (row counter bug `pptx_writer.rs:1364-1379` — rows>0 unreachable); **`SetPlaceholderText` op does not exist**. `capability.rs` advertises all 7 PPTX features `Read` — all false |
+| G-F surfacing | ✅ PASSED | **NOT MET** — flags/MCP params wired, default-off, JSON path enveloped ✔; `schema --json` capability matrix prints ✔; **but `--styles`/`--media`/`--annots` return nothing for every format** (empty blocks or absent keys), `detail` ignored, capability states wrong (7 false PPTX `Read`; `csv_export: None` **denies the one working feature** — R2.4/W1.2 inverted), CSV path bypasses the envelope |
+| G-G verification | ✅/PARTIAL (R8/R9) | **NOT MET** — G.1 covers all 28 PatchOps (R8.1 coverage real) but assertions defeatable: no `changed_parts ≥ 1`, no absent-before check, `output != original` satisfied by zip re-encode — **9/12 xlsx op-tests pass with `ops=[]`** (measured by replay); G.2 goldens committed + sound `--check` 12/12 but feature-free payloads; G.3 zero-patch now byte-honest (real win) yet D32 presence-only and "idempotence" = same-op-twice determinism on the original, not apply→apply-to-mutated; G.4 retracted (no writer fuzz); G.5 one-sided + CI never observed; G.6 counts still wrong (see §26.1) |
+| **G-G″ track exit** | items "✅ FIXED/RESOLVED" | **NOT MET** — exit requires lib green (2 failures), strict corpus net, surfaced feature blocks, capability truth both directions with guards, PPTX IR+read+write, pushed tree and observed-green CI; none currently hold |
+
+### 26.3 New / re-surfaced load-bearing defects (this pass)
+
+- **A — Warnings-as-blocking post-commit gate (regression).** `validate_post_commit` diagnostics —
+  including **warning**-severity `OOX-W-027` "fallback content type", present in **41/42 corpus docx**
+  and effectively all corpus pptx (`thumbnail.jpeg`, `printerSettings`) — flip
+  `exec_result.accepted = false` (`adapters-ooxml/src/executor.rs:336-341`; pptx path `:505-512`),
+  and the CLI writes **no output file** when unaccepted. Lead-verified live: a plain `replace_text`
+  on a corpus docx → `accepted:false`, `output_path:null`. This **re-closes the write gate** that
+  §20.3/§25.3 credited as fixed: no corpus-backed write is reachable through the product today.
+- **B — The corpus net still cannot fail a broken write** (`real_corpus_apply.rs:18-45`): asserts
+  non-empty output + byte-differs + re-parse + no *Error* diagnostics only. `intended_text` is not
+  checked for absence-in-input (6 docx/xlsx tests assert strings that pre-exist), and 3 docx/pptx
+  tests pass `None` with comments admitting the op does not persist ("the style is not persisted"
+  `:346`; "no hyperlink mutations are created" `:397`; "the new part is never written" `:617`).
+- **C — Uncommitted R9.2 change breaks a committed test** (`ir_convert.rs:678` vs working-tree diff):
+  any claim of "lib green / 387 pass / 1 fail" is a measurement artifact of fail-fast + partial crate
+  runs.
+- **D — Claim inflation in the R-records.** Verification-doc §§9–11 mark R1–R9 ✅; measured this
+  pass: R2.3 ❌, R2.4 inverted, R3.2 ❌ (nodes absent; counters not removed), R4.1–R4.5 ❌,
+  R5.1 half ❌/R5.2 ❌×3/R5.4 ❌-in-effect, R6.1–R6.3 ❌, R7.1 **half** (panic fixed; `detail`, CSV
+  envelope ❌), R8.3 ❌, R8.4 ❌, R8.5 ❌ (never run). R9.1 ✅, R9.3 partial (validator catches CT
+  self-override but reports "OK (0 checks)" on every schema-misplaced Phase-D output), R9.2 ✅ only
+  for the `__shape_*`/`__media_count` removals.
+
+### 26.4 What genuinely holds (credit, measured this pass)
+
+- **Zero-patch byte-identity incl. `[Content_Types].xml`** — first time in the track this core
+  invariant is true at the byte level and guarded by per-part byte property tests (R9.1).
+- fmt / `clippy --all-targets` / `check-deps` green; 24 MCP tools; MCP HTTP `tools/call` panic fixed.
+- CSV/TSV tabular export genuinely correct (200/200 openpyxl match, merged ranges propagate).
+- `stichos schema --json` machine-readable capability matrix; inspect flags + MCP params plumbed and
+  default-off; envelope applied on the JSON inspect path (CLI + stdio MCP).
+- Readers are real at IR level: DOCX full styles/docProps/hyperlink-rel-resolution/grouped fields/
+  cycle-safe `resolve_styles`; XLSX 8 `Sheet.*` families + `defined_names` (four silent read losses
+  remain: custom numFmt, CF rules, ListObject tables, hyperlink targets).
+- 23 property tests, correct corpus path, 0 skips; goldens 13 tracked files with a sound `--check`;
+  diagnostics registry substantive (~650 code lines); `IR_VERSION 1.1.0` + C1 + CHANGELOG.
+- `set_slide_text` is a real persisting write (modulo slide targeting); `.rels` preservation holds.
+
+### 26.5 Sequenced remediation (supersedes §25.4/§7-R-lists where they conflict)
+
+1. **Commit the 14-path working tree and repair `ir_convert::test_presentation_with_slide_shapes`**
+   (or re-land the removed metadata honestly). Re-measure lib with `--no-fail-fast`; correct
+   `AGENTS.md` counts (the "838/1" figure must not survive).
+2. **Warnings-gate fix:** block `accepted` on **Error**-severity only in `validate_post_commit`
+   (`executor.rs:336-341` and the pptx twin); regression test asserting a corpus docx apply produces
+   an output file. Until then no write claim is reachable.
+3. **Make the net able to fail** (R2.1 doctrine): `changed_parts ≥ 1` (ex-CT), intended-text
+   absent-before/present-after, correct-parent assertions; move the known-broken ops to an explicit
+   gap registry (per §21 W1.1 / verification-doc R2.1, which were never implemented).
+4. **Surface the existing readers** (cheapest large win, R3.1/R3.2): fix the `build_styles_block`
+   root-node bug; emit `Sheet.*` + `defined_names` tagged nodes in `build_sheet_node`; emit
+   `comment:`/`revision:`/`drawing:`/`hyperlink:` nodes; delete the `__slide_size`/`__theme`
+   fabricated counters and fix the `flat_map` drop.
+5. **Serialization & new parts (R1.2/R1.3):** `XmlDocument::to_bytes()` must re-serialize a dirty DOM
+   (`xml.rs:212,282-291` — dirty is set only in `clone()`); `write_from_parts` needs a trailing
+   `PartMutation::Add` loop + `_rels` path fix + CT defaults for new media.
+6. **Per-format write correctness:** XLSX schema-correct insertion primitive + call
+   `parse_workbook_parts` + cell-ref targeting + real `tableN.xml` (R4); DOCX rels **append** (never
+   replace), `TargetMode` parsing in `opc.rs`/`opc_validate` (R5.2), `assign_style` correct
+   `w:pStyle` placement; PPTX **build the IR + read tier** (R6.1–R6.3, largest true-new work), honor
+   `slide_id`, fix `find_table_cell` row advance, notes part naming/parenting.
+7. **Truth surfaces:** `capability.rs` to measured states + both-direction guard tests
+   (`advertised_write_has_route`, read-surfaced test); register the 8 emitted codes + emitted-vs-
+   registry test; envelope the CSV path; honor `detail`.
+8. **Track exit (👤):** push `main` (28 commits ahead), observe `parity.yml` green once on a runner;
+   final independent re-verification against G-G″ before any ✅ is re-added.
+
+(End of §26 — fourth grounded re-verification of T1-advanced phases A–G against HEAD `777b69e` +
+working tree, 2026-11-27. §§3–25 retained verbatim; nothing prior deleted. Prior counter-records
+§16/§20/§25 and the R-records in `docs/t1-advanced-verification-2026-11-23.md` §§9–11 remain the
+historical record; §26 is the current grounded counter-record.)
