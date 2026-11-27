@@ -40,6 +40,7 @@ pub fn apply_patch(
     format_hint: Option<&str>,
     direct: bool,
     author: &str,
+    output: Option<&std::path::Path>,
 ) -> Result<serde_json::Value, anyhow::Error> {
     // Read the document
     let source_bytes = read_document_bytes(path)
@@ -97,13 +98,18 @@ pub fn apply_patch(
         if output_bytes.is_empty() {
             (false, None)
         } else {
-            let base = std::path::Path::new(path);
-            let stem = base
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("edited");
-            let ext = format.as_str();
-            let out_path = base.with_file_name(format!("{}.edited.{}", stem, ext));
+            let out_path = match output {
+                Some(o) => o.to_path_buf(),
+                None => {
+                    let base = std::path::Path::new(path);
+                    let stem = base
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("edited");
+                    let ext = format.as_str();
+                    base.with_file_name(format!("{}.edited.{}", stem, ext))
+                }
+            };
             std::fs::write(&out_path, output_bytes)
                 .map_err(|e| anyhow!("failed to write output: {}", e))?;
             (true, Some(out_path.to_string_lossy().to_string()))
@@ -234,6 +240,7 @@ mod tests {
             None,
             false,
             "agent",
+            None,
         );
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
@@ -245,7 +252,15 @@ mod tests {
 
     #[test]
     fn test_empty_ops_array_produces_success() {
-        let result = apply_patch("/tmp/nonexistent.docx", "[]", true, None, false, "agent");
+        let result = apply_patch(
+            "/tmp/nonexistent.docx",
+            "[]",
+            true,
+            None,
+            false,
+            "agent",
+            None,
+        );
         // Should error on file read, but the ops parsing should succeed
         let err = result.unwrap_err().to_string();
         assert!(
@@ -267,6 +282,7 @@ mod tests {
             Some("docx"),
             false, // direct = false (revisions ON)
             "agent",
+            None,
         );
         assert!(result.is_ok());
 

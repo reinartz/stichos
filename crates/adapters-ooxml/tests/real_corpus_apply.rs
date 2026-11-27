@@ -1194,6 +1194,42 @@ fn test_pptx_table_cell_text_write() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// R26.5-2 regression: warning-severity post-commit diagnostics must not block
+// ---------------------------------------------------------------------------
+
+/// A corpus apply must be accepted and produce output even when the post-commit
+/// validator emits warning-severity diagnostics (e.g. OOX-W-027 fallback
+/// content types, present in 41/42 corpus docx and effectively all corpus pptx).
+/// Before the fix, any non-empty `validate_post_commit` result flipped
+/// `accepted` to false and the CLI wrote no output file at all.
+#[test]
+fn test_warnings_do_not_block_corpus_apply() {
+    let executor = adapters_ooxml::executor::OoxmlExecutor::default();
+    let cases: Vec<(&str, gp_core::executor::FormatType)> = vec![
+        ("docx", gp_core::executor::FormatType::Docx),
+        ("xlsx", gp_core::executor::FormatType::Xlsx),
+        ("pptx", gp_core::executor::FormatType::Pptx),
+    ];
+    for (ext, fmt) in cases {
+        for file in corpus_files(ext) {
+            let data = std::fs::read(&file).expect("read corpus file");
+            let result = executor.execute(&data, fmt.clone(), &[]);
+            assert!(
+                result.accepted,
+                "zero-patch apply on {} should be accepted; diagnostics: {:?}",
+                file.display(),
+                result.diagnostics
+            );
+            assert!(
+                !result.output.is_empty(),
+                "zero-patch apply on {} must produce output bytes",
+                file.display()
+            );
+        }
+    }
+}
+
 // R8.1: Tests for previously untested PatchOps
 #[test]
 fn test_docx_insert_write() {

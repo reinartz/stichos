@@ -335,7 +335,18 @@ impl OoxmlExecutor {
                 // P2-31: schema gate — validate output XML parts post-commit
                 let schema_diagnostics = validate_post_commit(&result.output);
                 if !schema_diagnostics.is_empty() {
-                    exec_result.accepted = false;
+                    // R26.5-2: block acceptance on Error/Fatal severity only. Warnings
+                    // (e.g. OOX-W-027 fallback content types, ubiquitous in corpus files)
+                    // are reported but must not close the write gate.
+                    if schema_diagnostics.iter().any(|d| {
+                        matches!(
+                            d.severity,
+                            gp_core::diagnostics::Severity::Error
+                                | gp_core::diagnostics::Severity::Fatal
+                        )
+                    }) {
+                        exec_result.accepted = false;
+                    }
                     exec_result.diagnostics.extend(schema_diagnostics);
                 }
                 exec_result
@@ -422,7 +433,18 @@ impl OoxmlExecutor {
                 // P2-31: schema gate — validate output XML parts post-commit
                 let schema_diagnostics = validate_post_commit(&result.output);
                 if !schema_diagnostics.is_empty() {
-                    exec_result.accepted = false;
+                    // R26.5-2: block acceptance on Error/Fatal severity only. Warnings
+                    // (e.g. OOX-W-027 fallback content types, ubiquitous in corpus files)
+                    // are reported but must not close the write gate.
+                    if schema_diagnostics.iter().any(|d| {
+                        matches!(
+                            d.severity,
+                            gp_core::diagnostics::Severity::Error
+                                | gp_core::diagnostics::Severity::Fatal
+                        )
+                    }) {
+                        exec_result.accepted = false;
+                    }
                     exec_result.diagnostics.extend(schema_diagnostics);
                 }
                 exec_result
@@ -509,7 +531,18 @@ impl OoxmlExecutor {
                 // P2-31: schema gate — validate output XML parts post-commit
                 let schema_diagnostics = validate_post_commit(&result.output);
                 if !schema_diagnostics.is_empty() {
-                    exec_result.accepted = false;
+                    // R26.5-2: block acceptance on Error/Fatal severity only. Warnings
+                    // (e.g. OOX-W-027 fallback content types, ubiquitous in corpus files)
+                    // are reported but must not close the write gate.
+                    if schema_diagnostics.iter().any(|d| {
+                        matches!(
+                            d.severity,
+                            gp_core::diagnostics::Severity::Error
+                                | gp_core::diagnostics::Severity::Fatal
+                        )
+                    }) {
+                        exec_result.accepted = false;
+                    }
                     exec_result.diagnostics.extend(schema_diagnostics);
                 }
                 exec_result
