@@ -2,7 +2,7 @@
   "__budget": {
     "elements_count": 5,
     "image_count": 0,
-    "tokens_est": 4419
+    "tokens_est": 4414
   },
   "bboxes": [],
   "coordinates": [],
@@ -37,7 +37,6 @@
     }
   ],
   "element_kinds": {
-    "__cell_count": 1,
     "cell:0,0": 1,
     "cell:0,1": 1,
     "cell:0,2": 1,
@@ -1243,7 +1242,7 @@
     "spreadsheet": 1
   },
   "fidelity_budget": {
-    "confidence": 1.0,
+    "confidence": 0.0,
     "dropped_features": [],
     "has_potentially_unsafe": false,
     "part_warnings": [],
@@ -1254,8 +1253,8 @@
   "path": "/localdata/workspace/stichos/corpus/blobs/long-tables-xlsx-001.xlsx",
   "rendered_by": "stichos/0.2.2",
   "structure": {
-    "sheet_count": 2
+    "sheet_count": 1
   },
   "tool": "inspect_document",
-  "total_elements": 1204
+  "total_elements": 1203
 }

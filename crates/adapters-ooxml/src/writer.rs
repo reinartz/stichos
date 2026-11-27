@@ -603,7 +603,32 @@ impl<'a> SurgicalWriter<'a> {
         parts: &[super::opc::Part],
         mutations: BTreeMap<String, PartMutation<'a>>,
     ) -> Result<WriteResult, Vec<Diagnostic>> {
-        let content_types_xml = Self::build_content_types_xml_inner(&mutations, parts);
+        // Find the original [Content_Types].xml part so we can preserve its bytes
+        // during zero-patch (byte-identity round-trip).
+        let original_ct_bytes: Option<Vec<u8>> = parts
+            .iter()
+            .find(|p| p.uri == "[Content_Types].xml")
+            .map(|p| p.data.clone());
+
+        // Check whether any UpdateContentTypes mutations are present.
+        let has_ct_mutations = mutations
+            .values()
+            .any(|m| matches!(m, PartMutation::UpdateContentTypes { .. }));
+
+        // Build CT XML: use original bytes when no CT mutations (byte-identity),
+        // otherwise regenerate from mutations and parts.
+        let content_types_xml = if let Some(ref orig) = original_ct_bytes {
+            if !has_ct_mutations {
+                // Zero-patch: preserve original CT bytes for byte-identity.
+                String::from_utf8_lossy(orig).into_owned()
+            } else {
+                // CT mutations present — generate fresh XML from mutations.
+                Self::build_content_types_xml_inner(&mutations, parts)
+            }
+        } else {
+            // No original CT part found — generate from mutations/parts.
+            Self::build_content_types_xml_inner(&mutations, parts)
+        };
 
         let remove_uris: HashSet<&str> = mutations
             .iter()
@@ -642,6 +667,12 @@ impl<'a> SurgicalWriter<'a> {
 
         for part in parts {
             let uri = &part.uri;
+
+            // Skip [Content_Types].xml — already written above.
+            if uri == "[Content_Types].xml" {
+                continue;
+            }
+
             if remove_uris.contains(uri.as_str()) {
                 write_report.parts_removed.push(uri.clone());
                 continue;
@@ -687,6 +718,10 @@ impl<'a> SurgicalWriter<'a> {
     }
 
     /// Generate content types XML from mutations and parts.
+    ///
+    /// Uses specific content types per part (document.main+xml, styles+xml, etc.)
+    /// based on the part URI, falling back to generic types only when the
+    /// part URI doesn't match a known pattern.
     fn build_content_types_xml_inner(
         mutations: &BTreeMap<String, PartMutation<'a>>,
         parts: &[super::opc::Part],
@@ -700,20 +735,23 @@ impl<'a> SurgicalWriter<'a> {
         xml.push_str("<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>");
         xml.push_str("<Default Extension=\"xml\" ContentType=\"application/xml\"/>");
 
-        // Add overrides for parts
+        // Add overrides for parts (skip [Content_Types].xml itself).
         for part in parts {
-            let ct = if part.uri.starts_with("ppt/") {
-                "application/vnd.openxmlformats-officedocument.presentationml.part"
-            } else if part.uri.starts_with("word/") {
-                "application/vnd.openxmlformats-officedocument.wordprocessingml.part"
-            } else if part.uri.starts_with("xl/") {
-                "application/vnd.openxmlformats-officedocument.spreadsheetml.part"
+            if part.uri == "[Content_Types].xml" {
+                continue;
+            }
+
+            // Determine specific content type based on part URI.
+            let ct = Self::determine_content_type(&part.uri);
+            // ECMA-376 format requires PartName to start with '/'.
+            let part_name = if part.uri.starts_with('/') {
+                part.uri.clone()
             } else {
-                "application/xml"
+                format!("/{}", part.uri)
             };
             xml.push_str(&format!(
                 "<Override PartName=\"{}\" ContentType=\"{}\"/>",
-                part.uri, ct
+                part_name, ct
             ));
         }
 
@@ -734,6 +772,123 @@ impl<'a> SurgicalWriter<'a> {
 
         xml.push_str("</Types>");
         xml
+    }
+
+    /// Determine the specific content type for a part URI.
+    fn determine_content_type(uri: &str) -> &'static str {
+        // word/ prefix — check for specific sub-types first.
+        if uri.starts_with("word/") {
+            if uri.contains("/document.xml") {
+                return "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
+            }
+            if uri.contains("/styles.xml") {
+                return "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml";
+            }
+            if uri.contains("/numbering.xml") {
+                return "application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml";
+            }
+            if uri.contains("/settings.xml") {
+                return "application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml";
+            }
+            if uri.contains("/fontTable.xml") {
+                return "application/vnd.openxmlformats-officedocument.wordprocessingml.fontTable+xml";
+            }
+            if uri.contains("/webSettings.xml") {
+                return "application/vnd.openxmlformats-officedocument.wordprocessingml.webSettings+xml";
+            }
+            if uri.contains("/header") || uri.contains("/footer") {
+                return "application/vnd.openxmlformats-officedocument.wordprocessingml.header";
+            }
+            if uri.contains("/footnotes.xml") {
+                return "application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml";
+            }
+            if uri.contains("/endnotes.xml") {
+                return "application/vnd.openxmlformats-officedocument.wordprocessingml.endnotes+xml";
+            }
+            if uri.contains("/comments.xml") {
+                return "application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml";
+            }
+            if uri.contains("/theme") {
+                return "application/vnd.openxmlformats-officedocument.theme+xml";
+            }
+            // Generic word part fallback.
+            return "application/vnd.openxmlformats-officedocument.wordprocessingml.part";
+        }
+
+        // xl/ prefix.
+        if uri.starts_with("xl/") {
+            if uri.contains("/workbook.xml") {
+                return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml";
+            }
+            if uri.contains("/styles.xml") {
+                return "application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml";
+            }
+            if uri.contains("/sharedStrings.xml") {
+                return "application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml";
+            }
+            if uri.contains("/sheet") || uri.contains("/worksheets/") {
+                return "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml";
+            }
+            if uri.contains("/pivotCache") {
+                return "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheDefinition+xml";
+            }
+            if uri.contains("/externalBinding") {
+                return "application/vnd.openxmlformats-officedocument.spreadsheetml.externalBinding+xml";
+            }
+            if uri.contains("/table") {
+                return "application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml";
+            }
+            if uri.contains("/chart") {
+                return "application/vnd.openxmlformats-officedocument.chartml+xml";
+            }
+            if uri.contains("/theme") {
+                return "application/vnd.openxmlformats-officedocument.theme+xml";
+            }
+            return "application/vnd.openxmlformats-officedocument.spreadsheetml.part";
+        }
+
+        // ppt/ prefix.
+        if uri.starts_with("ppt/") {
+            if uri.contains("/presentation.xml") {
+                return "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml";
+            }
+            if uri.contains("/slide") || uri.contains("/slides/") {
+                return "application/vnd.openxmlformats-officedocument.presentationml.slide+xml";
+            }
+            if uri.contains("/slideLayout") {
+                return "application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml";
+            }
+            if uri.contains("/slideMaster") {
+                return "application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml";
+            }
+            if uri.contains("/notes") {
+                return "application/vnd.openxmlformats-officedocument.presentationml.notesPage+xml";
+            }
+            if uri.contains("/tableStyles") {
+                return "application/vnd.openxmlformats-officedocument.presentationml.tableStyles+xml";
+            }
+            if uri.contains("/theme") {
+                return "application/vnd.openxmlformats-officedocument.theme+xml";
+            }
+            if uri.contains("/handout") {
+                return "application/vnd.openxmlformats-officedocument.presentationml.handout+xml";
+            }
+            if uri.contains("/comments") {
+                return "application/vnd.openxmlformats-officedocument.presentationml.comments+xml";
+            }
+            if uri.contains("/timeline") {
+                return "application/vnd.openxmlformats-officedocument.presentationml.timeline+xml";
+            }
+            return "application/vnd.openxmlformats-officedocument.presentationml.part";
+        }
+
+        // _rels parts.
+        if uri.ends_with(".rels") || uri.starts_with("_rels/") {
+            return "application/vnd.openxmlformats-package.relationships+xml";
+        }
+
+        // Default fallback.
+        "application/xml"
     }
 }
 

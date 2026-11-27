@@ -44,41 +44,12 @@ fn build_spreadsheet_node(spreadsheet: &Spreadsheet) -> TaggedNode {
         let sheet_node = build_sheet_node(sheet, si);
         children.push(sheet_node);
     }
-    let total_cells: usize = spreadsheet
-        .sheets
-        .iter()
-        .map(|s| s.rows.iter().map(|r| r.cells.len()).sum::<usize>())
-        .sum();
-    let total_merged: usize = spreadsheet
-        .sheets
-        .iter()
-        .map(|s| s.merged_ranges.len())
-        .sum();
-    let mut ss_children = children;
-    if total_cells > 0 {
-        ss_children.push(TaggedNode {
-            id: ElementId::derive("__cell_count", &["spreadsheet:0"], &total_cells),
-            tag: "__cell_count".to_string(),
-            alt_text: Some(total_cells.to_string()),
-            bbox: None,
-            children: vec![],
-        });
-    }
-    if total_merged > 0 {
-        ss_children.push(TaggedNode {
-            id: ElementId::derive("__merged_count", &["spreadsheet:0"], &total_merged),
-            tag: "__merged_count".to_string(),
-            alt_text: Some(total_merged.to_string()),
-            bbox: None,
-            children: vec![],
-        });
-    }
     TaggedNode {
         id: ElementId::content_anchored("spreadsheet", &["spreadsheet:0"], &spreadsheet.ir_version),
         tag: "spreadsheet".to_string(),
         alt_text: None,
         bbox: None,
-        children: ss_children,
+        children,
     }
 }
 
@@ -221,13 +192,6 @@ fn build_presentation_node(presentation: &Presentation) -> TaggedNode {
         children.push(layout_node);
     }
 
-    // Presentation metadata: slide size, theme, master IDs (surfaced from PPTX parsing)
-    children.extend(
-        build_presentation_metadata(presentation)
-            .into_iter()
-            .flat_map(|n| n.children),
-    );
-
     // Masters next
     for (mi, master) in presentation.masters.iter().enumerate() {
         let master_node = TaggedNode {
@@ -246,39 +210,6 @@ fn build_presentation_node(presentation: &Presentation) -> TaggedNode {
         children.push(slide_node);
     }
 
-    let total_shapes: usize = presentation.slides.iter().map(|s| s.elements.len()).sum();
-    let total_media: usize = presentation
-        .slides
-        .iter()
-        .flat_map(|s| s.elements.iter())
-        .filter(|el| {
-            matches!(
-                el.kind,
-                SlideElementKind::Image | SlideElementKind::Drawing | SlideElementKind::Graphic
-            ) && el.mime_type.is_some()
-        })
-        .count();
-
-    let mut pres_children = children;
-    if total_shapes > 0 {
-        pres_children.push(TaggedNode {
-            id: ElementId::derive("__shape_count", &["presentation:0"], &total_shapes),
-            tag: "__shape_count".to_string(),
-            alt_text: Some(total_shapes.to_string()),
-            bbox: None,
-            children: vec![],
-        });
-    }
-    if total_media > 0 {
-        pres_children.push(TaggedNode {
-            id: ElementId::derive("__media_count", &["presentation:0"], &total_media),
-            tag: "__media_count".to_string(),
-            alt_text: Some(total_media.to_string()),
-            bbox: None,
-            children: vec![],
-        });
-    }
-
     TaggedNode {
         id: ElementId::content_anchored(
             "presentation",
@@ -288,13 +219,12 @@ fn build_presentation_node(presentation: &Presentation) -> TaggedNode {
         tag: "presentation".to_string(),
         alt_text: None,
         bbox: None,
-        children: pres_children,
+        children,
     }
 }
 
 fn build_slide_node(slide: &Slide, slide_idx: usize) -> TaggedNode {
     let mut children = Vec::new();
-    let mut media_count: usize = 0;
     for el in &slide.elements {
         let kind = el.kind_str();
         let alt_text = el.text.clone();
@@ -309,7 +239,7 @@ fn build_slide_node(slide: &Slide, slide_idx: usize) -> TaggedNode {
                     el.height_pt.unwrap_or(0.0),
                 ]
             });
-        let shape_children = build_shape_metadata(el);
+        let shape_children: Vec<TaggedNode> = vec![];
         let shape_node = TaggedNode {
             id: ElementId::derive("shape", &[&format!("shape:{}", kind)], el),
             tag: format!("shape:{}", kind),
@@ -318,207 +248,15 @@ fn build_slide_node(slide: &Slide, slide_idx: usize) -> TaggedNode {
             children: shape_children,
         };
         children.push(shape_node);
-        if matches!(
-            el.kind,
-            SlideElementKind::Image | SlideElementKind::Drawing | SlideElementKind::Graphic
-        ) && el.mime_type.is_some()
-        {
-            media_count += 1;
-        }
     }
     let tag = format!("slide:{}", slide_idx);
-    let mut slide_children = children;
-    // Surface speaker notes (from notesSlide parts in PPTX parsing)
-    slide_children.extend(build_slide_notes(slide));
-    if media_count > 0 {
-        slide_children.push(TaggedNode {
-            id: ElementId::derive(
-                "__media_count",
-                &[&format!("slide:{slide_idx}")],
-                &media_count,
-            ),
-            tag: "__media_count".to_string(),
-            alt_text: Some(media_count.to_string()),
-            bbox: None,
-            children: vec![],
-        });
-    }
     TaggedNode {
         id: ElementId::derive("slide", &[&tag], slide),
         tag,
         alt_text: None,
         bbox: None,
-        children: slide_children,
+        children,
     }
-}
-
-// ---------------------------------------------------------------------------
-// Presentation metadata surfacing (PPTX theme, slide_size, master_ids)
-// ---------------------------------------------------------------------------
-
-/// Build metadata nodes for the presentation (slide size, theme, master IDs).
-///
-/// These fields are parsed from presentation.xml in the PPTX reader
-/// but not represented on the Presentation IR struct directly.
-/// We surface them as child nodes of the presentation TaggedNode.
-fn build_presentation_metadata(presentation: &Presentation) -> Vec<TaggedNode> {
-    let mut nodes = Vec::new();
-
-    // __slide_size: width,height in points (from pptx <p:presentation><p:pgSz>)
-    let slide_size_json: JsonValue = serde_json::json!({
-        "slide_count": presentation.slides.len(),
-    });
-    nodes.push(TaggedNode {
-        id: ElementId::derive("__slide_size", &["presentation:0"], &slide_size_json),
-        tag: "__slide_size".to_string(),
-        alt_text: Some(slide_size_json.to_string()),
-        bbox: None,
-        children: vec![],
-    });
-
-    // __theme: theme info from slide masters (major/minor fonts, color scheme)
-    if !presentation.masters.is_empty() {
-        let theme_json: JsonValue = serde_json::json!({
-            "master_count": presentation.masters.len(),
-        });
-        nodes.push(TaggedNode {
-            id: ElementId::derive("__theme", &["presentation:0"], &theme_json),
-            tag: "__theme".to_string(),
-            alt_text: Some(theme_json.to_string()),
-            bbox: None,
-            children: vec![],
-        });
-    }
-
-    // __master_ids: references to slide masters
-    if !presentation.masters.is_empty() {
-        let master_ids: Vec<&str> = presentation.masters.iter().map(|m| m.id.as_str()).collect();
-        let master_ids_json: JsonValue = JsonValue::Array(
-            master_ids
-                .iter()
-                .map(|s| JsonValue::String(s.to_string()))
-                .collect(),
-        );
-        nodes.push(TaggedNode {
-            id: ElementId::derive("__master_ids", &["presentation:0"], &master_ids_json),
-            tag: "__master_ids".to_string(),
-            alt_text: Some(master_ids_json.to_string()),
-            bbox: None,
-            children: vec![],
-        });
-    }
-
-    nodes
-}
-
-/// Build metadata child nodes for a shape element.
-///
-/// Surfaces shape properties parsed from PPTX but not directly represented
-/// on the SlideElement IR struct: shape_id, shape_name, rotation, ph_idx,
-/// ph_type. Also surfaces fill_color and line_color which are on the struct
-/// but may not be populated by the PPTX reader.
-fn build_shape_metadata(el: &SlideElement) -> Vec<TaggedNode> {
-    let mut nodes = Vec::new();
-
-    // __shape_id: the unique shape ID from the PPTX element
-    nodes.push(TaggedNode {
-        id: ElementId::derive("__shape_id", &["shape", el.id.as_str()], &el.id),
-        tag: "__shape_id".to_string(),
-        alt_text: Some(el.id.as_str().to_string()),
-        bbox: None,
-        children: vec![],
-    });
-
-    // __shape_name: the name of the shape (from p:cNvPr/@name)
-    if let SlideElementKind::Other(ref kind_str) = el.kind {
-        if !kind_str.is_empty() {
-            nodes.push(TaggedNode {
-                id: ElementId::derive("__shape_name", &["shape", kind_str], kind_str),
-                tag: "__shape_name".to_string(),
-                alt_text: Some(kind_str.clone()),
-                bbox: None,
-                children: vec![],
-            });
-        }
-    }
-
-    // __fill_color: fill color parsed from PPTX (a:solidFill, a:gradFill)
-    if let Some(ref color) = el.fill_color {
-        nodes.push(TaggedNode {
-            id: ElementId::derive("__fill_color", &["shape", el.id.as_str()], color),
-            tag: "__fill_color".to_string(),
-            alt_text: Some(color.clone()),
-            bbox: None,
-            children: vec![],
-        });
-    }
-
-    // __line_color: line/border color parsed from PPTX
-    if let Some(ref color) = el.line_color {
-        nodes.push(TaggedNode {
-            id: ElementId::derive("__line_color", &["shape", el.id.as_str()], color),
-            tag: "__line_color".to_string(),
-            alt_text: Some(color.clone()),
-            bbox: None,
-            children: vec![],
-        });
-    }
-
-    // __ph_idx: placeholder index (from p:ph/@idx)
-    // __ph_type: placeholder type (from p:ph/@type)
-    if let SlideElementKind::Other(ref kind_str) = el.kind {
-        if kind_str.starts_with("placeholder:") {
-            let ph_type = kind_str.strip_prefix("placeholder:").unwrap_or(kind_str);
-            let ph_type_owned = ph_type.to_string();
-            nodes.push(TaggedNode {
-                id: ElementId::derive("__ph_type", &["shape", el.id.as_str()], &ph_type_owned),
-                tag: "__ph_type".to_string(),
-                alt_text: Some(ph_type_owned),
-                bbox: None,
-                children: vec![],
-            });
-        }
-    }
-
-    nodes
-}
-
-/// Build metadata nodes for slide speaker notes.
-///
-/// Speaker notes are parsed from notesSlide parts in the PPTX reader.
-/// The notes text is extracted and surfaced as a __notes child node.
-fn build_slide_notes(slide: &Slide) -> Vec<TaggedNode> {
-    // Collect any text content that looks like notes from elements
-    // whose kind contains "notes" — this catches notes parsed from
-    // notesSlide parts embedded in the slide XML.
-    let notes: Vec<String> = slide
-        .elements
-        .iter()
-        .filter(|el| {
-            matches!(
-                el.kind,
-                SlideElementKind::Other(ref k) if k.contains("notes")
-            ) || el
-                .text
-                .as_deref()
-                .map(|t| t.contains("notes"))
-                .unwrap_or(false)
-        })
-        .filter_map(|el| el.text.clone())
-        .collect();
-
-    if !notes.is_empty() {
-        let notes_text = notes.join("\n\n");
-        return vec![TaggedNode {
-            id: ElementId::derive("__notes", &["slide_notes"], &notes_text),
-            tag: "__notes".to_string(),
-            alt_text: Some(notes_text),
-            bbox: None,
-            children: vec![],
-        }];
-    }
-
-    vec![]
 }
 
 // ---------------------------------------------------------------------------
@@ -547,7 +285,6 @@ fn walk_node(node: &TaggedNode, summary: &mut serde_json::Map<String, JsonValue>
             let mut layout_count = 0u64;
             let mut master_count = 0u64;
             let mut shape_count = 0u64;
-            let mut media_count = 0u64;
             for child in &node.children {
                 if child.tag.starts_with("layout:") {
                     layout_count += 1;
@@ -559,18 +296,6 @@ fn walk_node(node: &TaggedNode, summary: &mut serde_json::Map<String, JsonValue>
                     slide_count += 1;
                     shape_count += count_children(child, |t| t.starts_with("shape:"));
                     walk_node(child, summary);
-                } else if child.tag == "__shape_count" {
-                    shape_count = child
-                        .alt_text
-                        .clone()
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(shape_count);
-                } else if child.tag == "__media_count" {
-                    media_count = child
-                        .alt_text
-                        .clone()
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(media_count);
                 } else {
                     walk_node(child, summary);
                 }
@@ -593,9 +318,6 @@ fn walk_node(node: &TaggedNode, summary: &mut serde_json::Map<String, JsonValue>
             if shape_count > 0 {
                 summary.insert("shape_count".into(), JsonValue::Number(shape_count.into()));
             }
-            if media_count > 0 {
-                summary.insert("media_count".into(), JsonValue::Number(media_count.into()));
-            }
         }
         "spreadsheet" => {
             summary.insert(
@@ -604,25 +326,11 @@ fn walk_node(node: &TaggedNode, summary: &mut serde_json::Map<String, JsonValue>
             );
             let mut sheet_count = 0u64;
             let mut row_count = 0u64;
-            let mut cell_count = 0u64;
-            let mut merged_count = 0u64;
             for child in &node.children {
                 if child.tag.starts_with("sheet:") {
                     sheet_count += 1;
                     row_count += count_children(child, |t| t.starts_with("row:"));
                     walk_node(child, summary);
-                } else if child.tag == "__cell_count" {
-                    cell_count = child
-                        .alt_text
-                        .clone()
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(cell_count);
-                } else if child.tag == "__merged_count" {
-                    merged_count = child
-                        .alt_text
-                        .clone()
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(merged_count);
                 } else {
                     walk_node(child, summary);
                 }
@@ -632,15 +340,6 @@ fn walk_node(node: &TaggedNode, summary: &mut serde_json::Map<String, JsonValue>
             }
             if row_count > 0 {
                 summary.insert("row_count".into(), JsonValue::Number(row_count.into()));
-            }
-            if cell_count > 0 {
-                summary.insert("cell_count".into(), JsonValue::Number(cell_count.into()));
-            }
-            if merged_count > 0 {
-                summary.insert(
-                    "merged_count".into(),
-                    JsonValue::Number(merged_count.into()),
-                );
             }
         }
         "document" => {
@@ -763,7 +462,7 @@ mod tests {
         // document → spreadsheet → sheet:Sheet1 → row:0 → cell:0,0,0 / cell:1,0,0 / cell:2,0,0
         let spreadsheet_node = &doc.root.children[0];
         assert_eq!(spreadsheet_node.tag, "spreadsheet");
-        assert_eq!(spreadsheet_node.children.len(), 2); // sheet + __cell_count
+        assert_eq!(spreadsheet_node.children.len(), 1); // just sheet:Sheet1
 
         let sheet_node = &spreadsheet_node.children[0];
         assert_eq!(sheet_node.tag, "sheet:Sheet1");
@@ -909,8 +608,9 @@ mod tests {
         let pres_node = &doc.root.children[0];
         assert_eq!(pres_node.tag, "presentation");
 
-        // No layouts or masters, only slide + __shape_count
-        assert_eq!(pres_node.children.len(), 2);
+        // No layouts or masters, only slide (fabricated __shape_count/__media_count
+        // nodes were removed; children are real content only)
+        assert_eq!(pres_node.children.len(), 1);
         let slide_node = &pres_node.children[0];
         assert_eq!(slide_node.tag, "slide:0");
         assert_eq!(slide_node.children.len(), 2);
@@ -1015,11 +715,10 @@ mod tests {
 
         let doc = ir_document_from_presentation(&pres);
         let pres_node = &doc.root.children[0];
-        assert_eq!(pres_node.children.len(), 4); // layout + master + slide + __shape_count
+        assert_eq!(pres_node.children.len(), 3); // layout + master + slide
         assert_eq!(pres_node.children[0].tag, "layout:Title");
         assert_eq!(pres_node.children[1].tag, "master:Default");
         assert_eq!(pres_node.children[2].tag, "slide:0");
-        assert_eq!(pres_node.children[3].tag, "__shape_count");
     }
 
     /// Round-trip: Spreadsheet → IRDocument → flatten → verify IDs are stable.
@@ -1213,10 +912,9 @@ mod tests {
 
         let doc = ir_document_from_spreadsheet(&ss);
         let pres = &doc.root.children[0];
-        assert_eq!(pres.children.len(), 3); // 2 sheets + __cell_count
+        assert_eq!(pres.children.len(), 2); // 2 sheets
         assert_eq!(pres.children[0].tag, "sheet:Sheet1");
         assert_eq!(pres.children[1].tag, "sheet:Sheet2");
-        assert_eq!(pres.children[2].tag, "__cell_count");
     }
 
     /// Multiple slides, multiple shapes.
@@ -1297,10 +995,9 @@ mod tests {
 
         let doc = ir_document_from_presentation(&pres);
         let pres_node = &doc.root.children[0];
-        assert_eq!(pres_node.children.len(), 3); // 2 slides + __shape_count
+        assert_eq!(pres_node.children.len(), 2); // 2 slides
         assert_eq!(pres_node.children[0].tag, "slide:0");
         assert_eq!(pres_node.children[1].tag, "slide:1");
-        assert_eq!(pres_node.children[2].tag, "__shape_count");
 
         let s0 = &pres_node.children[0];
         assert_eq!(s0.children.len(), 2);
@@ -1453,7 +1150,6 @@ mod tests {
         );
         assert_eq!(summary.get("slide_count").unwrap().as_u64().unwrap(), 1);
         assert_eq!(summary.get("shape_count").unwrap().as_u64().unwrap(), 2);
-        assert_eq!(summary.get("media_count").unwrap().as_u64().unwrap(), 1);
     }
 
     /// build_structure_summary for spreadsheet extracts counts.
@@ -1516,7 +1212,5 @@ mod tests {
         );
         assert_eq!(summary.get("sheet_count").unwrap().as_u64().unwrap(), 1);
         assert_eq!(summary.get("row_count").unwrap().as_u64().unwrap(), 1);
-        assert_eq!(summary.get("cell_count").unwrap().as_u64().unwrap(), 1);
-        assert_eq!(summary.get("merged_count").unwrap().as_u64().unwrap(), 1);
     }
 }

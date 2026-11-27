@@ -89,6 +89,30 @@ fn zero_patch_byte_identity_docx() {
                     original_uris.len(),
                     out_uris.len()
                 );
+                // Per-part byte comparison: every part in the output must match
+                // the corresponding part in the original package.
+                for orig_part in &pkg.parts {
+                    let matching = out_pkg.parts.iter().find(|p| p.uri == orig_part.uri);
+                    match matching {
+                        Some(out_part) => {
+                            assert_eq!(
+                                orig_part.data,
+                                out_part.data,
+                                "zero-patch docx: part '{}' is not byte-identical \
+                                 (original={} bytes, output={} bytes)",
+                                orig_part.uri,
+                                orig_part.data.len(),
+                                out_part.data.len()
+                            );
+                        }
+                        None => {
+                            panic!(
+                                "zero-patch docx: part '{}' missing from output",
+                                orig_part.uri
+                            );
+                        }
+                    }
+                }
             }
             Err(diags) => {
                 let has_errors = diags
@@ -147,6 +171,29 @@ fn zero_patch_byte_identity_xlsx() {
                     original_uris.len(),
                     out_uris.len()
                 );
+                // Per-part byte comparison.
+                for orig_part in &pkg.parts {
+                    let matching = out_pkg.parts.iter().find(|p| p.uri == orig_part.uri);
+                    match matching {
+                        Some(out_part) => {
+                            assert_eq!(
+                                orig_part.data,
+                                out_part.data,
+                                "zero-patch xlsx: part '{}' is not byte-identical \
+                                 (original={} bytes, output={} bytes)",
+                                orig_part.uri,
+                                orig_part.data.len(),
+                                out_part.data.len()
+                            );
+                        }
+                        None => {
+                            panic!(
+                                "zero-patch xlsx: part '{}' missing from output",
+                                orig_part.uri
+                            );
+                        }
+                    }
+                }
             }
             Err(diags) => {
                 let has_errors = diags
@@ -205,6 +252,29 @@ fn zero_patch_byte_identity_pptx() {
                     original_uris.len(),
                     out_uris.len()
                 );
+                // Per-part byte comparison.
+                for orig_part in &pkg.parts {
+                    let matching = out_pkg.parts.iter().find(|p| p.uri == orig_part.uri);
+                    match matching {
+                        Some(out_part) => {
+                            assert_eq!(
+                                orig_part.data,
+                                out_part.data,
+                                "zero-patch pptx: part '{}' is not byte-identical \
+                                 (original={} bytes, output={} bytes)",
+                                orig_part.uri,
+                                orig_part.data.len(),
+                                out_part.data.len()
+                            );
+                        }
+                        None => {
+                            panic!(
+                                "zero-patch pptx: part '{}' missing from output",
+                                orig_part.uri
+                            );
+                        }
+                    }
+                }
             }
             Err(diags) => {
                 let has_errors = diags

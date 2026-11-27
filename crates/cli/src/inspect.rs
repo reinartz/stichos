@@ -399,7 +399,6 @@ fn count_features(nodes: &[TaggedNode]) -> (usize, usize, usize, usize, usize, u
                     }
                 }
             }
-            "__slide_count" | "__shape_count" | "__media_count" => {}
             _ => {}
         }
         let (p, t, d, l, c2, m) = count_features(&node.children);
