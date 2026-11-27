@@ -29,7 +29,7 @@ pub fn edit_text(
         "new": new_text,
     });
     let ops_json = serde_json::to_string(&vec![op])?;
-    super::apply_tool::apply_patch(path, &ops_json, dry_run, format_hint, direct, author)
+    super::apply_tool::apply_patch(path, &ops_json, dry_run, format_hint, direct, author, None)
 }
 
 /// Set a spreadsheet cell value by element ID. Idempotent: same args produces same result.
@@ -49,7 +49,7 @@ pub fn edit_cell(
         "value": value,
     });
     let ops_json = serde_json::to_string(&vec![op])?;
-    super::apply_tool::apply_patch(path, &ops_json, dry_run, format_hint, direct, author)
+    super::apply_tool::apply_patch(path, &ops_json, dry_run, format_hint, direct, author, None)
 }
 
 /// Set a spreadsheet cell's rich text runs by element ID (T2 — CellRichText).
@@ -74,7 +74,7 @@ pub fn edit_cell_rich(
         "runs": runs,
     });
     let ops_json = serde_json::to_string(&vec![op])?;
-    super::apply_tool::apply_patch(path, &ops_json, dry_run, format_hint, direct, author)
+    super::apply_tool::apply_patch(path, &ops_json, dry_run, format_hint, direct, author, None)
 }
 
 /// Insert or delete a structural element by element ID. Idempotent: same args produces same result.
@@ -110,7 +110,7 @@ pub fn edit_structure(
         ),
     };
     let ops_json = serde_json::to_string(&vec![op])?;
-    super::apply_tool::apply_patch(path, &ops_json, dry_run, format_hint, direct, author)
+    super::apply_tool::apply_patch(path, &ops_json, dry_run, format_hint, direct, author, None)
 }
 
 /// Add a comment to a document. Works with docx and odt formats.

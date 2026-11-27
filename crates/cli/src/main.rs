@@ -1283,7 +1283,7 @@ async fn cmd_apply(
     ops: Option<&str>,
     ops_file: Option<&std::path::Path>,
     dry_run: bool,
-    _output: Option<&std::path::Path>,
+    output: Option<&std::path::Path>,
     format: Option<&str>,
     _session: Option<&str>,
     json: bool,
@@ -1312,6 +1312,7 @@ async fn cmd_apply(
         format_hint,
         direct,
         author,
+        output,
     )?;
     let result = budget_enforcer::stamp_envelope(result);
 
@@ -1669,6 +1670,7 @@ async fn cmd_serve(transport: &str, port: u16) -> Result<()> {
                         format_hint,
                         direct,
                         author.as_str(),
+                        None,
                     )
                     .map_err(|e| e.to_string())?;
                     Ok(budget_enforcer::stamp_envelope(result))
