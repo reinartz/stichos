@@ -189,6 +189,40 @@ fn write_tag_name(buf: &mut Vec<u8>, name: &TagName) {
     buf.extend_from_slice(name.local_name.as_bytes());
 }
 
+/// Escape a raw Rust string for use as XML character data.
+///
+/// The DOM stores text/attribute values verbatim as they appeared in the
+/// source (entities are NOT decoded), so any code injecting new values must
+/// escape them with these helpers before insertion.
+pub fn escape_xml_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Escape a raw Rust string for use as a double-quoted XML attribute value.
+pub fn escape_xml_attr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// A parsed XML document.
 #[derive(Debug)]
 pub struct XmlDocument {
@@ -200,6 +234,10 @@ pub struct XmlDocument {
     /// Whether the DOM has been modified since parsing/cloning.
     /// When true, to_bytes() re-serializes the DOM tree.
     dirty: bool,
+    /// Exact bytes of the `<?xml ...?>` declaration as present in the source,
+    /// emitted verbatim when the DOM is re-serialized (dirty). `None` when the
+    /// source had no declaration.
+    prolog: Option<String>,
 }
 
 impl Clone for XmlDocument {
@@ -210,6 +248,7 @@ impl Clone for XmlDocument {
             encoding: self.encoding.clone(),
             source: self.source.clone(),
             dirty: true, // Cloning implies the DOM may be modified
+            prolog: self.prolog.clone(),
         }
     }
 }
@@ -228,6 +267,7 @@ impl XmlDocument {
             encoding,
             source,
             dirty: false,
+            prolog: None,
         }
     }
 
@@ -278,16 +318,36 @@ impl XmlDocument {
     /// Re-serialize the full document to bytes.
     ///
     /// If the DOM has been modified (dirty flag), re-serializes the DOM tree
-    /// and updates source. Otherwise returns the original source bytes.
+    /// (prepending the preserved `<?xml?>` declaration) and updates source.
+    /// Otherwise returns the original source bytes.
     pub fn to_bytes(&mut self) -> Vec<u8> {
         if self.dirty {
-            let bytes = self.root.to_bytes();
+            let mut bytes = Vec::new();
+            if let Some(prolog) = &self.prolog {
+                bytes.extend_from_slice(prolog.as_bytes());
+            }
+            bytes.extend_from_slice(&self.root.to_bytes());
             self.source = bytes.clone();
             self.dirty = false;
             bytes
         } else {
             self.source.clone()
         }
+    }
+
+    /// Mark the DOM as modified so the next `to_bytes()` re-serializes it.
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    /// Whether the DOM has pending modifications.
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// Set the exact `<?xml?>` declaration text emitted on re-serialization.
+    pub fn set_prolog(&mut self, prolog: Option<String>) {
+        self.prolog = prolog;
     }
 
     /// Mark the document as clean (source is up-to-date).
@@ -430,8 +490,12 @@ impl XmlParser {
         // Processing instructions like <?xml-stylesheet ...?> are NOT XML declarations
         // and must be skipped as generic PIs.
         let mut encoding = String::from("utf-8");
+        let mut prolog: Option<String> = None;
         if self.matches(b"<?xml") && self.is_xml_declaration() {
+            let prolog_start = self.pos;
             encoding = self.parse_xml_declaration()?;
+            prolog =
+                Some(String::from_utf8_lossy(&self.source[prolog_start..self.pos]).to_string());
         } else if self.matches(b"<?") {
             self.skip_processing_instruction()?;
         }
@@ -473,12 +537,9 @@ impl XmlParser {
             }
         }
 
-        Ok(XmlDocument::new(
-            root,
-            global_ns,
-            encoding,
-            self.source.clone(),
-        ))
+        let mut doc = XmlDocument::new(root, global_ns, encoding, self.source.clone());
+        doc.set_prolog(prolog);
+        Ok(doc)
     }
 
     fn parse_xml_declaration(&mut self) -> Result<String, Vec<Diagnostic>> {
@@ -1690,5 +1751,39 @@ mod tests {
             }
             _ => panic!("expected root element"),
         }
+    }
+}
+
+#[cfg(test)]
+mod r26_tests {
+    use super::*;
+
+    #[test]
+    fn dirty_reserialization_preserves_prolog() {
+        let xml = b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><root><a/></root>";
+        let mut doc = parse_xml(xml).expect("parse");
+        // Clean: byte-identical source round-trip
+        assert_eq!(doc.to_bytes(), xml.to_vec());
+        // Mutate the DOM and mark dirty
+        if let XmlNode::Element { children, .. } = &mut doc.root {
+            children.push(XmlNode::Text {
+                text: "added".to_string(),
+                span: ByteSpan {
+                    offset: 0,
+                    length: 5,
+                },
+            });
+        }
+        doc.mark_dirty();
+        let out = doc.to_bytes();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"));
+        assert!(s.contains("added"));
+    }
+
+    #[test]
+    fn escape_helpers_protect_attr_and_text() {
+        assert_eq!(escape_xml_attr(r#"a"b&c<d>e"#), "a&quot;b&amp;c&lt;d&gt;e");
+        assert_eq!(escape_xml_text("a<b>&c"), "a&lt;b&gt;&amp;c");
     }
 }
