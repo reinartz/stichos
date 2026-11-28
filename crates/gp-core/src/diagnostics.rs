@@ -3533,6 +3533,554 @@ impl DiagnosticRegistry {
             },
         );
 
+        // -----------------------------------------------------------------
+        // R26.5-7: codes emitted via Diagnostic::new across the workspace
+        // that were missing from the registry (truth surfaces).
+
+        entries.insert(
+            "CLI-R-001",
+            CodeEntry {
+                code: "CLI-R-001",
+                severity: Severity::Warning,
+                category: "engine",
+                description: "Failed to determine PDF page count: {}",
+            },
+        );
+
+        entries.insert(
+            "ENG-E-003",
+            CodeEntry {
+                code: "ENG-E-003",
+                severity: Severity::Error,
+                category: "engine",
+                description: "invalid spreadsheet IR JSON: {}",
+            },
+        );
+
+        entries.insert(
+            "ENG-E-004",
+            CodeEntry {
+                code: "ENG-E-004",
+                severity: Severity::Error,
+                category: "engine",
+                description: "xlsx creation failed",
+            },
+        );
+
+        entries.insert(
+            "ENG-E-005",
+            CodeEntry {
+                code: "ENG-E-005",
+                severity: Severity::Error,
+                category: "engine",
+                description: "invalid presentation IR JSON: {}",
+            },
+        );
+
+        entries.insert(
+            "ENG-E-006",
+            CodeEntry {
+                code: "ENG-E-006",
+                severity: Severity::Error,
+                category: "engine",
+                description: "pptx creation failed",
+            },
+        );
+
+        entries.insert(
+            "ENG-E-010",
+            CodeEntry {
+                code: "ENG-E-010",
+                severity: Severity::Error,
+                category: "engine",
+                description: "create-as-revisions requires markdown source, got {}",
+            },
+        );
+
+        entries.insert(
+            "ENG-E-011",
+            CodeEntry {
+                code: "ENG-E-011",
+                severity: Severity::Error,
+                category: "engine",
+                description: "export_slide_pngs: requires Windows + `ms-office` feature (stub)",
+            },
+        );
+
+        entries.insert(
+            "ENG-E-012",
+            CodeEntry {
+                code: "ENG-E-012",
+                severity: Severity::Error,
+                category: "engine",
+                description: "validate_open: requires Windows + `ms-office` feature (stub)",
+            },
+        );
+
+        entries.insert(
+            "ENG-E-140",
+            CodeEntry {
+                code: "ENG-E-140",
+                severity: Severity::Error,
+                category: "raster",
+                description: "pdfium: libpdfium.so not found ({})",
+            },
+        );
+
+        entries.insert(
+            "ENG-E-141",
+            CodeEntry {
+                code: "ENG-E-141",
+                severity: Severity::Error,
+                category: "raster",
+                description: "pdfium: invalid PDF ({})",
+            },
+        );
+
+        entries.insert(
+            "ENG-E-142",
+            CodeEntry {
+                code: "ENG-E-142",
+                severity: Severity::Error,
+                category: "raster",
+                description: "pdfium: page {} out of range (PDF has {} pages)",
+            },
+        );
+
+        entries.insert(
+            "ENG-E-143",
+            CodeEntry {
+                code: "ENG-E-143",
+                severity: Severity::Error,
+                category: "raster",
+                description: "pdfium: render failed ({})",
+            },
+        );
+
+        entries.insert(
+            "ENG-E-144",
+            CodeEntry {
+                code: "ENG-E-144",
+                severity: Severity::Error,
+                category: "raster",
+                description: "pdfium: no image in render result ({})",
+            },
+        );
+
+        entries.insert(
+            "ENG-E-145",
+            CodeEntry {
+                code: "ENG-E-145",
+                severity: Severity::Error,
+                category: "raster",
+                description: "pdfium: PNG encode failed ({})",
+            },
+        );
+
+        entries.insert(
+            "ENG-E-146",
+            CodeEntry {
+                code: "ENG-E-146",
+                severity: Severity::Error,
+                category: "raster",
+                description: "pdfium: could not access page ({})",
+            },
+        );
+
+        entries.insert(
+            "ENG-E-200",
+            CodeEntry {
+                code: "ENG-E-200",
+                severity: Severity::Info,
+                category: "raster",
+                description: "pdfium: tool not found or failed",
+            },
+        );
+
+        entries.insert(
+            "ENG-W-011",
+            CodeEntry {
+                code: "ENG-W-011",
+                severity: Severity::Warning,
+                category: "engine",
+                description: "skipped unhandled block: {}",
+            },
+        );
+
+        entries.insert(
+            "GP-E-010",
+            CodeEntry {
+                code: "GP-E-010",
+                severity: Severity::Error,
+                category: "validation",
+                description: "parent element {} not found in after document",
+            },
+        );
+
+        entries.insert(
+            "GP-E-011",
+            CodeEntry {
+                code: "GP-E-011",
+                severity: Severity::Error,
+                category: "validation",
+                description: "anchor healing mismatch: expected {} but got {}",
+            },
+        );
+
+        entries.insert(
+            "GP-F-030",
+            CodeEntry {
+                code: "GP-F-030",
+                severity: Severity::Warning,
+                category: "validation",
+                description: "sheet '{}': stale cache on {} — cached={}, computed={}",
+            },
+        );
+
+        entries.insert(
+            "GP-F-031",
+            CodeEntry {
+                code: "GP-F-031",
+                severity: Severity::Info,
+                category: "validation",
+                description: "sheet '{}': no cache on {} — computed={}",
+            },
+        );
+
+        entries.insert(
+            "GP-F-040",
+            CodeEntry {
+                code: "GP-F-040",
+                severity: Severity::Info,
+                category: "validation",
+                description:
+                    "sheet '{}': formula {} references unresolved cells, using cached value",
+            },
+        );
+
+        entries.insert(
+            "GP-F-050",
+            CodeEntry {
+                code: "GP-F-050",
+                severity: Severity::Warning,
+                category: "validation",
+                description: "sheet '{}': formula parse error on {}: {}",
+            },
+        );
+
+        entries.insert(
+            "GP-I-001",
+            CodeEntry {
+                code: "GP-I-001",
+                severity: Severity::Info,
+                category: "execution",
+                description: "Dry-run: {} ops would modify {} parts",
+            },
+        );
+
+        entries.insert(
+            "GP-I-002",
+            CodeEntry {
+                code: "GP-I-002",
+                severity: Severity::Info,
+                category: "execution",
+                description: "Executor stub: {} ops for {}",
+            },
+        );
+
+        entries.insert(
+            "OOX-E-027",
+            CodeEntry {
+                code: "OOX-E-027",
+                severity: Severity::Error,
+                category: "validation",
+                description: "Sheet '{}' not found in workbook — no mutation applied",
+            },
+        );
+
+        entries.insert(
+            "OOX-E-029",
+            CodeEntry {
+                code: "OOX-E-029",
+                severity: Severity::Error,
+                category: "validation",
+                description: "[Content_Types].xml must not have a CT override for itself",
+            },
+        );
+
+        entries.insert(
+            "OOX-E-031",
+            CodeEntry {
+                code: "OOX-E-031",
+                severity: Severity::Error,
+                category: "validation",
+                description: "Unchanged part '{}' was removed during commit",
+            },
+        );
+
+        entries.insert(
+            "OOX-E-032",
+            CodeEntry {
+                code: "OOX-E-032",
+                severity: Severity::Error,
+                category: "parsing",
+                description: "Failed to read document IR: {}",
+            },
+        );
+
+        entries.insert(
+            "OOX-E-033",
+            CodeEntry {
+                code: "OOX-E-033",
+                severity: Severity::Error,
+                category: "parsing",
+                description: "Failed to deserialize existing document IR: {}",
+            },
+        );
+
+        entries.insert(
+            "OOX-E-034",
+            CodeEntry {
+                code: "OOX-E-034",
+                severity: Severity::Error,
+                category: "parsing",
+                description: "Failed to parse markdown: {}",
+            },
+        );
+
+        entries.insert(
+            "OOX-E-035",
+            CodeEntry {
+                code: "OOX-E-035",
+                severity: Severity::Error,
+                category: "io",
+                description: "Failed to write output: {}",
+            },
+        );
+
+        entries.insert(
+            "OOX-E-040",
+            CodeEntry {
+                code: "OOX-E-040",
+                severity: Severity::Error,
+                category: "validation",
+                description: "pptx write: slide_id '{}' could not be resolved",
+            },
+        );
+
+        entries.insert(
+            "OOX-E-041",
+            CodeEntry {
+                code: "OOX-E-041",
+                severity: Severity::Error,
+                category: "validation",
+                description: "pptx write: shape_id '{}' could not be resolved on the target slide",
+            },
+        );
+
+        entries.insert(
+            "OOX-E-042",
+            CodeEntry {
+                code: "OOX-E-042",
+                severity: Severity::Error,
+                category: "validation",
+                description: "SetTableCellText: no table (a:tbl) found on {}",
+            },
+        );
+
+        entries.insert(
+            "OOX-E-043",
+            CodeEntry {
+                code: "OOX-E-043",
+                severity: Severity::Error,
+                category: "validation",
+                description: "InsertPicture: unsupported mime_type '{}'",
+            },
+        );
+
+        entries.insert(
+            "OOX-E-044",
+            CodeEntry {
+                code: "OOX-E-044",
+                severity: Severity::Error,
+                category: "validation",
+                description: "InsertPicture: no spTree found on {}",
+            },
+        );
+
+        entries.insert(
+            "OOX-W-011",
+            CodeEntry {
+                code: "OOX-W-011",
+                severity: Severity::Warning,
+                category: "parsing",
+                description: "Hyperlink r:id='{}' not found in rels for '{}'",
+            },
+        );
+
+        entries.insert(
+            "OOX-W-012",
+            CodeEntry {
+                code: "OOX-W-012",
+                severity: Severity::Warning,
+                category: "parsing",
+                description: "Image part '{}' referenced by rId '{}' not found — skipping image",
+            },
+        );
+
+        entries.insert(
+            "OOX-W-024",
+            CodeEntry {
+                code: "OOX-W-024",
+                severity: Severity::Warning,
+                category: "unsupported",
+                description: "Operation not applicable to this format",
+            },
+        );
+
+        entries.insert(
+            "OOX-W-031",
+            CodeEntry {
+                code: "OOX-W-031",
+                severity: Severity::Warning,
+                category: "validation",
+                description:
+                    "Worksheet '{}' has sheetData before sheetViews — likely patched out of order",
+            },
+        );
+
+        entries.insert(
+            "OOX-W-032",
+            CodeEntry {
+                code: "OOX-W-032",
+                severity: Severity::Warning,
+                category: "validation",
+                description:
+                    "Sheet name '{}' not found; applying to the workbook's only sheet '{}'",
+            },
+        );
+
+        entries.insert(
+            "OOX-W-033",
+            CodeEntry {
+                code: "OOX-W-033",
+                severity: Severity::Warning,
+                category: "validation",
+                description: "RemoveTable: no table named '{}' on {}",
+            },
+        );
+
+        entries.insert(
+            "OOX-W-042",
+            CodeEntry {
+                code: "OOX-W-042",
+                severity: Severity::Warning,
+                category: "validation",
+                description:
+                    "Could not edit [Content_Types].xml — new parts may lack a content type",
+            },
+        );
+
+        entries.insert(
+            "PAT-E-001",
+            CodeEntry {
+                code: "PAT-E-001",
+                severity: Severity::Error,
+                category: "execution",
+                description: "Execute failed: patch was not accepted",
+            },
+        );
+
+        entries.insert(
+            "PDF-I-003",
+            CodeEntry {
+                code: "PDF-I-003",
+                severity: Severity::Info,
+                category: "parsing",
+                description: "skipping object stream at offset {}",
+            },
+        );
+
+        entries.insert(
+            "POL-I-001",
+            CodeEntry {
+                code: "POL-I-001",
+                severity: Severity::Info,
+                category: "security",
+                description: "{} parts allowed, {} parts denied by policy",
+            },
+        );
+
+        entries.insert(
+            "POTX-E-001",
+            CodeEntry {
+                code: "POTX-E-001",
+                severity: Severity::Error,
+                category: "parsing",
+                description: "Failed to open POTX archive: {}",
+            },
+        );
+
+        entries.insert(
+            "POTX-E-002",
+            CodeEntry {
+                code: "POTX-E-002",
+                severity: Severity::Error,
+                category: "parsing",
+                description: "Failed to read entry {}: {}",
+            },
+        );
+
+        entries.insert(
+            "POTX-E-003",
+            CodeEntry {
+                code: "POTX-E-003",
+                severity: Severity::Error,
+                category: "parsing",
+                description: "Failed to read entry {}: {}",
+            },
+        );
+
+        entries.insert(
+            "POTX-E-004",
+            CodeEntry {
+                code: "POTX-E-004",
+                severity: Severity::Error,
+                category: "io",
+                description: "Failed to write entry: {}",
+            },
+        );
+
+        entries.insert(
+            "POTX-E-005",
+            CodeEntry {
+                code: "POTX-E-005",
+                severity: Severity::Error,
+                category: "io",
+                description: "Failed to write data: {}",
+            },
+        );
+
+        entries.insert(
+            "POTX-E-006",
+            CodeEntry {
+                code: "POTX-E-006",
+                severity: Severity::Error,
+                category: "io",
+                description: "Failed to finish ZIP: {}",
+            },
+        );
+
+        entries.insert(
+            "POTX-W-001",
+            CodeEntry {
+                code: "POTX-W-001",
+                severity: Severity::Warning,
+                category: "validation",
+                description: "[Content_Types].xml does not contain POTX content-type; may not be a valid .potx",
+            },
+        );
+
         Self { entries }
     }
 }

@@ -780,7 +780,10 @@ async fn cmd_inspect(
 ) -> Result<()> {
     let path_str = path.to_string_lossy().to_string();
 
-    // Tabular output path: parse IR and emit CSV/TSV.
+    // Tabular output path: parse IR and emit CSV/TSV. R26.5-7: export_tabular
+    // applies the C14 context budget to rows (cap MAX_TABULAR_ROWS) and closes
+    // the stream with a `# budget: rows_total=… rows_emitted=… truncated=…`
+    // metadata comment, mirroring the JSON path's enforce_inspect_budget.
     if output_format == "csv" || output_format == "tsv" {
         let ir = inspect::parse_document_from_path(&path_str)?;
         let csv = inspect::export_tabular(&ir, output_format)?;
@@ -1491,6 +1494,46 @@ async fn cmd_annotate(path: &std::path::Path, dpi: u32, json: bool) -> Result<()
     Ok(())
 }
 
+/// Map the MCP `inspect_document` `detail` level (plus explicit args) onto the
+/// inspect feature flags (R26.5-7: honor `detail` instead of discarding it).
+///
+/// - `"summary"` (default): structural summary only.
+/// - `"ids"`: summary + element IDs (`--ids`).
+/// - `"full"` / `"detailed"`: `--ids` + styles + media + coordinates.
+/// - Unknown levels degrade to `"summary"`; the registry template for that is
+///   `GP-W-317`, but this pure mapping has no diagnostic channel, so the
+///   degradation is silent by design.
+///
+/// Explicit boolean args (`styles`, `media`, `annots`, `ids`, `coords`,
+/// `bboxes`) and `features[]` entries are always honored (OR'd on top of the
+/// detail level), matching the previous handler behavior.
+pub(crate) fn inspect_detail_flags(
+    detail: &str,
+    args: &serde_json::Value,
+) -> (bool, bool, bool, bool, bool, bool) {
+    let flag = |key: &str| {
+        args.get(key).and_then(|v| v.as_bool()).unwrap_or(false)
+            || args
+                .get("features")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().any(|x| x.as_str() == Some(key)))
+                .unwrap_or(false)
+    };
+    let (d_styles, d_media, d_annots, d_ids, d_coords) = match detail {
+        "ids" => (false, false, false, true, false),
+        "full" | "detailed" => (true, true, false, true, true),
+        _ => (false, false, false, false, false),
+    };
+    (
+        d_styles || flag("styles"),
+        d_media || flag("media"),
+        d_annots || flag("annots"),
+        d_ids || flag("ids"),
+        d_coords || flag("coords"),
+        flag("bboxes"),
+    )
+}
+
 async fn cmd_serve(transport: &str, port: u16) -> Result<()> {
     let mode = match transport {
         "stdio" => mcp::transport::TransportMode::Stdio,
@@ -1509,39 +1552,10 @@ async fn cmd_serve(transport: &str, port: u16) -> Result<()> {
                         .as_str()
                         .ok_or_else(|| "missing required field: path".to_string())?
                         .to_string();
-                    let _detail = args["detail"].as_str().unwrap_or("summary").to_string();
-                    let features: Vec<String> = args["features"]
-                        .as_array()
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|v| v.as_str().map(String::from))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let styles = args
-                        .get("styles")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false)
-                        || features.contains(&"styles".to_string());
-                    let media = args.get("media").and_then(|v| v.as_bool()).unwrap_or(false)
-                        || features.contains(&"media".to_string());
-                    let annots = args
-                        .get("annots")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false)
-                        || features.contains(&"annots".to_string());
-                    let ids = args.get("ids").and_then(|v| v.as_bool()).unwrap_or(false)
-                        || features.contains(&"ids".to_string());
-                    let coords = args
-                        .get("coords")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false)
-                        || features.contains(&"coords".to_string());
-                    let bboxes = args
-                        .get("bboxes")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false)
-                        || features.contains(&"bboxes".to_string());
+                    // R26.5-7: `detail` is honored, not discarded.
+                    let detail = args["detail"].as_str().unwrap_or("summary");
+                    let (styles, media, annots, ids, coords, bboxes) =
+                        inspect_detail_flags(detail, &args);
                     let result = inspect::inspect_document(
                         &path, styles, media, annots, ids, coords, bboxes,
                     )
@@ -3053,6 +3067,46 @@ mod tests {
             "dispatch arms ({}) != spec tools ({})",
             dispatched_tools.len(),
             spec_count
+        );
+    }
+
+    /// R26.5-7: detail → inspect feature-flag mapping for the MCP
+    /// `inspect_document` handler.
+    #[test]
+    fn test_inspect_detail_flags_mapping() {
+        use super::inspect_detail_flags;
+        // (styles, media, annots, ids, coords, bboxes)
+        let empty = serde_json::json!({});
+        assert_eq!(
+            inspect_detail_flags("summary", &empty),
+            (false, false, false, false, false, false)
+        );
+        // default when detail absent behaves like summary
+        assert_eq!(
+            inspect_detail_flags("summary", &empty),
+            inspect_detail_flags("anything-unknown", &empty)
+        );
+        assert_eq!(
+            inspect_detail_flags("ids", &empty),
+            (false, false, false, true, false, false)
+        );
+        assert_eq!(
+            inspect_detail_flags("full", &empty),
+            (true, true, false, true, true, false)
+        );
+        assert_eq!(
+            inspect_detail_flags("detailed", &empty),
+            inspect_detail_flags("full", &empty)
+        );
+        // Explicit booleans and features[] are honored at any detail level.
+        let explicit = serde_json::json!({
+            "bboxes": true,
+            "annots": true,
+            "features": ["media"]
+        });
+        assert_eq!(
+            inspect_detail_flags("ids", &explicit),
+            (false, true, true, true, false, true)
         );
     }
 }

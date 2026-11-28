@@ -849,10 +849,29 @@ fn section_kind_name(kind: &SectionKind) -> &'static str {
     }
 }
 
-/// Export spreadsheet data from an IRDocument as CSV.
+/// Max tabular data rows emitted by a CSV/TSV export before truncation
+/// (R26.5-7). Matches the element cap of the JSON inspect path
+/// (`budget_enforcer::MAX_INSPECT_ELEMENTS`) so both tabular surfaces obey
+/// the same context-budget discipline (C14).
+pub const MAX_TABULAR_ROWS: usize = 1000;
+
+/// Export spreadsheet data from an IRDocument as CSV/TSV with a
+/// context-budget envelope (R26.5-7).
 ///
 /// Walks the tagged tree looking for spreadsheet nodes, extracts cell values
 /// into a 2D grid, and serializes with proper CSV quoting.
+///
+/// Envelope discipline (C14, mirroring the JSON path's
+/// `budget_enforcer::enforce_inspect_budget`): at most
+/// [`MAX_TABULAR_ROWS`] data rows are printed; the true row total is always
+/// reported. The metadata is emitted as a trailing `#` comment line —
+/// `# budget: rows_total=<N> rows_emitted=<M> truncated=<true|false>` —
+/// chosen as the least-surprising form because the existing sheet header is
+/// already a leading `//` comment line: keeping data rows contiguous after
+/// the header preserves naive readers, and a trailing `#` line at EOF is
+/// ignored by comment-skipping parsers while making truncation impossible
+/// to miss. Documents with no tabular sheet still emit the metadata line
+/// (rows_total=0) so the export never fails silently.
 pub fn export_tabular(ir: &IRDocument, format: &str) -> Result<String, anyhow::Error> {
     let is_tsv = format == "tsv";
     let delimiter = if is_tsv { '\t' } else { ',' };
@@ -878,28 +897,35 @@ pub fn export_tabular(ir: &IRDocument, format: &str) -> Result<String, anyhow::E
         }
     }
 
-    if sheets.is_empty() {
-        return Ok(String::new());
-    }
-
-    // Build CSV output — use the first sheet by default
-    let (sheet_name, grid) = &sheets[0];
     let mut output = String::new();
-
-    // Add sheet name as first line comment
-    if !sheet_name.is_empty() {
-        output.push_str(&format!("// Sheet: {}\n", sheet_name));
-    }
-
-    for row in grid {
-        let mut cells: Vec<String> = Vec::new();
-        for cell in row {
-            let val = cell.as_deref().unwrap_or("");
-            cells.push(csv_quote(val, delimiter));
+    let (rows_total, rows_emitted) = if let Some((sheet_name, grid)) = sheets.first() {
+        // Add sheet name as first line comment
+        if !sheet_name.is_empty() {
+            output.push_str(&format!("// Sheet: {}\n", sheet_name));
         }
-        output.push_str(&cells.join(&delimiter.to_string()));
-        output.push('\n');
-    }
+        let total = grid.len();
+        let emitted = total.min(MAX_TABULAR_ROWS);
+        for row in grid.iter().take(emitted) {
+            let mut cells: Vec<String> = Vec::new();
+            for cell in row {
+                let val = cell.as_deref().unwrap_or("");
+                cells.push(csv_quote(val, delimiter));
+            }
+            output.push_str(&cells.join(&delimiter.to_string()));
+            output.push('\n');
+        }
+        (total, emitted)
+    } else {
+        (0, 0)
+    };
+
+    // Trailing budget metadata (C14 envelope for the tabular path).
+    output.push_str(&format!(
+        "# budget: rows_total={} rows_emitted={} truncated={}\n",
+        rows_total,
+        rows_emitted,
+        rows_emitted < rows_total
+    ));
 
     Ok(output)
 }
@@ -1857,6 +1883,79 @@ mod tests {
         let ir = ir_convert::ir_document_from_spreadsheet(&ss);
         let csv = export_tabular(&ir, "csv").unwrap();
         // Column indices must be honoured: "c" stays in column C, "b" in column B.
-        assert_eq!(csv, "// Sheet: Main\na,a,c\n,b,\n");
+        // R26.5-7: the tabular path now ends with the budget metadata comment.
+        assert_eq!(
+            csv,
+            "// Sheet: Main\na,a,c\n,b,\n# budget: rows_total=2 rows_emitted=2 truncated=false\n"
+        );
+    }
+
+    /// R26.5-7: CSV export truncates rows beyond MAX_TABULAR_ROWS and reports
+    /// the true totals in the trailing budget metadata line.
+    #[test]
+    fn test_export_tabular_budget_truncation() {
+        let cell = |row: usize, value: &str| SheetCell {
+            id: ElementId::derive("sheet_cell", &[&row.to_string()], &value),
+            row,
+            col: 0,
+            value: Some(value.to_string()),
+            formula: None,
+            cached_value: None,
+            style_name: None,
+            number_format: None,
+            rich: None,
+        };
+        let rows: Vec<SheetRow> = (0..(MAX_TABULAR_ROWS + 250))
+            .map(|r| SheetRow {
+                id: ElementId::derive("sheet_row", &[&r.to_string()], &r),
+                cells: vec![cell(r, &format!("v{}", r))],
+                height: None,
+                hidden: None,
+            })
+            .collect();
+        let sheet = Sheet {
+            id: ElementId::derive("sheet", &["sheet:0"], &"Big"),
+            name: "Big".into(),
+            rows,
+            merged_ranges: vec![],
+            ..Default::default()
+        };
+        let ss = Spreadsheet {
+            ir_version: IR_VERSION.to_string(),
+            ir_version_migration: None,
+            sheets: vec![sheet],
+            defined_names: vec![],
+        };
+        let ir = ir_convert::ir_document_from_spreadsheet(&ss);
+        let csv = export_tabular(&ir, "csv").unwrap();
+        let lines: Vec<&str> = csv.lines().collect();
+        // 1 header comment + MAX_TABULAR_ROWS data rows + 1 budget line.
+        assert_eq!(lines.len(), MAX_TABULAR_ROWS + 2);
+        let budget = lines.last().unwrap();
+        assert!(budget.starts_with("# budget: "), "{budget}");
+        assert!(budget.contains(&format!("rows_total={}", MAX_TABULAR_ROWS + 250)));
+        assert!(budget.contains(&format!("rows_emitted={}", MAX_TABULAR_ROWS)));
+        assert!(budget.contains("truncated=true"));
+        assert_eq!(lines[1], "v0");
+        assert_eq!(
+            lines[MAX_TABULAR_ROWS],
+            &format!("v{}", MAX_TABULAR_ROWS - 1)
+        );
+    }
+
+    /// R26.5-7: a document with no spreadsheet still emits the budget metadata
+    /// line (rows_total=0) instead of failing silently.
+    #[test]
+    fn test_export_tabular_no_sheets_reports_zero_budget() {
+        let doc = Document {
+            ir_version: IR_VERSION.to_string(),
+            ..Default::default()
+        };
+        let ir = ir_document_from_document(&doc);
+        let csv = export_tabular(&ir, "csv").unwrap();
+        assert_eq!(
+            csv,
+            "# budget: rows_total=0 rows_emitted=0 truncated=false\n"
+        );
     }
 }

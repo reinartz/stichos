@@ -7,6 +7,9 @@ use std::fmt;
 pub enum FeatureState {
     Read,
     Write,
+    /// Both directions verified: the feature is surfaced by the reader and a
+    /// PatchOp route demonstrably changes output bytes.
+    ReadWrite,
     None,
 }
 
@@ -15,47 +18,72 @@ impl fmt::Display for FeatureState {
         match self {
             FeatureState::Read => write!(f, "read"),
             FeatureState::Write => write!(f, "write"),
+            FeatureState::ReadWrite => write!(f, "read_write"),
             FeatureState::None => write!(f, "none"),
         }
     }
 }
 
+impl FeatureState {
+    /// True when the state claims a working write route (Write or ReadWrite).
+    pub fn claims_write(&self) -> bool {
+        matches!(self, FeatureState::Write | FeatureState::ReadWrite)
+    }
+
+    /// True when the state claims a working read surface (Read or ReadWrite).
+    pub fn claims_read(&self) -> bool {
+        matches!(self, FeatureState::Read | FeatureState::ReadWrite)
+    }
+}
+
+/// Measured capability matrix (R26.5-7 "truth surfaces").
+///
+/// Every row is backed by a guard test in
+/// `crates/adapters-ooxml/tests/capability_guard.rs`:
+/// * `Write` — the mapped PatchOp produces byte-different, OPC-valid output.
+/// * `Read` — the feature reaches the reader output (tagged node/kind in the
+///   IR tree, or first-class IR struct population) on the probe file named in
+///   the guard table.
+/// * `ReadWrite` — both of the above pass.
+/// * `None` — no route/surface exists (e.g. theme/slide_size are parsed and
+///   dropped by the pptx reader; charts surface only as an opaque
+///   drawing/graphic frame, not as chart data).
 pub const CAPABILITIES: &[(&str, &[(&str, FeatureState)])] = &[
     (
         "docx",
         &[
-            ("styles", FeatureState::None),
-            ("hyperlinks", FeatureState::None),
-            ("drawings_media", FeatureState::None),
+            ("styles", FeatureState::ReadWrite),
+            ("hyperlinks", FeatureState::ReadWrite),
+            ("drawings_media", FeatureState::ReadWrite),
             ("complex_fields", FeatureState::Read),
-            ("images", FeatureState::None),
+            ("images", FeatureState::ReadWrite),
         ],
     ),
     (
         "xlsx",
         &[
-            ("cell_styles", FeatureState::None),
-            ("freeze_panes", FeatureState::None),
-            ("autofilter", FeatureState::None),
-            ("defined_names", FeatureState::None),
-            ("conditional_formatting", FeatureState::None),
-            ("data_validation", FeatureState::None),
-            ("tables", FeatureState::None),
-            ("protection", FeatureState::None),
-            ("page_setup", FeatureState::None),
-            ("hyperlinks", FeatureState::None),
-            ("number_formats", FeatureState::None),
+            ("cell_styles", FeatureState::Write),
+            ("freeze_panes", FeatureState::ReadWrite),
+            ("autofilter", FeatureState::ReadWrite),
+            ("defined_names", FeatureState::ReadWrite),
+            ("conditional_formatting", FeatureState::ReadWrite),
+            ("data_validation", FeatureState::ReadWrite),
+            ("tables", FeatureState::ReadWrite),
+            ("protection", FeatureState::ReadWrite),
+            ("page_setup", FeatureState::ReadWrite),
+            ("hyperlinks", FeatureState::ReadWrite),
+            ("number_formats", FeatureState::Write),
         ],
     ),
     (
         "pptx",
         &[
-            ("shape_tree", FeatureState::Read),
-            ("placeholders", FeatureState::Read),
-            ("table_cells", FeatureState::Read),
-            ("theme", FeatureState::Read),
-            ("notes", FeatureState::Read),
-            ("slide_size", FeatureState::Read),
+            ("shape_tree", FeatureState::ReadWrite),
+            ("placeholders", FeatureState::ReadWrite),
+            ("table_cells", FeatureState::ReadWrite),
+            ("theme", FeatureState::None),
+            ("notes", FeatureState::ReadWrite),
+            ("slide_size", FeatureState::None),
             ("charts", FeatureState::Read),
         ],
     ),
@@ -64,7 +92,7 @@ pub const CAPABILITIES: &[(&str, &[(&str, FeatureState)])] = &[
         &[
             ("capability_matrix", FeatureState::Read),
             ("inspect_flags", FeatureState::Read),
-            ("csv_export", FeatureState::None),
+            ("csv_export", FeatureState::Read),
         ],
     ),
 ];
@@ -82,39 +110,103 @@ pub fn capabilities_json() -> String {
     serde_json::to_string_pretty(&output).unwrap_or_default()
 }
 
+/// Look up the advertised state for a (format, feature) pair.
+pub fn capability_state(format: &str, feature: &str) -> Option<FeatureState> {
+    CAPABILITIES
+        .iter()
+        .find(|(f, _)| *f == format)
+        .and_then(|(_, features)| {
+            features
+                .iter()
+                .find(|(name, _)| *name == feature)
+                .map(|(_, state)| *state)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Every advertised state must round-trip through Display/serde with
+    /// lowercase names and be classified consistently by claims_read/write.
     #[test]
-    fn test_no_false_write_claims() {
-        let json = capabilities_json();
-        // Verify no feature is claimed as write when it shouldn't be
-        let pptx_section: &str = &json[json.find(r#""pptx""#).unwrap_or(0)..];
-        let pptx_end = pptx_section
-            .find(r#""cross""#)
-            .unwrap_or(pptx_section.len());
-        assert!(
-            !pptx_section[..pptx_end].contains(r#""write""#),
-            "PPTX should not claim write"
-        );
+    fn test_state_names_lowercase_and_classified() {
+        for (format, features) in CAPABILITIES {
+            for (feature, state) in *features {
+                let text = format!("{}", state);
+                assert_eq!(
+                    text,
+                    text.to_lowercase(),
+                    "{}.{} state text must be lowercase",
+                    format,
+                    feature
+                );
+                match state {
+                    FeatureState::Read => {
+                        assert!(state.claims_read());
+                        assert!(!state.claims_write());
+                        assert_eq!(text, "read");
+                    }
+                    FeatureState::Write => {
+                        assert!(state.claims_write());
+                        assert!(!state.claims_read());
+                        assert_eq!(text, "write");
+                    }
+                    FeatureState::ReadWrite => {
+                        assert!(state.claims_read());
+                        assert!(state.claims_write());
+                        assert_eq!(text, "read_write");
+                    }
+                    FeatureState::None => {
+                        assert!(!state.claims_read());
+                        assert!(!state.claims_write());
+                        assert_eq!(text, "none");
+                    }
+                }
+            }
+        }
     }
 
+    /// capabilities_json renders every format section and every state name
+    /// actually used by the table.
     #[test]
     fn test_capabilities_json_valid() {
         let json = capabilities_json();
-        assert!(json.contains("charts"));
-        assert!(json.contains("read"));
+        let parsed: serde_json::Value =
+            serde_json::from_str(&json).expect("capabilities_json must be valid JSON");
+        let caps = parsed
+            .get("capabilities")
+            .and_then(|c| c.as_object())
+            .expect("capabilities object");
+        for (format, features) in CAPABILITIES {
+            let section = caps
+                .get(*format)
+                .and_then(|s| s.as_object())
+                .unwrap_or_else(|| panic!("missing section for {}", format));
+            for (feature, state) in *features {
+                assert_eq!(
+                    section.get(*feature).and_then(|v| v.as_str()),
+                    Some(format!("{}", state)).as_deref(),
+                    "{}.{} misrendered",
+                    format,
+                    feature
+                );
+            }
+        }
     }
 
     #[test]
-    fn test_xlsx_no_write_claims() {
-        let json = capabilities_json();
-        let xlsx_section: &str = &json[json.find(r#""xlsx""#).unwrap_or(0)..];
-        let xlsx_end = xlsx_section.find(r#""pptx""#).unwrap_or(xlsx_section.len());
-        assert!(
-            !xlsx_section[..xlsx_end].contains(r#""write""#),
-            "XLSX should not claim write"
+    fn test_capability_state_lookup() {
+        assert_eq!(
+            capability_state("xlsx", "freeze_panes"),
+            Some(FeatureState::ReadWrite)
         );
+        assert_eq!(
+            capability_state("docx", "styles"),
+            Some(FeatureState::ReadWrite)
+        );
+        assert_eq!(capability_state("pptx", "theme"), Some(FeatureState::None));
+        assert_eq!(capability_state("nope", "nope"), None);
+        assert_eq!(capability_state("docx", "nope"), None);
     }
 }
