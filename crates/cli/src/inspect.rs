@@ -53,7 +53,16 @@ fn parse_document(bytes: &[u8], path: &str) -> Result<IRDocument, anyhow::Error>
             .map_err(|diags| anyhow::anyhow!("docx parse failed: {:?}", diags))?;
         let doc: Document = serde_json::from_slice(&result.ir)
             .map_err(|e| anyhow::anyhow!("failed to deserialize docx IR: {}", e))?;
-        Ok(ir_document_from_document(&doc))
+        let mut ir = ir_document_from_document(&doc);
+        // R26.5-4: surface comments / revisions / drawings+media / hyperlinks
+        // as tagged feature nodes on the document root. Best-effort: if the
+        // package cannot be re-opened, the tree stays as the plain body tree.
+        if let Ok(pkg) = adapters_ooxml::opc::parse_opc(bytes) {
+            ir.root
+                .children
+                .extend(adapters_ooxml::docx::docx_feature_nodes(&pkg));
+        }
+        Ok(ir)
     } else if ext.ends_with(".xlsx") {
         let package = adapters_ooxml::opc::parse_opc(bytes)
             .map_err(|diags| anyhow::anyhow!("xlsx OPC parse failed: {:?}", diags))?;
@@ -335,7 +344,8 @@ fn collect_bboxes(node: &TaggedNode, bboxes: &mut Vec<serde_json::Value>) {
 /// Collect drawing bounding boxes from a tagged section subtree.
 fn collect_drawing_coords(node: &TaggedNode) -> Vec<serde_json::Value> {
     let mut out = Vec::new();
-    if node.tag == "drawing" {
+    // R26.5-4: accept prefixed `drawing:<name-or-id>` feature tags too.
+    if node.tag == "drawing" || node.tag.starts_with("drawing:") {
         if let Some(bbox_pt) = node.bbox {
             out.push(json!({
                 "id": node.id.as_str(),
@@ -385,20 +395,11 @@ fn count_features(nodes: &[TaggedNode]) -> (usize, usize, usize, usize, usize, u
                 cells += c2;
                 merged += m;
             }
-            "__cell_count" => {
-                if let Some(ref s) = node.alt_text {
-                    if let Ok(v) = s.parse::<usize>() {
-                        cells = v;
-                    }
-                }
-            }
-            "__merged_count" => {
-                if let Some(ref s) = node.alt_text {
-                    if let Ok(v) = s.parse::<usize>() {
-                        merged = v;
-                    }
-                }
-            }
+            // R26.5-4: docx feature nodes carry the kind in the tag
+            // (e.g. `drawing:Picture 1`). (The old `__cell_count` /
+            // `__merged_count` pseudo-node arms were dead: those producers
+            // were removed at 0035e44.)
+            t if t.starts_with("drawing:") => drawings += 1,
             _ => {}
         }
         let (p, t, d, l, c2, m) = count_features(&node.children);
@@ -434,111 +435,116 @@ fn build_fidelity_budget(ir: &IRDocument) -> serde_json::Value {
 }
 
 /// Build styles block from a Document IR.
+///
+/// R26.5-4 fix: `ir.root` IS the `"document"` node for document-type IRs —
+/// the old code scanned `ir.root.children` for a `"document"` tag, never
+/// matched, and always returned `None`. We now operate on `ir.root` directly
+/// (still recursing via `collect_style_info`). The `resolved_styles` gate
+/// keeps `--styles` output byte-identical for formats that never populate it
+/// (xlsx/pptx/odt/pdf roots are wrappers or `"pdf"`, so they are unaffected).
 fn build_styles_block(ir: &IRDocument) -> Option<serde_json::Value> {
-    // Walk the tagged tree to find document sections, then extract styles info
-    for node in &ir.root.children {
-        if node.tag == "document" {
-            // Look for style-related children in the tree
-            let mut style_entries: Vec<serde_json::Value> = Vec::new();
-            let mut numbering_entries: Vec<serde_json::Value> = Vec::new();
-            let mut doc_props: Option<serde_json::Value> = None;
+    if ir.root.tag != "document" || ir.resolved_styles.is_none() {
+        return None;
+    }
 
-            // Recursively collect style info from tagged tree
-            collect_style_info(
-                node,
-                &mut style_entries,
-                &mut numbering_entries,
-                &mut doc_props,
+    // Walk the tagged tree from the document root, extracting styles info
+    let mut style_entries: Vec<serde_json::Value> = Vec::new();
+    let mut numbering_entries: Vec<serde_json::Value> = Vec::new();
+    let mut doc_props: Option<serde_json::Value> = None;
+
+    // Recursively collect style info from tagged tree
+    collect_style_info(
+        &ir.root,
+        &mut style_entries,
+        &mut numbering_entries,
+        &mut doc_props,
+    );
+
+    // Build result object
+    let mut result = serde_json::Map::new();
+
+    // Include resolved styles from the IR (folded style chain)
+    if let Some(ref resolved) = ir.resolved_styles {
+        let mut resolved_map = serde_json::Map::new();
+        if !resolved.para_styles.is_empty() {
+            let para_styles: Vec<_> = resolved
+                .para_styles
+                .iter()
+                .map(|(name, style)| {
+                    json!({
+                        "name": name,
+                        "font_family": style.font_family,
+                        "font_size_pt": style.font_size_pt,
+                        "bold": style.bold,
+                        "italic": style.italic,
+                        "color": style.color,
+                        "fill_color": style.fill_color,
+                        "line_color": style.line_color,
+                    })
+                })
+                .collect();
+            resolved_map.insert(
+                "paragraph_styles".to_string(),
+                serde_json::Value::Array(para_styles),
             );
-
-            // Build result object
-            let mut result = serde_json::Map::new();
-
-            // Include resolved styles from the IR (folded style chain)
-            if let Some(ref resolved) = ir.resolved_styles {
-                let mut resolved_map = serde_json::Map::new();
-                if !resolved.para_styles.is_empty() {
-                    let para_styles: Vec<_> = resolved
-                        .para_styles
-                        .iter()
-                        .map(|(name, style)| {
-                            json!({
-                                "name": name,
-                                "font_family": style.font_family,
-                                "font_size_pt": style.font_size_pt,
-                                "bold": style.bold,
-                                "italic": style.italic,
-                                "color": style.color,
-                                "fill_color": style.fill_color,
-                                "line_color": style.line_color,
-                            })
-                        })
-                        .collect();
-                    resolved_map.insert(
-                        "paragraph_styles".to_string(),
-                        serde_json::Value::Array(para_styles),
-                    );
-                }
-                if !resolved.char_styles.is_empty() {
-                    let char_styles: Vec<_> = resolved
-                        .char_styles
-                        .iter()
-                        .map(|(name, style)| {
-                            json!({
-                                "name": name,
-                                "font_family": style.font_family,
-                                "font_size_pt": style.font_size_pt,
-                                "bold": style.bold,
-                                "italic": style.italic,
-                                "color": style.color,
-                                "fill_color": style.fill_color,
-                                "line_color": style.line_color,
-                            })
-                        })
-                        .collect();
-                    resolved_map.insert(
-                        "character_styles".to_string(),
-                        serde_json::Value::Array(char_styles),
-                    );
-                }
-                if !resolved_map.is_empty() {
-                    result.insert(
-                        "resolved_styles".to_string(),
-                        serde_json::Value::Object(resolved_map),
-                    );
-                }
-            }
-
-            if style_entries.is_empty()
-                && numbering_entries.is_empty()
-                && doc_props.is_none()
-                && result.is_empty()
-            {
-                return None;
-            }
-
-            if !style_entries.is_empty() {
-                result.insert(
-                    "styles".to_string(),
-                    serde_json::Value::Array(style_entries),
-                );
-            }
-            if !numbering_entries.is_empty() {
-                result.insert(
-                    "numbering".to_string(),
-                    serde_json::Value::Array(numbering_entries),
-                );
-            }
-            if let Some(props) = doc_props {
-                result.insert("doc_props".to_string(), props);
-            }
-            if result.is_empty() {
-                return None;
-            }
-            return Some(serde_json::Value::Object(result));
+        }
+        if !resolved.char_styles.is_empty() {
+            let char_styles: Vec<_> = resolved
+                .char_styles
+                .iter()
+                .map(|(name, style)| {
+                    json!({
+                        "name": name,
+                        "font_family": style.font_family,
+                        "font_size_pt": style.font_size_pt,
+                        "bold": style.bold,
+                        "italic": style.italic,
+                        "color": style.color,
+                        "fill_color": style.fill_color,
+                        "line_color": style.line_color,
+                    })
+                })
+                .collect();
+            resolved_map.insert(
+                "character_styles".to_string(),
+                serde_json::Value::Array(char_styles),
+            );
+        }
+        if !resolved_map.is_empty() {
+            result.insert(
+                "resolved_styles".to_string(),
+                serde_json::Value::Object(resolved_map),
+            );
         }
     }
-    None
+
+    if style_entries.is_empty()
+        && numbering_entries.is_empty()
+        && doc_props.is_none()
+        && result.is_empty()
+    {
+        return None;
+    }
+
+    if !style_entries.is_empty() {
+        result.insert(
+            "styles".to_string(),
+            serde_json::Value::Array(style_entries),
+        );
+    }
+    if !numbering_entries.is_empty() {
+        result.insert(
+            "numbering".to_string(),
+            serde_json::Value::Array(numbering_entries),
+        );
+    }
+    if let Some(props) = doc_props {
+        result.insert("doc_props".to_string(), props);
+    }
+    if result.is_empty() {
+        return None;
+    }
+    Some(serde_json::Value::Object(result))
 }
 
 /// Recursively collect style information from tagged tree nodes.
@@ -603,7 +609,8 @@ fn collect_drawings(
     drawings: &mut Vec<serde_json::Value>,
     total_bytes: &mut usize,
 ) {
-    if node.tag == "drawing" {
+    // R26.5-4: docx feature drawings are tagged `drawing:<name-or-id>`.
+    if node.tag == "drawing" || node.tag.starts_with("drawing:") {
         let data_len = node.alt_text.as_deref().map_or(0, |alt| {
             // Parse "mime_typexdata_len" format from alt_text
             alt.split('x')
@@ -665,6 +672,10 @@ fn collect_annotation_counts(
         "comment" | "Comment" => *comments += 1,
         "tracked_change" | "TrackedChange" | "insertion" | "deletion" => *tracked_changes += 1,
         "revision" | "Revision" => *revisions += 1,
+        // R26.5-4: docx feature nodes embed their identity in the tag
+        // (`comment:<id>`, `revision:insert:<id>`, `revision:delete:<id>`).
+        t if t.starts_with("comment:") => *comments += 1,
+        t if t.starts_with("revision:") => *revisions += 1,
         _ => {}
     }
     for child in &node.children {
