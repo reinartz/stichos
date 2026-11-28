@@ -2,7 +2,7 @@
   "__budget": {
     "elements_count": 5,
     "image_count": 0,
-    "tokens_est": 448
+    "tokens_est": 452
   },
   "bboxes": [],
   "coordinates": [],
@@ -51,6 +51,7 @@
     "layout:layout-ppt/slideLayouts/slideLayout9.xml": 1,
     "master:master-ppt/slideMasters/slideMaster1.xml": 1,
     "presentation": 1,
+    "shape:image": 1,
     "shape:text": 1,
     "slide:0": 1
   },
@@ -70,5 +71,5 @@
     "slide_count": 1
   },
   "tool": "inspect_document",
-  "total_elements": 16
+  "total_elements": 17
 }

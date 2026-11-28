@@ -537,10 +537,26 @@ fn test_xlsx_read_styles() {
 }
 
 // ---------------------------------------------------------------------------
+/// Parse the corpus deck's Presentation IR (for real element ids).
+fn ir_pres(pkg: &adapters_ooxml::opc::OpcPackage) -> gp_core::ir::Presentation {
+    let rr = adapters_ooxml::pptx::read_pptx(pkg).expect("read corpus pptx IR");
+    serde_json::from_slice(&rr.ir).expect("parse Presentation IR JSON")
+}
+
+/// 1x1 red PNG.
+fn tiny_png() -> Vec<u8> {
+    hex::decode(
+        "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c4944415408d763f8cfc000000301010018dd8db00000000049454e44ae426082",
+    )
+    .expect("valid png hex")
+}
+
 // PPTX semantic tests
 // ---------------------------------------------------------------------------
 
-/// test_pptx_shape_write — apply SetShapeProps PatchOp, verify spPr modified.
+/// test_pptx_shape_write — apply SetShapeProps PatchOp against a real IR
+/// shape id, verify the slide part actually changed (R26.5-6c: bogus ids must
+/// error, real ids must modify).
 #[test]
 fn test_pptx_shape_write() {
     let files = corpus_files("pptx");
@@ -549,10 +565,12 @@ fn test_pptx_shape_write() {
     }
     let data = std::fs::read(files.first().unwrap()).expect("read corpus pptx");
     let pkg = adapters_ooxml::opc::parse_opc(&data).expect("parse pptx");
-    // Apply SetShapeProps PatchOp
+    let pres = ir_pres(&pkg);
+    let slide = pres.slides.first().expect("corpus deck has slides");
+    let shape = slide.elements.first().expect("corpus slide has shapes");
     let op = gp_core::patch::PatchOp::SetShapeProps {
-        slide_id: "1".into(),
-        shape_id: "sp1".into(),
+        slide_id: slide.id.to_string(),
+        shape_id: shape.id.to_string(),
         x_pt: Some(100.0),
         y_pt: Some(50.0),
         width_pt: Some(200.0),
@@ -562,32 +580,35 @@ fn test_pptx_shape_write() {
         line_color: Some("#101A2E".into()),
         line_width_pt: None,
     };
-    let writer = adapters_ooxml::pptx_writer::PptxPatchWriter::new(&pkg, vec![op]);
-    let result = writer.write();
-    // Verify the patch actually modified the document
-    match result {
-        Ok(patch_result) => {
-            assert_patch_applied(
-                &data,
-                &patch_result.output,
-                &patch_result.diagnostics,
-                "test_pptx_shape_write",
-                // The corpus PPTX slide shapes use different IDs than "sp1", so
-                // find_shape_node returns None and no mutations are created.
-                None,
-            );
-        }
-        Err(diags) => {
-            let has_errors = diags
-                .iter()
-                .any(|d| d.severity == gp_core::diagnostics::Severity::Error);
-            assert!(
-                !has_errors,
-                "test_pptx_shape_write: SetShapeProps should not produce errors: {:?}",
-                diags
-            );
-        }
-    }
+    let patch_result = adapters_ooxml::pptx_writer::PptxPatchWriter::new(&pkg, vec![op])
+        .write()
+        .expect("SetShapeProps on a real shape must succeed");
+    assert_patch_applied(
+        &data,
+        &patch_result.output,
+        &patch_result.diagnostics,
+        "test_pptx_shape_write",
+        None,
+    );
+    // An unresolvable shape id must error, not silently no-op.
+    let bad = gp_core::patch::PatchOp::SetShapeProps {
+        slide_id: slide.id.to_string(),
+        shape_id: "no-such-shape".into(),
+        x_pt: Some(1.0),
+        y_pt: None,
+        width_pt: None,
+        height_pt: None,
+        rotation: None,
+        fill_color: None,
+        line_color: None,
+        line_width_pt: None,
+    };
+    assert!(
+        adapters_ooxml::pptx_writer::PptxPatchWriter::new(&pkg, vec![bad])
+            .write()
+            .is_err(),
+        "unresolvable shape id must be rejected"
+    );
 }
 
 /// test_pptx_notes_write — apply SetSlideNotes PatchOp.
@@ -1081,7 +1102,8 @@ fn test_xlsx_remove_table_write() {
 // PPTX remaining PatchOps
 // ---------------------------------------------------------------------------
 
-/// test_pptx_insert_picture_write — apply InsertPicture PatchOp.
+/// test_pptx_insert_picture_write — apply InsertPicture with real bytes:
+/// the output must gain a media part (R26.5-6c).
 #[test]
 fn test_pptx_insert_picture_write() {
     let files = corpus_files("pptx");
@@ -1091,8 +1113,8 @@ fn test_pptx_insert_picture_write() {
     let data = std::fs::read(files.first().unwrap()).expect("read corpus pptx");
     let pkg = adapters_ooxml::opc::parse_opc(&data).expect("parse pptx");
     let op = gp_core::patch::PatchOp::InsertPicture {
-        slide_id: "1".into(),
-        data: vec![],
+        slide_id: "0".into(),
+        data: tiny_png(),
         mime_type: "image/png".into(),
         alt_text: Some("Image".into()),
         x_pt: Some(100.0),
@@ -1100,28 +1122,48 @@ fn test_pptx_insert_picture_write() {
         width_pt: Some(200.0),
         height_pt: Some(100.0),
     };
-    let writer = adapters_ooxml::pptx_writer::PptxPatchWriter::new(&pkg, vec![op]);
-    let result = writer.write();
-    match result {
-        Ok(patch_result) => {
-            let out_pkg = adapters_ooxml::opc::parse_opc(&patch_result.output)
-                .expect("patch output should be valid opc");
-            assert!(!out_pkg.parts.is_empty(), "output should have parts");
-        }
-        Err(diags) => {
-            let has_errors = diags
-                .iter()
-                .any(|d| d.severity == gp_core::diagnostics::Severity::Error);
-            assert!(
-                !has_errors,
-                "InsertPicture should not produce errors: {:?}",
-                diags
-            );
-        }
-    }
+    let patch_result = adapters_ooxml::pptx_writer::PptxPatchWriter::new(&pkg, vec![op])
+        .write()
+        .expect("InsertPicture must succeed");
+    assert_patch_applied(
+        &data,
+        &patch_result.output,
+        &patch_result.diagnostics,
+        "test_pptx_insert_picture_write",
+        None,
+    );
+    let out_names: Vec<String> = adapters_ooxml::opc::parse_opc(&patch_result.output)
+        .expect("patch output valid opc")
+        .parts
+        .iter()
+        .map(|p| p.uri.clone())
+        .collect();
+    assert!(
+        out_names.iter().any(|n| n.starts_with("ppt/media/image")),
+        "a media part must be added: {:?}",
+        out_names
+    );
+    // Empty picture data must be rejected, not silently accepted.
+    let bad = gp_core::patch::PatchOp::InsertPicture {
+        slide_id: "0".into(),
+        data: vec![],
+        mime_type: "image/png".into(),
+        alt_text: None,
+        x_pt: None,
+        y_pt: None,
+        width_pt: None,
+        height_pt: None,
+    };
+    assert!(
+        adapters_ooxml::pptx_writer::PptxPatchWriter::new(&pkg, vec![bad])
+            .write()
+            .is_err(),
+        "empty picture data must be rejected"
+    );
 }
 
-/// test_pptx_slide_text_write — apply SetSlideText PatchOp.
+/// test_pptx_slide_text_write — apply SetSlideText against a real IR shape:
+/// the intended text must appear in the output (R26.5-6c).
 #[test]
 fn test_pptx_slide_text_write() {
     let files = corpus_files("pptx");
@@ -1130,68 +1172,75 @@ fn test_pptx_slide_text_write() {
     }
     let data = std::fs::read(files.first().unwrap()).expect("read corpus pptx");
     let pkg = adapters_ooxml::opc::parse_opc(&data).expect("parse pptx");
+    let pres = ir_pres(&pkg);
+    let slide = pres.slides.first().expect("corpus deck has slides");
+    let shape = slide
+        .elements
+        .iter()
+        .find(|e| e.text.is_some())
+        .expect("corpus slide has a text shape");
     let op = gp_core::patch::PatchOp::SetSlideText {
-        slide_id: "1".into(),
-        shape_id: "title".into(),
+        slide_id: slide.id.to_string(),
+        shape_id: shape.id.to_string(),
         text: "New Title".into(),
     };
-    let writer = adapters_ooxml::pptx_writer::PptxPatchWriter::new(&pkg, vec![op]);
-    let result = writer.write();
-    match result {
-        Ok(patch_result) => {
-            let out_pkg = adapters_ooxml::opc::parse_opc(&patch_result.output)
-                .expect("patch output should be valid opc");
-            assert!(!out_pkg.parts.is_empty(), "output should have parts");
-        }
-        Err(diags) => {
-            let has_errors = diags
-                .iter()
-                .any(|d| d.severity == gp_core::diagnostics::Severity::Error);
-            assert!(
-                !has_errors,
-                "SetSlideText should not produce errors: {:?}",
-                diags
-            );
-        }
-    }
+    let patch_result = adapters_ooxml::pptx_writer::PptxPatchWriter::new(&pkg, vec![op])
+        .write()
+        .expect("SetSlideText on a real shape must succeed");
+    assert_patch_applied(
+        &data,
+        &patch_result.output,
+        &patch_result.diagnostics,
+        "test_pptx_slide_text_write",
+        Some("New Title"),
+    );
 }
 
-/// test_pptx_table_cell_text_write — apply SetTableCellText PatchOp.
+/// test_pptx_table_cell_text_write — find the first corpus deck that has a
+/// table, set a cell, and verify the text lands in the output (R26.5-6c).
 #[test]
 fn test_pptx_table_cell_text_write() {
     let files = corpus_files("pptx");
-    if files.is_empty() {
-        return;
+    let mut chosen: Option<(Vec<u8>, String)> = None;
+    for file in &files {
+        let data = std::fs::read(file).expect("read corpus pptx");
+        let pkg = match adapters_ooxml::opc::parse_opc(&data) {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        let pres = ir_pres(&pkg);
+        if let Some(slide) = pres.slides.iter().find(|s| {
+            s.elements
+                .iter()
+                .any(|e| e.kind == gp_core::ir::SlideElementKind::Table)
+        }) {
+            chosen = Some((data, slide.id.to_string()));
+            break;
+        }
     }
-    let data = std::fs::read(files.first().unwrap()).expect("read corpus pptx");
+    let (data, slide_id) = match chosen {
+        Some(c) => c,
+        None => return, // no corpus deck with a table
+    };
     let pkg = adapters_ooxml::opc::parse_opc(&data).expect("parse pptx");
     let op = gp_core::patch::PatchOp::SetTableCellText {
-        slide_id: "1".into(),
-        table_row: 0,
-        table_col: 0,
-        text: "Cell".into(),
+        slide_id,
+        table_row: 1,
+        table_col: 1,
+        text: "CellPatch".into(),
         bold: Some(true),
         italic: Some(false),
     };
-    let writer = adapters_ooxml::pptx_writer::PptxPatchWriter::new(&pkg, vec![op]);
-    let result = writer.write();
-    match result {
-        Ok(patch_result) => {
-            let out_pkg = adapters_ooxml::opc::parse_opc(&patch_result.output)
-                .expect("patch output should be valid opc");
-            assert!(!out_pkg.parts.is_empty(), "output should have parts");
-        }
-        Err(diags) => {
-            let has_errors = diags
-                .iter()
-                .any(|d| d.severity == gp_core::diagnostics::Severity::Error);
-            assert!(
-                !has_errors,
-                "SetTableCellText should not produce errors: {:?}",
-                diags
-            );
-        }
-    }
+    let patch_result = adapters_ooxml::pptx_writer::PptxPatchWriter::new(&pkg, vec![op])
+        .write()
+        .expect("SetTableCellText on a real cell must succeed");
+    assert_patch_applied(
+        &data,
+        &patch_result.output,
+        &patch_result.diagnostics,
+        "test_pptx_table_cell_text_write",
+        Some("CellPatch"),
+    );
 }
 
 // ---------------------------------------------------------------------------
