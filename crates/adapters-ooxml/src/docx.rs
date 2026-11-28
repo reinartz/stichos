@@ -2522,6 +2522,364 @@ fn detect_mime_from_uri(uri: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// R26.5-4: Tagged feature nodes (comments, revisions, drawings/media,
+// hyperlinks) for the `inspect --ids` surface.
+// ---------------------------------------------------------------------------
+
+/// Collect feature-tagged tree nodes for the tagged IR tree / `inspect` output.
+///
+/// Walks `word/comments.xml` and `word/document.xml` directly (with OPC rels
+/// access) and returns tagged nodes for features the generic
+/// `Document` → tagged-tree conversion cannot express (raw revision ids,
+/// drawing names, media part URIs):
+///
+/// * `comment:<w:id>` — one per `w:comment`; author in `alt_text`.
+/// * `revision:insert:<w:id>` / `revision:delete:<w:id>` — one per `w:ins` /
+///   `w:del`, including empty-body and self-closing ones; author and date in
+///   `alt_text` (`"author=<a> date=<d>"`).
+/// * `drawing:<name-or-id>` — one per `w:drawing`; bbox from `wp:extent`
+///   (EMU → pt); when a `pic:blip/@r:embed` resolves through the part rels, a
+///   `media:<part-uri>` child node is attached.
+/// * `hyperlink:<target>` — one per `w:hyperlink`; external targets resolved
+///   from `r:id` through `word/_rels/document.xml.rels`, internal anchors as
+///   `hyperlink:#<anchor>`.
+///
+/// IDs use `ElementId::derive` / `content_anchored` exactly like the rest of
+/// the docx read path. Best-effort: missing parts or parse errors simply
+/// yield fewer nodes; no diagnostics are produced.
+pub fn docx_feature_nodes(package: &OpcPackage) -> Vec<TaggedNode> {
+    let mut nodes: Vec<TaggedNode> = Vec::new();
+
+    // Comments from word/comments.xml (document order).
+    if let Ok(comments_part) = find_part(package, "word/comments.xml") {
+        if let Ok(xd) = parse_xml(&comments_part.data) {
+            collect_comment_feature_nodes(&xd.root, &mut nodes);
+        }
+    }
+
+    if let Ok(doc_part) = find_document_part(package) {
+        if let Ok(xd) = parse_xml(&doc_part.data) {
+            let mut rev_seen: usize = 0;
+            collect_revision_feature_nodes(&xd.root, &mut nodes, &mut rev_seen);
+            let mut draw_seen: usize = 0;
+            collect_drawing_feature_nodes(
+                &xd.root,
+                package,
+                "word/document.xml",
+                &mut nodes,
+                &mut draw_seen,
+            );
+            let mut link_seen: usize = 0;
+            collect_hyperlink_feature_nodes(
+                &xd.root,
+                package,
+                "word/document.xml",
+                &mut nodes,
+                &mut link_seen,
+            );
+        }
+    }
+
+    nodes
+}
+
+/// Collect `comment:<w:id>` nodes from a parsed `word/comments.xml` tree.
+fn collect_comment_feature_nodes(node: &XmlNode, out: &mut Vec<TaggedNode>) {
+    if let XmlNode::Element {
+        name,
+        attributes,
+        children,
+        ..
+    } = node
+    {
+        if is_word_elem(name, "comment") {
+            if let Some(comment_id) = get_attr_value(attributes, "id") {
+                let author = get_attr_value(attributes, "author").unwrap_or_default();
+                // Same ID recipe as `read_comments` so tree IDs match
+                // `Document.comments[].id`.
+                out.push(TaggedNode {
+                    id: ElementId::derive("comment", &["comment", &comment_id], &author),
+                    tag: format!("comment:{comment_id}"),
+                    alt_text: Some(author),
+                    bbox: None,
+                    children: vec![],
+                });
+            }
+        }
+        for child in children {
+            collect_comment_feature_nodes(child, out);
+        }
+    }
+}
+
+/// Collect `revision:insert:<w:id>` / `revision:delete:<w:id>` nodes from
+/// `w:ins` / `w:del` elements in document order.
+fn collect_revision_feature_nodes(node: &XmlNode, out: &mut Vec<TaggedNode>, seen: &mut usize) {
+    if let XmlNode::Element {
+        name,
+        attributes,
+        children,
+        ..
+    } = node
+    {
+        let kind = if is_word_elem(name, "ins") {
+            Some("insert")
+        } else if is_word_elem(name, "del") {
+            Some("delete")
+        } else {
+            None
+        };
+        if let Some(kind) = kind {
+            // w:id is optional in the schema; fall back to the document-order
+            // ordinal so the tag is always well-formed.
+            let revision_id =
+                get_attr_value(attributes, "id").unwrap_or_else(|| format!("n{seen}"));
+            let author = get_attr_value(attributes, "author");
+            let date = get_attr_value(attributes, "date");
+            let alt = match (author.as_deref(), date.as_deref()) {
+                (Some(a), Some(d)) => format!("author={a} date={d}"),
+                (Some(a), None) => format!("author={a}"),
+                (None, Some(d)) => format!("date={d}"),
+                (None, None) => String::new(),
+            };
+            out.push(TaggedNode {
+                id: ElementId::derive(
+                    "revision",
+                    &["revision", kind, &revision_id],
+                    &(&author, &date),
+                ),
+                tag: format!("revision:{kind}:{revision_id}"),
+                alt_text: Some(alt),
+                bbox: None,
+                children: vec![],
+            });
+            *seen += 1;
+        }
+        for child in children {
+            collect_revision_feature_nodes(child, out, seen);
+        }
+    }
+}
+
+/// Attributes harvested from one `w:drawing` subtree.
+#[derive(Default)]
+struct DrawingFeature {
+    doc_pr_name: Option<String>,
+    doc_pr_id: Option<String>,
+    extent_cx: Option<f64>,
+    extent_cy: Option<f64>,
+    blip_embeds: Vec<String>,
+}
+
+/// Scan a `w:drawing` subtree for `wp:docPr`, the first `wp:extent`, and any
+/// `a:blip/@r:embed` relationship ids.
+fn scan_drawing_feature(node: &XmlNode, feat: &mut DrawingFeature) {
+    if let XmlNode::Element {
+        name,
+        attributes,
+        children,
+        ..
+    } = node
+    {
+        if is_elem(name, "wp", "docPr") {
+            if feat.doc_pr_name.is_none() {
+                feat.doc_pr_name = get_attr_value(attributes, "name");
+            }
+            if feat.doc_pr_id.is_none() {
+                feat.doc_pr_id = get_attr_value(attributes, "id");
+            }
+        } else if is_elem(name, "wp", "extent")
+            && feat.extent_cx.is_none()
+            && feat.extent_cy.is_none()
+        {
+            feat.extent_cx = get_attr_value(attributes, "cx").and_then(|v| v.parse::<f64>().ok());
+            feat.extent_cy = get_attr_value(attributes, "cy").and_then(|v| v.parse::<f64>().ok());
+        } else if is_elem(name, "a", "blip") || is_elem(name, "pic", "blip") {
+            if let Some(emb) = get_attr_value(attributes, "embed") {
+                feat.blip_embeds.push(emb);
+            }
+        }
+        for child in children {
+            scan_drawing_feature(child, feat);
+        }
+    }
+}
+
+/// Truncate a string to `max` chars (display text guard for the context budget).
+fn truncate_chars(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
+}
+
+/// Resolve a relationship id to the URI of an **existing** package part.
+///
+/// Like OPC spec relative resolution: `Target="media/image1.png"` on
+/// `word/document.xml` resolves to `word/media/image1.png`. The shared
+/// `resolve_rel_id` helper returns slash-containing targets unjoined (its
+/// established behavior for the drawing/image data path), so the feature
+/// walker uses this variant to surface real part URIs. `None` when the rel
+/// or the target part does not exist.
+fn resolve_feature_rel_part_uri(
+    pkg: &OpcPackage,
+    source_uri: &str,
+    rel_id: &str,
+) -> Option<String> {
+    let raw = pkg
+        .relationships
+        .get(source_uri)
+        .and_then(|rels| rels.iter().find(|r| r.id == rel_id))
+        .map(|r| r.target.clone())
+        .or_else(|| {
+            pkg.relationships
+                .get("_rels/.rels")
+                .and_then(|rels| rels.iter().find(|r| r.id == rel_id))
+                .map(|r| r.target.clone())
+        })?;
+    if let Some(stripped) = raw.strip_prefix('/') {
+        if pkg.parts.iter().any(|p| p.uri == stripped) {
+            return Some(stripped.to_string());
+        }
+    }
+    let source_dir = match source_uri.rfind('/') {
+        Some(pos) => &source_uri[..pos + 1],
+        None => "",
+    };
+    let joined = format!("{source_dir}{raw}");
+    if pkg.parts.iter().any(|p| p.uri == joined) {
+        return Some(joined);
+    }
+    if pkg.parts.iter().any(|p| p.uri == raw) {
+        return Some(raw);
+    }
+    None
+}
+
+/// Collect `drawing:<name-or-id>` nodes (with `media:<part-uri>` children for
+/// resolvable `r:embed` blips) from `w:drawing` elements in document order.
+fn collect_drawing_feature_nodes(
+    node: &XmlNode,
+    pkg: &OpcPackage,
+    source_uri: &str,
+    out: &mut Vec<TaggedNode>,
+    seen: &mut usize,
+) {
+    if let XmlNode::Element { name, children, .. } = node {
+        if is_word_elem(name, "drawing") {
+            let mut feat = DrawingFeature::default();
+            scan_drawing_feature(node, &mut feat);
+
+            let label = feat
+                .doc_pr_name
+                .clone()
+                .or_else(|| feat.doc_pr_id.clone())
+                .unwrap_or_else(|| format!("drawing-{seen}"));
+
+            // wp:extent is in EMU; 1 pt = 12700 EMU (same conversion as
+            // `resolve_blip_embed`).
+            let bbox_pt = match (feat.extent_cx, feat.extent_cy) {
+                (Some(cx), Some(cy)) if cx > 0.0 && cy > 0.0 => {
+                    Some([0.0, 0.0, cx / 12700.0, cy / 12700.0])
+                }
+                _ => None,
+            };
+
+            // Resolve blip r:embed through the part rels → media children.
+            let mut media_children: Vec<TaggedNode> = Vec::new();
+            let mut mime: Option<String> = None;
+            let mut data_len: usize = 0;
+            for rid in &feat.blip_embeds {
+                if let Some(part_uri) = resolve_feature_rel_part_uri(pkg, source_uri, rid) {
+                    let part_mime = detect_mime_from_uri(&part_uri);
+                    if let Some(part) = pkg.parts.iter().find(|p| p.uri == part_uri) {
+                        if mime.is_none() {
+                            mime = Some(part_mime.clone());
+                        }
+                        data_len += part.data.len();
+                    }
+                    media_children.push(TaggedNode {
+                        id: ElementId::derive("media", &["media", &part_uri], &part_uri),
+                        tag: format!("media:{part_uri}"),
+                        alt_text: Some(part_mime),
+                        bbox: None,
+                        children: vec![],
+                    });
+                }
+            }
+
+            // alt_text keeps the `mime x data_len` convention the inspect
+            // media block parses; shape-only drawings carry none.
+            let alt_text = mime.map(|m| format!("{m}x{data_len}"));
+
+            out.push(TaggedNode {
+                id: ElementId::derive(
+                    "drawing",
+                    &["drawing", &label],
+                    &(&feat.extent_cx, &feat.extent_cy, &feat.blip_embeds),
+                ),
+                tag: format!("drawing:{label}"),
+                alt_text,
+                bbox: bbox_pt,
+                children: media_children,
+            });
+            *seen += 1;
+        }
+        for child in children {
+            collect_drawing_feature_nodes(child, pkg, source_uri, out, seen);
+        }
+    }
+}
+
+/// Collect `hyperlink:<target>` nodes from `w:hyperlink` elements in document
+/// order (external via `r:id` rels, internal as `#<anchor>`).
+fn collect_hyperlink_feature_nodes(
+    node: &XmlNode,
+    pkg: &OpcPackage,
+    source_uri: &str,
+    out: &mut Vec<TaggedNode>,
+    seen: &mut usize,
+) {
+    if let XmlNode::Element {
+        name,
+        attributes,
+        children,
+        ..
+    } = node
+    {
+        if is_word_elem(name, "hyperlink") {
+            // Attribute names arrive unsplit from the parser; get_attr_value
+            // strips the "r:"/"w:" prefix the same way `parse_hyperlink` does.
+            let rid = get_attr_value(attributes, "id");
+            let direct = get_attr_value(attributes, "link");
+            let anchor = get_attr_value(attributes, "anchor");
+            let target = rid
+                .as_deref()
+                .and_then(|r| resolve_rel_id(pkg, source_uri, r))
+                .or(direct)
+                .or_else(|| anchor.map(|a| format!("#{a}")));
+            if let Some(target) = target {
+                let mut raw_display = String::new();
+                extract_all_text(node, &mut raw_display);
+                let display = truncate_chars(&raw_display, 120);
+                out.push(TaggedNode {
+                    id: ElementId::derive("hyperlink", &["hyperlink", &seen.to_string()], &target),
+                    tag: format!("hyperlink:{target}"),
+                    alt_text: if display.is_empty() {
+                        None
+                    } else {
+                        Some(display)
+                    },
+                    bbox: None,
+                    children: vec![],
+                });
+                *seen += 1;
+            }
+        }
+        for child in children {
+            collect_hyperlink_feature_nodes(child, pkg, source_uri, out, seen);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Body parsing — SectionItem enumeration
 // ---------------------------------------------------------------------------
 

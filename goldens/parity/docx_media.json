@@ -2,7 +2,7 @@
   "__budget": {
     "elements_count": 5,
     "image_count": 0,
-    "tokens_est": 226
+    "tokens_est": 8220
   },
   "bboxes": [],
   "coordinates": [],
@@ -38,6 +38,8 @@
   ],
   "element_kinds": {
     "document": 1,
+    "drawing:Picture 1": 1,
+    "media:word/media/image1.png": 1,
     "paragraph": 6,
     "run": 7,
     "section:body": 1
@@ -51,11 +53,2227 @@
     "unknown_parts": []
   },
   "ir_version": "1.1.0",
+  "media": {
+    "drawings": [
+      {
+        "alt_text": "image/pngx90223",
+        "bbox_pt": [
+          0.0,
+          0.0,
+          144.0,
+          108.0
+        ],
+        "data_len": 90223,
+        "id": "id-6d0f1e788a12",
+        "mime_type": "image/png"
+      }
+    ],
+    "image_count": 1,
+    "total_data_bytes": 90223
+  },
   "path": "/localdata/workspace/stichos/corpus/blobs/image-textwrap-docx-001.docx",
   "rendered_by": "stichos/0.2.2",
   "structure": {
     "sections": 1
   },
+  "styles": {
+    "resolved_styles": {
+      "character_styles": [
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": 8.0,
+          "italic": null,
+          "line_color": null,
+          "name": "BodyText3"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": 8.0,
+          "italic": null,
+          "line_color": null,
+          "name": "BodyText3Char"
+        },
+        {
+          "bold": true,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "BookTitle"
+        },
+        {
+          "bold": true,
+          "color": "4F81BD",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": 9.0,
+          "italic": null,
+          "line_color": null,
+          "name": "Caption"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulGrid"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulGrid-Accent1"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulGrid-Accent2"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulGrid-Accent3"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulGrid-Accent4"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulGrid-Accent5"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulGrid-Accent6"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulList"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulList-Accent1"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulList-Accent2"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulList-Accent3"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulList-Accent4"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulList-Accent5"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulList-Accent6"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulShading"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulShading-Accent1"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulShading-Accent2"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulShading-Accent3"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulShading-Accent4"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulShading-Accent5"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulShading-Accent6"
+        },
+        {
+          "bold": null,
+          "color": "FFFFFF",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "DarkList"
+        },
+        {
+          "bold": null,
+          "color": "FFFFFF",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "DarkList-Accent1"
+        },
+        {
+          "bold": null,
+          "color": "FFFFFF",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "DarkList-Accent2"
+        },
+        {
+          "bold": null,
+          "color": "FFFFFF",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "DarkList-Accent3"
+        },
+        {
+          "bold": null,
+          "color": "FFFFFF",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "DarkList-Accent4"
+        },
+        {
+          "bold": null,
+          "color": "FFFFFF",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "DarkList-Accent5"
+        },
+        {
+          "bold": null,
+          "color": "FFFFFF",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "DarkList-Accent6"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": true,
+          "line_color": null,
+          "name": "Emphasis"
+        },
+        {
+          "bold": true,
+          "color": "365F91",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": 14.0,
+          "italic": null,
+          "line_color": null,
+          "name": "Heading1"
+        },
+        {
+          "bold": true,
+          "color": "365F91",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": 14.0,
+          "italic": null,
+          "line_color": null,
+          "name": "Heading1Char"
+        },
+        {
+          "bold": true,
+          "color": "4F81BD",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": 13.0,
+          "italic": null,
+          "line_color": null,
+          "name": "Heading2"
+        },
+        {
+          "bold": true,
+          "color": "4F81BD",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": 13.0,
+          "italic": null,
+          "line_color": null,
+          "name": "Heading2Char"
+        },
+        {
+          "bold": true,
+          "color": "4F81BD",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "Heading3"
+        },
+        {
+          "bold": true,
+          "color": "4F81BD",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "Heading3Char"
+        },
+        {
+          "bold": true,
+          "color": "4F81BD",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": true,
+          "line_color": null,
+          "name": "Heading4"
+        },
+        {
+          "bold": true,
+          "color": "4F81BD",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": true,
+          "line_color": null,
+          "name": "Heading4Char"
+        },
+        {
+          "bold": null,
+          "color": "243F60",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "Heading5"
+        },
+        {
+          "bold": null,
+          "color": "243F60",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "Heading5Char"
+        },
+        {
+          "bold": null,
+          "color": "243F60",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": true,
+          "line_color": null,
+          "name": "Heading6"
+        },
+        {
+          "bold": null,
+          "color": "243F60",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": true,
+          "line_color": null,
+          "name": "Heading6Char"
+        },
+        {
+          "bold": null,
+          "color": "404040",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": true,
+          "line_color": null,
+          "name": "Heading7"
+        },
+        {
+          "bold": null,
+          "color": "404040",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": true,
+          "line_color": null,
+          "name": "Heading7Char"
+        },
+        {
+          "bold": null,
+          "color": "4F81BD",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": 10.0,
+          "italic": null,
+          "line_color": null,
+          "name": "Heading8"
+        },
+        {
+          "bold": null,
+          "color": "4F81BD",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": 10.0,
+          "italic": null,
+          "line_color": null,
+          "name": "Heading8Char"
+        },
+        {
+          "bold": null,
+          "color": "404040",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": 10.0,
+          "italic": true,
+          "line_color": null,
+          "name": "Heading9"
+        },
+        {
+          "bold": null,
+          "color": "404040",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": 10.0,
+          "italic": true,
+          "line_color": null,
+          "name": "Heading9Char"
+        },
+        {
+          "bold": true,
+          "color": "4F81BD",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": true,
+          "line_color": null,
+          "name": "IntenseEmphasis"
+        },
+        {
+          "bold": true,
+          "color": "4F81BD",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": true,
+          "line_color": null,
+          "name": "IntenseQuote"
+        },
+        {
+          "bold": true,
+          "color": "4F81BD",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": true,
+          "line_color": null,
+          "name": "IntenseQuoteChar"
+        },
+        {
+          "bold": true,
+          "color": "C0504D",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "IntenseReference"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "LightShading"
+        },
+        {
+          "bold": null,
+          "color": "365F91",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "LightShading-Accent1"
+        },
+        {
+          "bold": null,
+          "color": "943634",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "LightShading-Accent2"
+        },
+        {
+          "bold": null,
+          "color": "76923C",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "LightShading-Accent3"
+        },
+        {
+          "bold": null,
+          "color": "5F497A",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "LightShading-Accent4"
+        },
+        {
+          "bold": null,
+          "color": "31849B",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "LightShading-Accent5"
+        },
+        {
+          "bold": null,
+          "color": "E36C0A",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "LightShading-Accent6"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": "Courier",
+          "font_size_pt": 10.0,
+          "italic": null,
+          "line_color": null,
+          "name": "MacroText"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": "Courier",
+          "font_size_pt": 10.0,
+          "italic": null,
+          "line_color": null,
+          "name": "MacroTextChar"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumGrid2"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumGrid2-Accent1"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumGrid2-Accent2"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumGrid2-Accent3"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumGrid2-Accent4"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumGrid2-Accent5"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumGrid2-Accent6"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumList1"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumList1-Accent1"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumList1-Accent2"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumList1-Accent3"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumList1-Accent4"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumList1-Accent5"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumList1-Accent6"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumList2"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumList2-Accent1"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumList2-Accent2"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumList2-Accent3"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumList2-Accent4"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumList2-Accent5"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumList2-Accent6"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": true,
+          "line_color": null,
+          "name": "Quote"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": true,
+          "line_color": null,
+          "name": "QuoteChar"
+        },
+        {
+          "bold": true,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "Strong"
+        },
+        {
+          "bold": null,
+          "color": "4F81BD",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": 12.0,
+          "italic": true,
+          "line_color": null,
+          "name": "Subtitle"
+        },
+        {
+          "bold": null,
+          "color": "4F81BD",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": 12.0,
+          "italic": true,
+          "line_color": null,
+          "name": "SubtitleChar"
+        },
+        {
+          "bold": null,
+          "color": "808080",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": true,
+          "line_color": null,
+          "name": "SubtleEmphasis"
+        },
+        {
+          "bold": null,
+          "color": "C0504D",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "SubtleReference"
+        },
+        {
+          "bold": null,
+          "color": "17365D",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": 26.0,
+          "italic": null,
+          "line_color": null,
+          "name": "Title"
+        },
+        {
+          "bold": null,
+          "color": "17365D",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": 26.0,
+          "italic": null,
+          "line_color": null,
+          "name": "TitleChar"
+        }
+      ],
+      "paragraph_styles": [
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "BodyText"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "BodyText2"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": 8.0,
+          "italic": null,
+          "line_color": null,
+          "name": "BodyText3"
+        },
+        {
+          "bold": true,
+          "color": "4F81BD",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": 9.0,
+          "italic": null,
+          "line_color": null,
+          "name": "Caption"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulGrid"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulGrid-Accent1"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulGrid-Accent2"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulGrid-Accent3"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulGrid-Accent4"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulGrid-Accent5"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulGrid-Accent6"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulList"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulList-Accent1"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulList-Accent2"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulList-Accent3"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulList-Accent4"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulList-Accent5"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulList-Accent6"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulShading"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulShading-Accent1"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulShading-Accent2"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulShading-Accent3"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulShading-Accent4"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulShading-Accent5"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ColorfulShading-Accent6"
+        },
+        {
+          "bold": null,
+          "color": "FFFFFF",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "DarkList"
+        },
+        {
+          "bold": null,
+          "color": "FFFFFF",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "DarkList-Accent1"
+        },
+        {
+          "bold": null,
+          "color": "FFFFFF",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "DarkList-Accent2"
+        },
+        {
+          "bold": null,
+          "color": "FFFFFF",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "DarkList-Accent3"
+        },
+        {
+          "bold": null,
+          "color": "FFFFFF",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "DarkList-Accent4"
+        },
+        {
+          "bold": null,
+          "color": "FFFFFF",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "DarkList-Accent5"
+        },
+        {
+          "bold": null,
+          "color": "FFFFFF",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "DarkList-Accent6"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "Footer"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "Header"
+        },
+        {
+          "bold": true,
+          "color": "365F91",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": 14.0,
+          "italic": null,
+          "line_color": null,
+          "name": "Heading1"
+        },
+        {
+          "bold": true,
+          "color": "4F81BD",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": 13.0,
+          "italic": null,
+          "line_color": null,
+          "name": "Heading2"
+        },
+        {
+          "bold": true,
+          "color": "4F81BD",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "Heading3"
+        },
+        {
+          "bold": true,
+          "color": "4F81BD",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": true,
+          "line_color": null,
+          "name": "Heading4"
+        },
+        {
+          "bold": null,
+          "color": "243F60",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "Heading5"
+        },
+        {
+          "bold": null,
+          "color": "243F60",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": true,
+          "line_color": null,
+          "name": "Heading6"
+        },
+        {
+          "bold": null,
+          "color": "404040",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": true,
+          "line_color": null,
+          "name": "Heading7"
+        },
+        {
+          "bold": null,
+          "color": "4F81BD",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": 10.0,
+          "italic": null,
+          "line_color": null,
+          "name": "Heading8"
+        },
+        {
+          "bold": null,
+          "color": "404040",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": 10.0,
+          "italic": true,
+          "line_color": null,
+          "name": "Heading9"
+        },
+        {
+          "bold": true,
+          "color": "4F81BD",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": true,
+          "line_color": null,
+          "name": "IntenseQuote"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "LightGrid"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "LightGrid-Accent1"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "LightGrid-Accent2"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "LightGrid-Accent3"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "LightGrid-Accent4"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "LightGrid-Accent5"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "LightGrid-Accent6"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "LightList"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "LightList-Accent1"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "LightList-Accent2"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "LightList-Accent3"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "LightList-Accent4"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "LightList-Accent5"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "LightList-Accent6"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "LightShading"
+        },
+        {
+          "bold": null,
+          "color": "365F91",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "LightShading-Accent1"
+        },
+        {
+          "bold": null,
+          "color": "943634",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "LightShading-Accent2"
+        },
+        {
+          "bold": null,
+          "color": "76923C",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "LightShading-Accent3"
+        },
+        {
+          "bold": null,
+          "color": "5F497A",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "LightShading-Accent4"
+        },
+        {
+          "bold": null,
+          "color": "31849B",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "LightShading-Accent5"
+        },
+        {
+          "bold": null,
+          "color": "E36C0A",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "LightShading-Accent6"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "List"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "List2"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "List3"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ListContinue"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ListContinue2"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ListContinue3"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "ListParagraph"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumGrid1"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumGrid1-Accent1"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumGrid1-Accent2"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumGrid1-Accent3"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumGrid1-Accent4"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumGrid1-Accent5"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumGrid1-Accent6"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumGrid2"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumGrid2-Accent1"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumGrid2-Accent2"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumGrid2-Accent3"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumGrid2-Accent4"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumGrid2-Accent5"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumGrid2-Accent6"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumGrid3"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumGrid3-Accent1"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumGrid3-Accent2"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumGrid3-Accent3"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumGrid3-Accent4"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumGrid3-Accent5"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumGrid3-Accent6"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumList1"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumList1-Accent1"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumList1-Accent2"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumList1-Accent3"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumList1-Accent4"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumList1-Accent5"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumList1-Accent6"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumList2"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumList2-Accent1"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumList2-Accent2"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumList2-Accent3"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumList2-Accent4"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumList2-Accent5"
+        },
+        {
+          "bold": null,
+          "color": "000000",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumList2-Accent6"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumShading1"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumShading1-Accent1"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumShading1-Accent2"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumShading1-Accent3"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumShading1-Accent4"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumShading1-Accent5"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumShading1-Accent6"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumShading2"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumShading2-Accent1"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumShading2-Accent2"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumShading2-Accent3"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumShading2-Accent4"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumShading2-Accent5"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "MediumShading2-Accent6"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "NoSpacing"
+        },
+        {
+          "bold": true,
+          "color": "365F91",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": 14.0,
+          "italic": null,
+          "line_color": null,
+          "name": "TOCHeading"
+        },
+        {
+          "bold": null,
+          "color": null,
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": null,
+          "italic": null,
+          "line_color": null,
+          "name": "TableGrid"
+        },
+        {
+          "bold": null,
+          "color": "17365D",
+          "fill_color": null,
+          "font_family": null,
+          "font_size_pt": 26.0,
+          "italic": null,
+          "line_color": null,
+          "name": "Title"
+        }
+      ]
+    }
+  },
   "tool": "inspect_document",
-  "total_elements": 15
+  "total_elements": 17
 }
