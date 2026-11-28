@@ -564,6 +564,12 @@ fn idempotent_set_freeze_pane() {
     );
 }
 
+/// Parse the deck's Presentation IR for real element ids (R26.5-6c).
+fn ir_pres_for(pkg: &adapters_ooxml::opc::OpcPackage) -> gp_core::ir::Presentation {
+    let rr = adapters_ooxml::pptx::read_pptx(pkg).expect("read pptx IR");
+    serde_json::from_slice(&rr.ir).expect("parse Presentation IR JSON")
+}
+
 /// Idempotence: applying SetShapeProps twice yields the same output both times.
 #[test]
 fn idempotent_set_shape_props() {
@@ -574,9 +580,12 @@ fn idempotent_set_shape_props() {
     let data = files[0].clone();
     let data = std::fs::read(&data).expect("read corpus pptx");
     let pkg = parse_opc(&data).expect("parse pptx OPC");
+    let pres = ir_pres_for(&pkg);
+    let slide = pres.slides.first().expect("corpus deck has slides");
+    let shape = slide.elements.first().expect("corpus slide has shapes");
     let op = PatchOp::SetShapeProps {
-        slide_id: "99".into(),
-        shape_id: "nonexistent_shape".into(),
+        slide_id: slide.id.to_string(),
+        shape_id: shape.id.to_string(),
         x_pt: Some(100.0),
         y_pt: Some(50.0),
         width_pt: Some(200.0),
@@ -592,6 +601,11 @@ fn idempotent_set_shape_props() {
 
     let writer2 = adapters_ooxml::pptx_writer::PptxPatchWriter::new(&pkg, vec![op.clone()]);
     let result2 = writer2.write().expect("second write should succeed");
+
+    assert_ne!(
+        result1.output, data,
+        "idempotent_set_shape_props: patch on a real shape must change the output"
+    );
 
     if result1.output.is_empty() || result2.output.is_empty() {
         eprintln!(
@@ -618,14 +632,26 @@ fn idempotent_set_slide_text() {
     let data = files[0].clone();
     let data = std::fs::read(&data).expect("read corpus pptx");
     let pkg = parse_opc(&data).expect("parse pptx OPC");
+    let pres = ir_pres_for(&pkg);
+    let slide = pres.slides.first().expect("corpus deck has slides");
+    let shape = slide
+        .elements
+        .iter()
+        .find(|e| e.text.is_some())
+        .expect("corpus slide has a text shape");
     let op = PatchOp::SetSlideText {
-        slide_id: "99".into(),
-        shape_id: "nonexistent_shape".into(),
+        slide_id: slide.id.to_string(),
+        shape_id: shape.id.to_string(),
         text: "Idempotent test text".into(),
     };
 
     let writer1 = adapters_ooxml::pptx_writer::PptxPatchWriter::new(&pkg, vec![op.clone()]);
     let result1 = writer1.write().expect("first write should succeed");
+
+    assert_ne!(
+        result1.output, data,
+        "idempotent_set_slide_text: patch on a real shape must change the output"
+    );
 
     let writer2 = adapters_ooxml::pptx_writer::PptxPatchWriter::new(&pkg, vec![op.clone()]);
     let result2 = writer2.write().expect("second write should succeed");
@@ -985,7 +1011,7 @@ fn part_count_non_decreasing_pptx() {
     let original_count = pkg.parts.len();
 
     let op = PatchOp::SetSlideNotes {
-        slide_id: "99".into(),
+        slide_id: "0".into(),
         notes: "Part count test notes.".into(),
     };
     let writer = adapters_ooxml::pptx_writer::PptxPatchWriter::new(&pkg, vec![op]);
@@ -1144,10 +1170,15 @@ fn multi_op_composition_pptx() {
     let data = files[0].clone();
     let data = std::fs::read(&data).expect("read corpus pptx");
     let pkg = parse_opc(&data).expect("parse pptx OPC");
+    let pres = ir_pres_for(&pkg);
+    let slide = pres.slides.first().expect("corpus deck has slides");
+    let shape = slide.elements.first().expect("corpus slide has shapes");
+    let slide_id = slide.id.to_string();
+    let shape_id = shape.id.to_string();
     let ops = vec![
         PatchOp::SetShapeProps {
-            slide_id: "99".into(),
-            shape_id: "nonexistent".into(),
+            slide_id: slide_id.clone(),
+            shape_id: shape_id.clone(),
             x_pt: Some(100.0),
             y_pt: Some(50.0),
             width_pt: None,
@@ -1158,12 +1189,12 @@ fn multi_op_composition_pptx() {
             line_width_pt: None,
         },
         PatchOp::SetSlideText {
-            slide_id: "99".into(),
-            shape_id: "nonexistent".into(),
+            slide_id: slide_id.clone(),
+            shape_id,
             text: "Multi op text".into(),
         },
         PatchOp::SetSlideNotes {
-            slide_id: "99".into(),
+            slide_id,
             notes: "Multi op notes.".into(),
         },
     ];

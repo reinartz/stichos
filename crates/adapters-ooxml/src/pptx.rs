@@ -501,7 +501,7 @@ fn find_slide_part_by_rel(package: &OpcPackage, rel_id: &str) -> Option<String> 
 
 /// Parse a single slide part into Slide IR.
 fn parse_single_slide(
-    _package: &OpcPackage,
+    package: &OpcPackage,
     slide_part: &Part,
     slide_uri: &str,
 ) -> Result<Slide, Vec<Diagnostic>> {
@@ -509,7 +509,7 @@ fn parse_single_slide(
     let xml_doc = parse_xml(&slide_part.data)?;
 
     let mut elements = Vec::new();
-    let mut notes_text = String::new();
+    let mut _notes_text = String::new();
 
     if let XmlNode::Element { children, .. } = &xml_doc.root {
         for child in children {
@@ -537,30 +537,195 @@ fn parse_single_slide(
                 // notesSlide contains speaker notes
                 if is_pptx_elem(name, "notes") {
                     for gc in grandchildren {
-                        parse_notes_elements(gc, &mut notes_text, &mut elements, &mut diags);
+                        parse_notes_elements(gc, &mut _notes_text, &mut elements, &mut diags);
                     }
                 }
             }
         }
     }
 
-    // Extract notes from the slide if present
-    // Notes may also be in ppt/notesSlides/notesN.xml referenced via relationships
-    let _notes_part_uri = format!(
-        "{}/_rels/{}.rels",
-        slide_uri
-            .strip_prefix("ppt/")
-            .map(|_s| "ppt")
-            .unwrap_or("ppt"),
-        slide_uri.rsplit('/').next().unwrap_or("slide1.xml")
-    );
-
-    // Try to find notes slide content within the slide itself
-    // For pptx files with embedded notes, check for <p:notes> element
+    // Speaker notes live in ppt/notesSlides/notesSlideN.xml referenced from
+    // the slide part's rels. Append the notes body placeholder as the LAST
+    // element so the slide's own shape ordinals stay stable.
+    let notes_doc = find_notes_part(package, slide_uri)
+        .and_then(|u| find_part(package, &u).ok())
+        .and_then(|part| parse_xml(&part.data).ok());
+    if let Some(doc) = &notes_doc {
+        if let Some(XmlNode::Element {
+            children: sp_children,
+            ..
+        }) = find_notes_body_sp(&doc.root)
+        {
+            if let Some(elem) = parse_sp_element(sp_children, &Default::default()) {
+                if elem.text.is_some() {
+                    elements.push(elem);
+                }
+            }
+        }
+    }
 
     let id = ElementId::derive("slide", &["slide", slide_uri], &slide_uri);
 
     Ok(Slide { id, elements })
+}
+
+/// Resolve a relationship target against the source part's directory.
+fn resolve_rel_target(base_uri: &str, target: &str) -> String {
+    if let Some(t) = target.strip_prefix('/') {
+        return t.to_string();
+    }
+    let dir = base_uri.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    let mut parts: Vec<&str> = if dir.is_empty() {
+        Vec::new()
+    } else {
+        dir.split('/').collect()
+    };
+    for seg in target.split('/') {
+        match seg {
+            "." | "" => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    parts.join("/")
+}
+
+/// The notesSlide part URI for a slide, via the slide part's relationships.
+fn find_notes_part(package: &OpcPackage, slide_uri: &str) -> Option<String> {
+    let rels = package.relationships.get(slide_uri)?;
+    for rel in rels {
+        if rel.relationship_type == REL_NOTES && rel.target_mode.as_deref() != Some("External") {
+            return Some(resolve_rel_target(slide_uri, &rel.target));
+        }
+    }
+    None
+}
+
+/// The notes body placeholder `p:sp` (nvPr/ph @type="body") in a notes part.
+fn find_notes_body_sp(node: &XmlNode) -> Option<&XmlNode> {
+    if let XmlNode::Element { name, children, .. } = node {
+        if name.local_name == "sp" {
+            let has_body_ph = children.iter().any(|c| {
+                if let XmlNode::Element {
+                    name: c_name,
+                    children: cc,
+                    ..
+                } = c
+                {
+                    if c_name.local_name == "nvSpPr" {
+                        return cc.iter().any(|npc| {
+                            if let XmlNode::Element {
+                                name: npc_name,
+                                children: phc,
+                                ..
+                            } = npc
+                            {
+                                if npc_name.local_name == "nvPr" {
+                                    return phc.iter().any(|ph| {
+                                        if let XmlNode::Element {
+                                            name: ph_name,
+                                            attributes,
+                                            ..
+                                        } = ph
+                                        {
+                                            ph_name.local_name == "ph"
+                                                && get_pptx_attr(attributes, "type")
+                                                    .is_some_and(|s| s == "body")
+                                        } else {
+                                            false
+                                        }
+                                    });
+                                }
+                                false
+                            } else {
+                                false
+                            }
+                        });
+                    }
+                    false
+                } else {
+                    false
+                }
+            });
+            if has_body_ph {
+                return Some(node);
+            }
+        }
+        for child in children {
+            if let Some(f) = find_notes_body_sp(child) {
+                return Some(f);
+            }
+        }
+    }
+    None
+}
+
+/// Parse a picture element (`<p:pic>`) — name/description and image kind;
+/// image bytes are not embedded in the IR (budget).
+fn parse_pic_element(children: &[XmlNode]) -> Option<SlideElement> {
+    let mut name_attr = String::new();
+    let mut descr = String::new();
+    for child in children {
+        if let XmlNode::Element {
+            name, children: gc, ..
+        } = child
+        {
+            if !is_pptx_elem(name, "nvPicPr") {
+                continue;
+            }
+            for gc_child in gc {
+                if let XmlNode::Element {
+                    name: gc_name,
+                    attributes,
+                    ..
+                } = gc_child
+                {
+                    if is_pptx_elem(gc_name, "cNvPr") {
+                        if let Some(n) = get_pptx_attr(attributes, "name") {
+                            name_attr = n.clone();
+                        }
+                        if let Some(d) = get_pptx_attr(attributes, "descr") {
+                            descr = d.clone();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let content_key = if !descr.is_empty() {
+        descr
+    } else if !name_attr.is_empty() {
+        name_attr
+    } else {
+        "image".to_string()
+    };
+    let key_truncated: String = content_key.chars().take(32).collect();
+    let id = ElementId::derive(
+        "slideimage",
+        &["slide_elem", "image", &key_truncated],
+        &content_key,
+    );
+    Some(SlideElement {
+        id,
+        kind: SlideElementKind::Image,
+        text: Some(content_key),
+        bold: None,
+        italic: None,
+        font_name: None,
+        font_size_pt: None,
+        alignment: None,
+        x_pt: None,
+        y_pt: None,
+        width_pt: None,
+        height_pt: None,
+        data: None,
+        mime_type: None,
+        preset: None,
+        fill_color: None,
+        line_color: None,
+    })
 }
 
 /// Parse elements from a spTree (shape tree).
@@ -587,9 +752,21 @@ fn parse_sp_tree_elements(
             else if is_pptx_elem(name, "grpSp") {
                 parse_group_sp(el_children, elements, diags);
             }
-            // <p:graphicFrame> — graphic/frame element (charts, etc.)
+            // <p:graphicFrame> — graphic/frame element (tables, charts, etc.)
             else if is_pptx_elem(name, "graphicFrame") {
-                if let Some(elem) = parse_graphic_frame(el_children) {
+                // Tables travel inside graphicFrame/graphic/graphicData;
+                // expose them as Table elements with their cell text.
+                if let Some(tbl_children) = find_tbl_children(el_children) {
+                    if let Some(elem) = parse_table_element(tbl_children) {
+                        elements.push(elem);
+                    }
+                } else if let Some(elem) = parse_graphic_frame(el_children) {
+                    elements.push(elem);
+                }
+            }
+            // <p:pic> — picture element
+            else if is_pptx_elem(name, "pic") {
+                if let Some(elem) = parse_pic_element(el_children) {
                     elements.push(elem);
                 }
             }
@@ -783,6 +960,24 @@ fn extract_text_recursive(children: &[XmlNode], out: &mut String, depth: usize, 
     }
 }
 
+/// Find the children of the first `a:tbl` (or bare `tbl`) under a node tree.
+fn find_tbl_children(children: &[XmlNode]) -> Option<&[XmlNode]> {
+    for child in children {
+        if let XmlNode::Element {
+            name, children: gc, ..
+        } = child
+        {
+            if is_pptx_elem(name, "tbl") {
+                return Some(gc);
+            }
+            if let Some(found) = find_tbl_children(gc) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
 /// Parse a graphicFrame element.
 fn parse_graphic_frame(_children: &[XmlNode]) -> Option<SlideElement> {
     let content = "graphic".to_string();
@@ -847,13 +1042,66 @@ fn parse_table_element(children: &[XmlNode]) -> Option<SlideElement> {
         }
     }
 
+    // Cell text: row-major over raw a:tr / a:tc indices (matches
+    // python-pptx `table.cell(row, col)` indexing), cells joined with a tab,
+    // rows with a newline.
+    let mut cell_rows: Vec<String> = Vec::new();
+    for child in children {
+        if let XmlNode::Element {
+            name, children: gc, ..
+        } = child
+        {
+            if !is_pptx_elem(name, "tr") {
+                continue;
+            }
+            let mut cells: Vec<String> = Vec::new();
+            for tc in gc {
+                if let XmlNode::Element {
+                    name: tc_name,
+                    children: tcc,
+                    ..
+                } = tc
+                {
+                    if !is_pptx_elem(tc_name, "tc") {
+                        continue;
+                    }
+                    let mut cell_text = String::new();
+                    for tx in tcc {
+                        if let XmlNode::Element {
+                            name: tx_name,
+                            children: txc,
+                            ..
+                        } = tx
+                        {
+                            if is_pptx_elem(tx_name, "txBody") {
+                                if let Some(t) = extract_text_from_txbody(txc) {
+                                    if !cell_text.is_empty() {
+                                        cell_text.push(' ');
+                                    }
+                                    cell_text.push_str(&t);
+                                }
+                            }
+                        }
+                    }
+                    cells.push(cell_text);
+                }
+            }
+            cell_rows.push(cells.join("\t"));
+        }
+    }
+    let cell_text = if cell_rows.iter().any(|r| !r.is_empty()) {
+        Some(cell_rows.join("\n"))
+    } else {
+        None
+    };
+
     let content = format!("table:{}x{}", row_count, col_count);
     let id = ElementId::derive("slidetable", &["table", &content], &content);
 
     Some(SlideElement {
         id,
         kind: SlideElementKind::Table,
-        text: None,
+        text: cell_text,
         bold: None,
         italic: None,
         font_name: None,
