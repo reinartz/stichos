@@ -55,6 +55,25 @@ pub struct Relationship {
     pub target: String,
     /// The `Type` attribute (relationship type URI).
     pub relationship_type: String,
+    /// The `TargetMode` attribute (`"External"` for out-of-package targets).
+    ///
+    /// OPC ECMA-376 Part 2 §10.2.8.89: an `External` target is a URI, not a
+    /// part name, so it must not be resolved against the package tree.
+    pub target_mode: Option<String>,
+}
+
+impl Relationship {
+    /// True when this relationship points outside the package.
+    pub fn is_external(&self) -> bool {
+        self.target_mode
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("External"))
+    }
+
+    /// True when this is a hyperlink relationship.
+    pub fn is_hyperlink(&self) -> bool {
+        self.relationship_type.ends_with("/hyperlink")
+    }
 }
 
 /// An OPC package with parsed parts, content types, and relationships.
@@ -403,6 +422,14 @@ fn parse_relationships_from_archive(
     result
 }
 
+/// Parse a `.rels` XML document into relationship entries.
+///
+/// Public so writers can re-read an existing rels part without duplicating the
+/// (attribute-level) parsing rules.
+pub fn parse_rels_bytes(data: &[u8]) -> Vec<Relationship> {
+    parse_rels_xml(data)
+}
+
 /// Parse a .rels XML file into Relationship entries.
 fn parse_rels_xml(data: &[u8]) -> Vec<Relationship> {
     let mut result: Vec<Relationship> = Vec::new();
@@ -422,10 +449,12 @@ fn parse_rels_xml(data: &[u8]) -> Vec<Relationship> {
             extract_attr(rel_str, "Target"),
             extract_attr(rel_str, "Type"),
         ) {
+            let target_mode = extract_attr(rel_str, "TargetMode");
             result.push(Relationship {
                 id,
                 target,
                 relationship_type: rel_type,
+                target_mode,
             });
         }
     }

@@ -686,7 +686,9 @@ fn replace_text_in_tree(
     changed: &mut Vec<ElementId>,
 ) {
     if node.id == *target_id {
-        node.tag = new_text.to_string();
+        // A.6 (R26.5): set the node's text content, never its tag. The tag is
+        // structural (e.g. "run"); alt_text carries the element's text.
+        node.alt_text = Some(new_text.to_string());
         changed.push(node.id.clone());
     } else {
         for child in &mut node.children {
@@ -777,7 +779,8 @@ fn set_cell_value_in_tree(
     changed: &mut Vec<ElementId>,
 ) {
     if node.id == *cell_id {
-        node.tag = value.to_string();
+        // A.6 (R26.5): set the cell's text content, not its structural tag.
+        node.alt_text = Some(value.to_string());
         changed.push(node.id.clone());
     } else {
         for child in &mut node.children {
@@ -794,8 +797,10 @@ fn set_cell_rich_text_in_tree(
     changed: &mut Vec<ElementId>,
 ) {
     if node.id == *cell_id {
-        // Store runs as JSON in the alt_text field (IR metadata)
-        node.alt_text = Some(format!("rich_runs:{}", runs.len()));
+        // Store the concatenated run text as the cell's text content; run-level
+        // formatting lives on the runs themselves, not a fabricated counter.
+        let joined: String = runs.iter().map(|r| r.text.as_str()).collect();
+        node.alt_text = Some(joined);
         changed.push(node.id.clone());
     } else {
         for child in &mut node.children {
@@ -1669,7 +1674,9 @@ mod tests {
         let result = apply_op(&mut ir, &op).expect("apply");
         assert_eq!(result.changed_element_ids.len(), 1);
         assert_eq!(result.changed_element_ids[0], run_id);
-        assert_eq!(ir.root.children[0].children[0].tag, "world".to_string());
+        // The text lands in alt_text; the structural tag is untouched.
+        let hit = &ir.root.children[0].children[0];
+        assert_eq!(hit.alt_text.as_deref(), Some("world"));
     }
 
     #[test]
@@ -1738,7 +1745,10 @@ mod tests {
         };
         let result = apply_op(&mut ir, &op).expect("apply");
         assert_eq!(result.changed_element_ids.len(), 1);
-        assert_eq!(ir.root.children[0].children[0].tag, "cell_value");
+        assert_eq!(
+            ir.root.children[0].children[0].alt_text.as_deref(),
+            Some("cell_value")
+        );
     }
 
     #[test]

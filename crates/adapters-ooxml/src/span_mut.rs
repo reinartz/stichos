@@ -14,11 +14,43 @@ use gp_core::diagnostics::Severity;
 use std::collections::BTreeMap;
 
 use crate::xml::ByteSpan;
-use crate::xml::{TagName, XmlDocument, XmlNode};
+use crate::xml::{escape_xml_text, parse_xml, TagName, XmlDocument, XmlNode};
 
 // ---------------------------------------------------------------------------
 // Mutation types
 // ---------------------------------------------------------------------------
+
+/// Build a `w:`-prefixed tag name (WordprocessingML namespace prefix).
+pub(crate) fn wtag(local: &str) -> TagName {
+    TagName {
+        prefix: Some("w".into()),
+        local_name: local.into(),
+        namespace_uri: None,
+    }
+}
+
+/// Insert/replace an attribute by its qualified name, tolerating both TagName
+/// shapes the DOM can hold (the parser stores `w:val` unsplit with
+/// `prefix: None`; writers may build `prefix: Some("w")` + `local: "val"`).
+/// Without this, inserting one shape next to the other serialized a start tag
+/// with a redefined attribute (xmllint: "Attribute w:val redefined").
+pub(crate) fn set_attr(
+    attrs: &mut std::collections::BTreeMap<TagName, String>,
+    qname: &str,
+    val: String,
+) {
+    if let Some(existing) = attrs.keys().find(|k| k.qname() == qname).cloned() {
+        attrs.remove(&existing);
+    }
+    attrs.insert(TagName::local(qname), val);
+}
+
+/// WordprocessingML namespace URI (used when a synthesized element must declare
+/// its own prefixes so the output stays well-formed).
+pub(crate) const W_NS_URI: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+/// Relationships namespace URI (`r:`).
+pub(crate) const R_NS_URI: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
 /// A span-based mutation with pre-verification.
 #[derive(Debug, Clone)]
@@ -31,6 +63,12 @@ pub struct SpanMutation {
 #[derive(Debug, Clone)]
 pub enum MutationKind {
     ReplaceText(String),
+    /// Set the *text content* of an element (its first `w:t`/text child), blanking
+    /// any further text children in the same subtree. Creates a run/text child when
+    /// the target element has none. Injected text is XML-escaped.
+    SetElementText {
+        text: String,
+    },
     /// Replace text in a table cell while preserving the first run's formatting.
     /// When `blank_subsequent` is true, subsequent text nodes in the cell's first
     /// paragraph are cleared — mirrors the skill's run-rewrite pattern where
@@ -54,6 +92,13 @@ pub enum MutationKind {
     WrapDelete,
     /// Assign a style attribute to a paragraph/run element's properties node.
     SetStyleAttr(String),
+    /// Set run properties (`w:rPr`) on a run element.
+    SetRunProps {
+        bold: bool,
+        italic: bool,
+        font_name: Option<String>,
+        font_size_pt: Option<f32>,
+    },
     /// Add a hyperlink to a paragraph/run element.
     AddHyperlink {
         target: String,
@@ -252,6 +297,184 @@ fn blank_remaining_texts(children: &mut [XmlNode]) {
 }
 
 // ---------------------------------------------------------------------------
+// Text-content helpers (escaping-aware)
+// ---------------------------------------------------------------------------
+
+/// Set the first `w:t`/text child under `node` to `escaped_text` and blank every
+/// further text child in the same subtree. Returns true when a text carrier was
+/// found (i.e. nothing needs to be created).
+fn set_first_text_in_subtree(node: &mut XmlNode, escaped_text: &str, found: &mut bool) -> bool {
+    match node {
+        XmlNode::Text { text, span } => {
+            if !*found {
+                *text = escaped_text.to_string();
+                *span = ByteSpan {
+                    offset: span.offset,
+                    length: escaped_text.len(),
+                };
+                *found = true;
+            } else if !text.is_empty() {
+                *text = String::new();
+                *span = ByteSpan {
+                    offset: span.offset,
+                    length: 0,
+                };
+            }
+            true
+        }
+        XmlNode::Element { name, children, .. } => {
+            // Skip property containers — they never carry display text.
+            if matches!(name.local_name.as_str(), "rPr" | "pPr" | "tcPr" | "sectPr") {
+                return false;
+            }
+            if name.local_name == "t" {
+                // A w:t element: its text lives in a Text child (create one if absent).
+                if children.iter().any(|c| matches!(c, XmlNode::Text { .. })) {
+                    let _ = set_first_text_in_subtrees(children, escaped_text, found);
+                } else {
+                    children.push(XmlNode::Text {
+                        text: String::new(),
+                        span: ByteSpan {
+                            offset: 0,
+                            length: 0,
+                        },
+                    });
+                    let _ = set_first_text_in_subtrees(children, escaped_text, found);
+                }
+                true
+            } else {
+                set_first_text_in_subtrees(children, escaped_text, found)
+            }
+        }
+        _ => false,
+    }
+}
+
+fn set_first_text_in_subtrees(
+    children: &mut [XmlNode],
+    escaped_text: &str,
+    found: &mut bool,
+) -> bool {
+    let mut any = false;
+    for child in children.iter_mut() {
+        if set_first_text_in_subtree(child, escaped_text, found) {
+            any = true;
+        }
+    }
+    any
+}
+
+/// Build a `<w:t xml:space="preserve">escaped</w:t>` node.
+fn make_text_element(escaped_text: &str) -> XmlNode {
+    let mut attrs = BTreeMap::new();
+    attrs.insert(
+        TagName {
+            prefix: Some("xml".into()),
+            local_name: "space".into(),
+            namespace_uri: None,
+        },
+        "preserve".to_string(),
+    );
+    XmlNode::Element {
+        name: wtag("t"),
+        attributes: attrs,
+        namespaces: vec![],
+        children: vec![XmlNode::Text {
+            text: escaped_text.to_string(),
+            span: ByteSpan {
+                offset: 0,
+                length: escaped_text.len(),
+            },
+        }],
+        span: ByteSpan {
+            offset: 0,
+            length: 0,
+        },
+    }
+}
+
+/// Build a `<w:r><w:t xml:space="preserve">escaped</w:t></w:r>` node.
+fn make_run_with_text(escaped_text: &str) -> XmlNode {
+    XmlNode::Element {
+        name: wtag("r"),
+        attributes: BTreeMap::new(),
+        namespaces: vec![],
+        children: vec![make_text_element(escaped_text)],
+        span: ByteSpan {
+            offset: 0,
+            length: 0,
+        },
+    }
+}
+
+/// Refresh an element's span length from its re-serialized size.
+fn refresh_span(node: &mut XmlNode) {
+    let len = node.to_bytes().len();
+    let offset = {
+        let s = match node {
+            XmlNode::Element { span, .. }
+            | XmlNode::Text { span, .. }
+            | XmlNode::Comment { span, .. }
+            | XmlNode::CData { span, .. }
+            | XmlNode::ProcessingInstruction { span, .. } => span,
+        };
+        s.offset
+    };
+    match node {
+        XmlNode::Element { span, .. }
+        | XmlNode::Text { span, .. }
+        | XmlNode::Comment { span, .. }
+        | XmlNode::CData { span, .. }
+        | XmlNode::ProcessingInstruction { span, .. } => {
+            *span = ByteSpan {
+                offset,
+                length: len,
+            };
+        }
+    }
+}
+
+/// Rewrite an element's text content. `escaped` must already be XML-escaped.
+///
+/// The first text carrier in the subtree receives the new text, every further
+/// text carrier in the subtree is blanked, and when the element carries no text
+/// at all a `w:r`/`w:t` (or plain text child, for non-Word containers) is created.
+fn apply_element_text(
+    node: &mut XmlNode,
+    escaped: &str,
+    old_span: ByteSpan,
+) -> Result<ByteSpan, Diagnostic> {
+    match node {
+        XmlNode::Element { name, children, .. } => {
+            let mut found = false;
+            set_first_text_in_subtrees(children, escaped, &mut found);
+            if !found {
+                let new_child = match name.local_name.as_str() {
+                    "p" => make_run_with_text(escaped),
+                    "r" => make_text_element(escaped),
+                    _ => XmlNode::Text {
+                        text: escaped.to_string(),
+                        span: ByteSpan {
+                            offset: 0,
+                            length: escaped.len(),
+                        },
+                    },
+                };
+                children.push(new_child);
+            }
+            refresh_span(node);
+            let _ = old_span;
+            Ok(node_span(node).clone())
+        }
+        _ => Err(Diagnostic::new(
+            "OOX-E-002",
+            Severity::Error,
+            "apply_element_text on non-Element node".to_string(),
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // public API
 // ---------------------------------------------------------------------------
 
@@ -270,6 +493,16 @@ pub fn find_node_at_span<'a>(
             ),
         )
     })
+}
+
+fn xml_bytes_equivalent(a: &[u8], b: &[u8]) -> bool {
+    if a == b {
+        return true;
+    }
+    match (parse_xml(a), parse_xml(b)) {
+        (Ok(da), Ok(db)) => da.root.to_bytes() == db.root.to_bytes(),
+        _ => false,
+    }
 }
 
 /// Verify that a span's content matches the source bytes.
@@ -301,7 +534,7 @@ pub fn verify_span(document: &XmlDocument, span: &ByteSpan) -> Result<(), Diagno
         ));
     }
     let actual_bytes = &source[span.offset..end];
-    if node_bytes != actual_bytes {
+    if !xml_bytes_equivalent(&node_bytes, actual_bytes) {
         return Err(Diagnostic::new(
             "OOX-E-002",
             Severity::Error,
@@ -314,6 +547,322 @@ pub fn verify_span(document: &XmlDocument, span: &ByteSpan) -> Result<(), Diagno
     Ok(())
 }
 
+/// Assign a style to a paragraph (`w:p` → `w:pPr/w:pStyle`) or run (`w:r` →
+/// `w:rPr/w:rStyle`).
+///
+/// Per the WordprocessingML schema the properties element must be the **first**
+/// child of its parent and the style element must be the **first** child of the
+/// properties element, so both are inserted at index 0 rather than appended.
+fn apply_style_attr(node: &mut XmlNode, style_id: &str) -> Result<ByteSpan, Diagnostic> {
+    match node {
+        XmlNode::Element { name, children, .. } => {
+            let (pr_tag, style_tag) = match name.local_name.as_str() {
+                "r" => ("rPr", "rStyle"),
+                _ => ("pPr", "pStyle"),
+            };
+            let escaped_id = crate::xml::escape_xml_attr(style_id);
+
+            let pr_idx = children.iter().position(
+                |c| matches!(c, XmlNode::Element { name: n, .. } if is_word_elem(n, pr_tag)),
+            );
+
+            let pr_pos = match pr_idx {
+                Some(i) => {
+                    // The properties element must come first.
+                    if i != 0 {
+                        let pr = children.remove(i);
+                        children.insert(0, pr);
+                    }
+                    0
+                }
+                None => {
+                    let pr = XmlNode::Element {
+                        name: wtag(pr_tag),
+                        attributes: BTreeMap::new(),
+                        namespaces: vec![],
+                        children: vec![],
+                        span: ByteSpan {
+                            offset: 0,
+                            length: 0,
+                        },
+                    };
+                    children.insert(0, pr);
+                    0
+                }
+            };
+
+            if let XmlNode::Element {
+                children: pr_children,
+                ..
+            } = &mut children[pr_pos]
+            {
+                let style_idx = pr_children.iter().position(
+                    |c| matches!(c, XmlNode::Element { name: n, .. } if is_word_elem(n, style_tag)),
+                );
+                match style_idx {
+                    Some(i) => {
+                        if i != 0 {
+                            let st = pr_children.remove(i);
+                            pr_children.insert(0, st);
+                        }
+                        if let XmlNode::Element { attributes, .. } = &mut pr_children[0] {
+                            set_attr(attributes, "w:val", escaped_id.clone());
+                        }
+                    }
+                    None => {
+                        let mut a = BTreeMap::new();
+                        a.insert(wtag("val"), escaped_id.clone());
+                        pr_children.insert(
+                            0,
+                            XmlNode::Element {
+                                name: wtag(style_tag),
+                                attributes: a,
+                                namespaces: vec![],
+                                children: vec![],
+                                span: ByteSpan {
+                                    offset: 0,
+                                    length: 0,
+                                },
+                            },
+                        );
+                    }
+                }
+            }
+            refresh_span(node);
+            Ok(node_span(node).clone())
+        }
+        _ => Err(Diagnostic::new(
+            "OOX-E-002",
+            Severity::Error,
+            "Cannot SetStyleAttr on non-Element node".to_string(),
+        )),
+    }
+}
+
+/// Relative order of `w:rPr` children per the WordprocessingML CT_RPr sequence.
+fn rpr_rank(local_name: &str) -> usize {
+    match local_name {
+        "rStyle" => 0,
+        "rFonts" => 1,
+        "b" | "bCs" => 2,
+        "i" | "iCs" => 3,
+        "caps" | "smallCaps" => 4,
+        "strike" | "dstrike" => 5,
+        "color" => 6,
+        "spacing" => 7,
+        "w" => 8,
+        "kern" => 9,
+        "position" => 10,
+        "sz" | "szCs" => 11,
+        "u" => 12,
+        "vertAlign" => 13,
+        "lang" => 20,
+        _ => 30,
+    }
+}
+
+/// Insert `child` into `children` respecting the CT_RPr child order.
+fn insert_in_rpr_order(children: &mut Vec<XmlNode>, child: &XmlNode) {
+    let rank = match child {
+        XmlNode::Element { name, .. } => rpr_rank(&name.local_name),
+        _ => 30,
+    };
+    let pos = children
+        .iter()
+        .position(|c| match c {
+            XmlNode::Element { name, .. } => rpr_rank(&name.local_name) > rank,
+            _ => false,
+        })
+        .unwrap_or(children.len());
+    children.insert(pos, child.clone());
+}
+
+/// Set direct run formatting on a run element by creating/updating its `w:rPr`
+/// (always the first child of `w:r`).
+fn apply_run_props(
+    node: &mut XmlNode,
+    bold: bool,
+    italic: bool,
+    font_name: Option<&str>,
+    font_size_pt: Option<f32>,
+) -> Result<ByteSpan, Diagnostic> {
+    match node {
+        XmlNode::Element { children, .. } => {
+            let pr_idx = children.iter().position(
+                |c| matches!(c, XmlNode::Element { name: n, .. } if is_word_elem(n, "rPr")),
+            );
+            if pr_idx.is_none() {
+                children.insert(
+                    0,
+                    XmlNode::Element {
+                        name: wtag("rPr"),
+                        attributes: BTreeMap::new(),
+                        namespaces: vec![],
+                        children: vec![],
+                        span: ByteSpan {
+                            offset: 0,
+                            length: 0,
+                        },
+                    },
+                );
+            }
+            if let XmlNode::Element {
+                children: pr_children,
+                ..
+            } = &mut children[0]
+            {
+                let on_off = |tag: &str| -> XmlNode {
+                    XmlNode::Element {
+                        name: wtag(tag),
+                        attributes: BTreeMap::new(),
+                        namespaces: vec![],
+                        children: vec![],
+                        span: ByteSpan {
+                            offset: 0,
+                            length: 0,
+                        },
+                    }
+                };
+                if bold
+                    && !pr_children
+                        .iter()
+                        .any(|c| matches!(c, XmlNode::Element{name:n,..} if is_word_elem(n,"b")))
+                {
+                    insert_in_rpr_order(pr_children, &on_off("b"));
+                }
+                if italic
+                    && !pr_children
+                        .iter()
+                        .any(|c| matches!(c, XmlNode::Element{name:n,..} if is_word_elem(n,"i")))
+                {
+                    insert_in_rpr_order(pr_children, &on_off("i"));
+                }
+                if let Some(font) = font_name {
+                    let esc = crate::xml::escape_xml_attr(font);
+                    // Replace an existing w:rFonts in place; schema allows one.
+                    if let Some(existing) = pr_children.iter_mut().find(
+                        |c| matches!(c, XmlNode::Element{name:n,..} if is_word_elem(n,"rFonts")),
+                    ) {
+                        if let XmlNode::Element { attributes, .. } = existing {
+                            set_attr(attributes, "w:ascii", esc.clone());
+                            set_attr(attributes, "w:hAnsi", esc.clone());
+                            set_attr(attributes, "w:cs", esc);
+                        }
+                    } else {
+                        let mut a = BTreeMap::new();
+                        a.insert(wtag("ascii"), esc.clone());
+                        a.insert(wtag("hAnsi"), esc.clone());
+                        a.insert(wtag("cs"), esc);
+                        insert_in_rpr_order(
+                            pr_children,
+                            &XmlNode::Element {
+                                name: wtag("rFonts"),
+                                attributes: a,
+                                namespaces: vec![],
+                                children: vec![],
+                                span: ByteSpan {
+                                    offset: 0,
+                                    length: 0,
+                                },
+                            },
+                        );
+                    }
+                }
+                if let Some(pt) = font_size_pt {
+                    let sz_val = ((pt * 2.0) as i32).to_string();
+                    if let Some(existing) = pr_children
+                        .iter_mut()
+                        .find(|c| matches!(c, XmlNode::Element{name:n,..} if is_word_elem(n,"sz")))
+                    {
+                        if let XmlNode::Element { attributes, .. } = existing {
+                            set_attr(attributes, "w:val", sz_val);
+                        }
+                    } else {
+                        let mut a = BTreeMap::new();
+                        a.insert(wtag("val"), sz_val);
+                        insert_in_rpr_order(
+                            pr_children,
+                            &XmlNode::Element {
+                                name: wtag("sz"),
+                                attributes: a,
+                                namespaces: vec![],
+                                children: vec![],
+                                span: ByteSpan {
+                                    offset: 0,
+                                    length: 0,
+                                },
+                            },
+                        );
+                    }
+                }
+            }
+            refresh_span(node);
+            Ok(node_span(node).clone())
+        }
+        _ => Err(Diagnostic::new(
+            "OOX-E-002",
+            Severity::Error,
+            "Cannot SetRunProps on non-Element node".to_string(),
+        )),
+    }
+}
+
+/// Build a `<w:hyperlink r:id="..." [w:tooltip="..."]>inner</w:hyperlink>` node.
+///
+/// `r:` and `w:` are declared on the element itself so the fragment stays
+/// well-formed even when the host part does not declare those prefixes.
+fn make_hyperlink_element(inner: Vec<XmlNode>, r_id: &str, tooltip: Option<&str>) -> XmlNode {
+    let mut attrs = BTreeMap::new();
+    attrs.insert(
+        TagName {
+            prefix: Some("r".into()),
+            local_name: "id".into(),
+            namespace_uri: None,
+        },
+        crate::xml::escape_xml_attr(r_id),
+    );
+    if let Some(tt) = tooltip {
+        attrs.insert(wtag("tooltip"), crate::xml::escape_xml_attr(tt));
+    }
+    XmlNode::Element {
+        name: wtag("hyperlink"),
+        attributes: attrs,
+        namespaces: vec![
+            super::xml::Namespace {
+                prefix: "w".into(),
+                uri: W_NS_URI.into(),
+            },
+            super::xml::Namespace {
+                prefix: "r".into(),
+                uri: R_NS_URI.into(),
+            },
+        ],
+        children: inner,
+        span: ByteSpan {
+            offset: 0,
+            length: 0,
+        },
+    }
+}
+
+/// Wrap a `w:r` child in place with a `w:hyperlink` (the run itself cannot hold a
+/// hyperlink child, so the replacement has to happen at parent level).
+fn hyperlink_around_child(
+    children: &mut Vec<XmlNode>,
+    idx: usize,
+    r_id: &str,
+    tooltip: Option<&str>,
+) -> Option<ByteSpan> {
+    let is_run = matches!(&children[idx], XmlNode::Element { name, .. } if is_word_elem(name, "r"));
+    if !is_run {
+        return None;
+    }
+    let run = children.remove(idx);
+    let hl = make_hyperlink_element(vec![run], r_id, tooltip);
+    children.insert(idx, hl);
+    Some(node_span(&children[idx]).clone())
+}
+
 /// Apply a single span mutation, verifying the span first.
 pub fn apply_span_mutation(
     document: &XmlDocument,
@@ -322,18 +871,62 @@ pub fn apply_span_mutation(
     verify_span(document, &mutation.span)?;
 
     let mut doc = document.clone();
-    let _original_len = doc.source().len();
+    let source = document.source().to_vec();
+    let root_span = node_span(&document.root).clone();
+    let _original_len = source.len();
+    let old_span = mutation.span.clone();
 
     let changed_span = apply_mut_to_node(&mut doc.root, &mutation.span, &mutation.kind)?;
 
-    let mutated_bytes = doc.root.to_bytes();
-    doc.set_source(mutated_bytes);
-    reindex_spans(&mut doc.root, 0);
+    let target_bytes = if matches!(mutation.kind, MutationKind::DeleteNode) {
+        None
+    } else {
+        find_node_by_span(&doc.root, &changed_span)
+            .map(|n| n.to_bytes())
+            .or_else(|| find_node_by_span(&doc.root, &old_span).map(|n| n.to_bytes()))
+    };
 
-    let new_len = doc.source().len();
+    let new_source = if let Some(target_bytes) = target_bytes {
+        if old_span.offset + old_span.length <= source.len() {
+            let mut new_source = Vec::with_capacity(
+                source.len() + target_bytes.len().saturating_sub(old_span.length),
+            );
+            new_source.extend_from_slice(&source[..old_span.offset]);
+            new_source.extend_from_slice(&target_bytes);
+            new_source.extend_from_slice(&source[old_span.offset + old_span.length..]);
+            new_source
+        } else {
+            doc.root.to_bytes()
+        }
+    } else {
+        let root_bytes = doc.root.to_bytes();
+        if root_span.offset + root_span.length <= source.len() {
+            let mut new_source = Vec::with_capacity(
+                source.len() + root_bytes.len().saturating_sub(root_span.length),
+            );
+            new_source.extend_from_slice(&source[..root_span.offset]);
+            new_source.extend_from_slice(&root_bytes);
+            new_source.extend_from_slice(&source[root_span.offset + root_span.length..]);
+            new_source
+        } else {
+            root_bytes
+        }
+    };
+
+    let parsed = parse_xml(&new_source).map_err(|errs| {
+        errs.into_iter().next().unwrap_or_else(|| {
+            Diagnostic::new(
+                "OOX-E-002",
+                Severity::Error,
+                "Mutation produced invalid XML".to_string(),
+            )
+        })
+    })?;
+
+    let new_len = parsed.source().len();
 
     Ok(SpanMutationResult {
-        document: doc,
+        document: parsed,
         changed_spans: vec![changed_span],
         byte_diff: new_len as i64 - _original_len as i64,
     })
@@ -388,12 +981,11 @@ fn apply_mut_to_node(
                     }
                     // Replace text in the first w:t while preserving its rPr formatting,
                     // and optionally blank subsequent text nodes in the cell.
+                    // The DOM stores text verbatim (entities are NOT decoded), so the
+                    // incoming Rust string must be escaped before injection.
+                    let escaped = escape_xml_text(new_text);
                     let mut text_replaced = false;
-                    replace_first_cell_text_preserving(
-                        children,
-                        new_text.clone(),
-                        &mut text_replaced,
-                    );
+                    replace_first_cell_text_preserving(children, escaped, &mut text_replaced);
                     if text_replaced && *blank_subsequent {
                         blank_remaining_texts(children);
                     }
@@ -418,27 +1010,58 @@ fn apply_mut_to_node(
                 )),
             }
         }
-        MutationKind::ReplaceText(new_text) => match node {
-            XmlNode::Text { text, span: s } => {
-                *text = new_text.clone();
-                *s = ByteSpan {
-                    offset: s.offset,
-                    length: new_text.len(),
-                };
-                Ok(ByteSpan {
-                    offset: s.offset,
-                    length: new_text.len(),
-                })
+        MutationKind::ReplaceText(new_text) => {
+            let escaped = escape_xml_text(new_text);
+            match node {
+                XmlNode::Text { text, span: s } => {
+                    *text = escaped.clone();
+                    *s = ByteSpan {
+                        offset: s.offset,
+                        length: escaped.len(),
+                    };
+                    Ok(ByteSpan {
+                        offset: s.offset,
+                        length: escaped.len(),
+                    })
+                }
+                // Element target: rewrite the element's text content instead of
+                // failing — this is what "replace the text of this element" means.
+                XmlNode::Element { .. } => apply_element_text(node, &escaped, old_span),
+                _ => Err(Diagnostic::new(
+                    "OOX-E-002",
+                    Severity::Error,
+                    format!(
+                        "Cannot ReplaceText on non-Text node at offset={}",
+                        span.offset
+                    ),
+                )),
             }
-            _ => Err(Diagnostic::new(
-                "OOX-E-002",
-                Severity::Error,
-                format!(
-                    "Cannot ReplaceText on non-Text node at offset={}",
-                    span.offset
-                ),
-            )),
-        },
+        }
+        MutationKind::SetElementText { text } => {
+            let escaped = escape_xml_text(text);
+            match node {
+                XmlNode::Text { text: t, span: s } => {
+                    *t = escaped.clone();
+                    *s = ByteSpan {
+                        offset: s.offset,
+                        length: escaped.len(),
+                    };
+                    Ok(ByteSpan {
+                        offset: s.offset,
+                        length: escaped.len(),
+                    })
+                }
+                XmlNode::Element { .. } => apply_element_text(node, &escaped, old_span),
+                _ => Err(Diagnostic::new(
+                    "OOX-E-002",
+                    Severity::Error,
+                    format!(
+                        "Cannot SetElementText on unsupported node at offset={}",
+                        span.offset
+                    ),
+                )),
+            }
+        }
         MutationKind::InsertNode(new_node) => match node {
             XmlNode::Element { children, .. } => {
                 let inserted = set_span_offset(&mut new_node.clone(), span.offset);
@@ -498,7 +1121,7 @@ fn apply_mut_to_node(
         },
         MutationKind::SetAttribute { name, value } => match node {
             XmlNode::Element { attributes, .. } => {
-                attributes.insert(name.clone(), value.clone());
+                set_attr(attributes, &name.qname(), value.clone());
                 Ok(old_span)
             }
             _ => Err(Diagnostic::new(
@@ -507,186 +1130,64 @@ fn apply_mut_to_node(
                 format!("Cannot SetAttribute on non-Element offset={}", span.offset),
             )),
         },
-        MutationKind::SetStyleAttr(style_id) => match node {
-            XmlNode::Element {
-                name,
-                attributes,
-                children,
-                namespaces,
-                span: s,
-                ..
-            } => {
-                // For paragraphs (w:p), look for or create w:pPr and set w:pStyle there.
-                // For runs (w:r), look for or create w:rPr and set w:rStyle there.
-                let parent_name = &name.local_name;
-                let pr_tag = if parent_name == "p" {
-                    "pPr"
-                } else if parent_name == "r" {
-                    "rPr"
-                } else {
-                    "pPr"
-                };
-                let style_tag = if parent_name == "p" {
-                    "w:pStyle"
-                } else if parent_name == "r" {
-                    "w:rStyle"
-                } else {
-                    "w:pStyle"
-                };
-
-                // Check if a <w:prPr> already exists
-                let pr_found = children.iter().any(|c| {
-                    if let XmlNode::Element { name: n, .. } = c {
-                        n.local_name == pr_tag
-                    } else {
-                        false
-                    }
-                });
-
-                if !pr_found {
-                    // Create <w:prPr><w:pStyle w:val="..."/></w:prPr> or <w:rPr><w:rStyle.../>
-                    let pr_elem = XmlNode::Element {
-                        name: TagName::local(pr_tag),
-                        attributes: BTreeMap::new(),
-                        namespaces: vec![],
-                        children: vec![XmlNode::Element {
-                            name: TagName::local(style_tag),
-                            attributes: {
-                                let mut a = BTreeMap::new();
-                                a.insert(TagName::local("w:val"), style_id.clone());
-                                a
-                            },
-                            namespaces: vec![],
-                            children: vec![],
-                            span: ByteSpan {
-                                offset: 0,
-                                length: 0,
-                            },
-                        }],
-                        span: ByteSpan {
-                            offset: 0,
-                            length: 0,
-                        },
-                    };
-                    children.push(pr_elem);
-                } else {
-                    // Set or update w:pStyle/w:rStyle on existing <w:prPr>
-                    for child in children.iter_mut() {
-                        if let XmlNode::Element {
-                            name: n,
-                            children: gc,
-                            ..
-                        } = child
-                        {
-                            if n.local_name == pr_tag {
-                                let mut style_set = false;
-                                for gc_child in gc.iter_mut() {
-                                    if let XmlNode::Element {
-                                        name: gn,
-                                        attributes: ga,
-                                        ..
-                                    } = gc_child
-                                    {
-                                        if gn.local_name == style_tag {
-                                            ga.insert(TagName::local("w:val"), style_id.clone());
-                                            style_set = true;
-                                            break;
-                                        }
-                                    }
-                                }
-                                if !style_set {
-                                    gc.push(XmlNode::Element {
-                                        name: TagName::local(style_tag),
-                                        attributes: {
-                                            let mut a = BTreeMap::new();
-                                            a.insert(TagName::local("w:val"), style_id.clone());
-                                            a
-                                        },
-                                        namespaces: vec![],
-                                        children: vec![],
-                                        span: ByteSpan {
-                                            offset: 0,
-                                            length: 0,
-                                        },
-                                    });
-                                }
-                                break;
-                            }
-                        }
-                    }
-                }
-                Ok(old_span)
-            }
-            _ => Err(Diagnostic::new(
-                "OOX-E-002",
-                Severity::Error,
-                format!("Cannot SetStyleAttr on non-Element offset={}", span.offset),
-            )),
-        },
+        MutationKind::SetStyleAttr(style_id) => apply_style_attr(node, style_id),
+        MutationKind::SetRunProps {
+            bold,
+            italic,
+            font_name,
+            font_size_pt,
+        } => apply_run_props(node, *bold, *italic, font_name.as_deref(), *font_size_pt),
         MutationKind::AddHyperlink {
             target,
             tooltip,
             r_id,
-        } => match node {
-            XmlNode::Element {
-                name,
-                attributes,
-                children,
-                namespaces,
-                span: s,
-                ..
-            } => {
-                // Wrap or create a <w:hyperlink> element containing this node's children.
-                // <w:hyperlink w:rId="..." ...><existing content/></w:hyperlink>
-                let tooltip_attr = tooltip.as_ref().map(|t| {
-                    let mut a = BTreeMap::new();
-                    a.insert(TagName::local("w:tooltip"), t.clone());
-                    a
-                });
-
-                let mut hl_children: Vec<XmlNode> = Vec::new();
-
-                // Use provided r_id or generate a placeholder
-                let r_id_val = r_id.clone().unwrap_or_else(|| {
+        } => {
+            // A hyperlink is a child of w:p and holds runs. Paragraph target: wrap the
+            // paragraph's run children (everything except w:pPr) in one w:hyperlink.
+            // Run targets are wrapped at parent level — see `apply_mut_recursive` and
+            // `hyperlink_around_child` — because a run cannot contain a hyperlink.
+            let is_paragraph =
+                matches!(node, XmlNode::Element { name, .. } if is_word_elem(name, "p"));
+            if !is_paragraph {
+                return Err(Diagnostic::new(
+                    "OOX-E-002",
+                    Severity::Error,
                     format!(
-                        "rId_hyperlink_{}",
-                        target.chars().take(8).collect::<String>()
-                    )
-                });
-
-                // Add r:id attribute (relationship ID) — not w:rId
-                let mut hl_attrs = BTreeMap::new();
-                hl_attrs.insert(TagName::local("r:id"), r_id_val);
-                if let Some(ref tt) = tooltip_attr {
-                    for (k, v) in tt.iter() {
-                        hl_attrs.insert(k.clone(), v.clone());
-                    }
-                }
-
-                // Build the hyperlink wrapper
-                let hyperlink_node = XmlNode::Element {
-                    name: TagName::local("w:hyperlink"),
-                    attributes: hl_attrs,
-                    namespaces: vec![],
-                    children: children.clone(),
-                    span: s.clone(),
-                };
-
-                // Replace this element's children with the hyperlink wrapper
-                *children = vec![hyperlink_node];
-
-                // Update span
-                let _ = s;
-                let _ = namespaces;
-                let _ = attributes;
-                Ok(old_span)
+                        "AddHyperlink target at offset {} is not a paragraph",
+                        span.offset
+                    ),
+                ));
             }
-            _ => Err(Diagnostic::new(
-                "OOX-E-002",
-                Severity::Error,
-                format!("Cannot AddHyperlink on non-Element offset={}", span.offset),
-            )),
-        },
+            match node {
+                XmlNode::Element { children, .. } => {
+                    let r_id_val = r_id.clone().unwrap_or_else(|| {
+                        format!("rId_{}", target.chars().take(8).collect::<String>())
+                    });
+
+                    let original = std::mem::take(children);
+                    let mut kept: Vec<XmlNode> = Vec::new();
+                    let mut wrapped: Vec<XmlNode> = Vec::new();
+                    for child in original {
+                        let is_pr = matches!(&child, XmlNode::Element { name, .. } if is_word_elem(name, "pPr"));
+                        if is_pr {
+                            kept.push(child);
+                        } else {
+                            wrapped.push(child);
+                        }
+                    }
+                    let hyperlink = make_hyperlink_element(wrapped, &r_id_val, tooltip.as_deref());
+                    kept.push(hyperlink);
+                    *children = kept;
+                    refresh_span(node);
+                    Ok(node_span(node).clone())
+                }
+                _ => Err(Diagnostic::new(
+                    "OOX-E-002",
+                    Severity::Error,
+                    format!("Cannot AddHyperlink on non-Element offset={}", span.offset),
+                )),
+            }
+        }
         MutationKind::WrapDelete => {
             // Wrap this node in a w:del element.
             // Replace this node's children with the w:del wrapper containing the old content.
@@ -768,7 +1269,29 @@ fn apply_mut_recursive(
     if ns.offset == span.offset && ns.length == span.length {
         apply_mut_to_node(node, span, kind).ok()
     } else if let XmlNode::Element { children, .. } = node {
-        for child in children {
+        // Mutations that must replace a node with a sibling wrapper (hyperlink around
+        // a run) are handled here, where the parent's child list is in hand.
+        if matches!(kind, MutationKind::AddHyperlink { .. }) {
+            for idx in 0..children.len() {
+                let cs = node_span(&children[idx]);
+                if cs.offset == span.offset && cs.length == span.length {
+                    let (r_id, tooltip) = match kind {
+                        MutationKind::AddHyperlink { r_id, tooltip, .. } => {
+                            (r_id.clone(), tooltip.clone())
+                        }
+                        _ => (None, None),
+                    };
+                    let rid = r_id.unwrap_or_else(|| "rId1".to_string());
+                    if let Some(result) =
+                        hyperlink_around_child(children, idx, &rid, tooltip.as_deref())
+                    {
+                        refresh_span(node);
+                        return Some(result);
+                    }
+                }
+            }
+        }
+        for child in children.iter_mut() {
             if let Some(result) = apply_mut_recursive(child, span, kind) {
                 return Some(result);
             }
@@ -826,56 +1349,6 @@ fn set_span_offset(node: &mut XmlNode, offset: usize) -> XmlNode {
     cloned
 }
 
-fn reindex_spans(node: &mut XmlNode, current_offset: usize) -> usize {
-    let start = current_offset;
-    let cloned = node.clone();
-    let bytes_len = cloned.to_bytes().len();
-
-    match node {
-        XmlNode::Text { text, span, .. } => {
-            *span = ByteSpan {
-                offset: start,
-                length: text.len(),
-            };
-            start + text.len()
-        }
-        XmlNode::CData { text, span, .. } => {
-            *span = ByteSpan {
-                offset: start,
-                length: text.len(),
-            };
-            start + text.len()
-        }
-        XmlNode::Comment { text, span, .. } => {
-            let blen = text.len() + 8;
-            *span = ByteSpan {
-                offset: start,
-                length: blen,
-            };
-            start + blen
-        }
-        XmlNode::ProcessingInstruction { target, data, span } => {
-            let blen = 4 + target.len() + 1 + data.len() + 2;
-            *span = ByteSpan {
-                offset: start,
-                length: blen,
-            };
-            start + blen
-        }
-        XmlNode::Element { children, span, .. } => {
-            *span = ByteSpan {
-                offset: start,
-                length: bytes_len,
-            };
-            let mut offset = start;
-            for child in children {
-                offset = reindex_spans(child, offset);
-            }
-            offset
-        }
-    }
-}
-
 /// Apply multiple span mutations in right-to-left order (highest offset first).
 pub fn apply_span_mutations(
     document: &XmlDocument,
@@ -887,10 +1360,27 @@ pub fn apply_span_mutations(
     let _original_len = doc.source().len();
     let mut total_byte_diff: i64 = 0;
     let mut all_changed_spans: Vec<ByteSpan> = Vec::new();
+    let mut applied: Vec<(usize, i64)> = Vec::new();
 
     for mutation in &mutations {
-        verify_span(&doc, &mutation.span)?;
-        let result = apply_span_mutation(&doc, mutation)?;
+        let mut adjusted_len = mutation.span.length;
+        let parent_end = mutation.span.offset + mutation.span.length;
+        for (offset, diff) in &applied {
+            if *offset >= mutation.span.offset && *offset < parent_end {
+                adjusted_len = (adjusted_len as i64 + diff) as usize;
+            }
+        }
+
+        let adjusted_mutation = SpanMutation {
+            span: ByteSpan {
+                offset: mutation.span.offset,
+                length: adjusted_len,
+            },
+            kind: mutation.kind.clone(),
+        };
+        verify_span(&doc, &adjusted_mutation.span)?;
+        let result = apply_span_mutation(&doc, &adjusted_mutation)?;
+        applied.push((mutation.span.offset, result.byte_diff));
         doc = result.document;
         total_byte_diff += result.byte_diff;
         all_changed_spans.extend(result.changed_spans);

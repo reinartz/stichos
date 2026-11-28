@@ -452,9 +452,9 @@ mod tests {
 
             let result = apply_patch_set(&before, &[op1, op2]).expect("apply patch set");
 
-            // Both ops should have been applied (the run's tag should be another_new)
-            let final_tag = &result.document.root.children[0].children[0].tag;
-            assert_eq!(final_tag.as_str(), another_new);
+            // Both ops should have been applied (the run's text should be another_new)
+            let final_text = result.document.root.children[0].children[0].alt_text.clone();
+            assert_eq!(final_text.as_deref(), Some(another_new.as_str()));
         }
 
         #[test]
@@ -556,7 +556,12 @@ mod tests {
 
         let result = apply_patch_set(&before, &[op]).expect("apply patch set");
         assert_eq!(result.changed_element_ids.len(), 1);
-        assert_eq!(result.document.root.children[0].children[0].tag, "world");
+        assert_eq!(
+            result.document.root.children[0].children[0]
+                .alt_text
+                .as_deref(),
+            Some("world")
+        );
     }
 
     /// test_apply_patch_set_multiple_ops — multiple ops apply in sequence.
@@ -577,7 +582,12 @@ mod tests {
         };
 
         let result = apply_patch_set(&before, &[op1, op2]).expect("apply patch set");
-        assert_eq!(result.document.root.children[0].children[0].tag, "modified");
+        assert_eq!(
+            result.document.root.children[0].children[0]
+                .alt_text
+                .as_deref(),
+            Some("modified")
+        );
     }
 
     /// test_apply_patch_set_delete_op — Delete removes element.

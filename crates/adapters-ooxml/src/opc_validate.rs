@@ -100,6 +100,14 @@ pub fn validate_package(pkg: &OpcPackage) -> Vec<Diagnostic> {
     // 1. Check for dangling relationship targets
     for (source_uri, rels) in &pkg.relationships {
         for rel in rels {
+            // ECMA-376 Part 2 §10.2.8.89: `TargetMode="External"` targets are URIs
+            // outside the package (http/https/mailto/absolute file paths). They are
+            // never part names, so resolving them against the part tree would produce
+            // a false dangling-target error.
+            if rel.is_external() {
+                continue;
+            }
+
             let resolved = if source_uri == "_rels/.rels" {
                 // _rels/.rels is at the package root, targets are relative to root
                 resolve_target("", &rel.target)
