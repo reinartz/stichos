@@ -379,8 +379,12 @@ fn read_styles(package: &OpcPackage) -> Result<XlsxStyles, Vec<Diagnostic>> {
                 if name.local_name == "numFmts" {
                     for ci in inner {
                         if let XmlNode::Element { attributes, .. } = ci {
+                            // OOXML spells the attribute `numFmtId`; older fixtures
+                            // sometimes used `formatId`. Accept both (W7d) so custom
+                            // ids >= 164 resolve against this table.
                             if let (Some(fid), Some(fcode)) = (
-                                get_attr_str(attributes, "formatId"),
+                                get_attr_str(attributes, "numFmtId")
+                                    .or_else(|| get_attr_str(attributes, "formatId")),
                                 get_attr_str(attributes, "formatCode"),
                             ) {
                                 num_formats.push(NumFmt {
@@ -1197,6 +1201,11 @@ fn parse_auto_filter_from_worksheet(doc: &XmlNode) -> Option<AutoFilter> {
 }
 
 /// Parse conditionalFormatting from a worksheet XML document.
+///
+/// CT_Worksheet holds `<conditionalFormatting sqref="…">` elements directly as
+/// worksheet children (there is no plural `<conditionalFormats>` wrapper).
+/// Each block carries one or more `<cfRule>` children; the rule inherits the
+/// block's `sqref` (W7a).
 fn parse_conditional_formats(doc: &XmlNode) -> Vec<ConditionalFormat> {
     let mut formats: Vec<ConditionalFormat> = Vec::new();
 
@@ -1208,8 +1217,33 @@ fn parse_conditional_formats(doc: &XmlNode) -> Vec<ConditionalFormat> {
                 ..
             } = child
             {
-                if name.local_name == "conditionalFormats" {
-                    for cf in inner {
+                // Real worksheets place <conditionalFormatting> at sheet level.
+                // The plural wrapper never appears in ECMA-376 but tolerate it.
+                let blocks: Vec<&XmlNode> = if name.local_name == "conditionalFormats" {
+                    inner
+                        .iter()
+                        .filter(|c| {
+                            matches!(c, XmlNode::Element { name: n, .. } if n.local_name == "conditionalFormatting")
+                        })
+                        .collect()
+                } else if name.local_name == "conditionalFormatting" {
+                    vec![child]
+                } else {
+                    continue;
+                };
+
+                for block in blocks {
+                    let (block_attrs, block_inner) = match block {
+                        XmlNode::Element {
+                            attributes,
+                            children,
+                            ..
+                        } => (attributes, children),
+                        _ => continue,
+                    };
+                    let block_sqref = get_attr(block_attrs, "sqref").cloned().unwrap_or_default();
+
+                    for cf in block_inner {
                         if let XmlNode::Element {
                             name: cf_name,
                             attributes: cf_attrs,
@@ -1217,78 +1251,72 @@ fn parse_conditional_formats(doc: &XmlNode) -> Vec<ConditionalFormat> {
                             ..
                         } = cf
                         {
-                            if cf_name.local_name == "conditionalFormatting" {
-                                let mut cf_format = ConditionalFormat::default();
+                            if cf_name.local_name != "cfRule" {
+                                continue;
+                            }
+                            let mut cf_rule = ConditionalFormat {
+                                sqref: block_sqref.clone(),
+                                ..Default::default()
+                            };
 
-                                if let Some(sqref) = get_attr(cf_attrs, "sqref") {
-                                    cf_format.sqref = sqref.clone();
-                                }
-                                if let Some(di) = get_attr(cf_attrs, "dxfId") {
-                                    cf_format.dxf_index = di.parse().ok();
-                                }
+                            if let Some(r#type) = get_attr(cf_attrs, "type") {
+                                cf_rule.r#type = r#type.clone();
+                            }
+                            if let Some(pri) = get_attr(cf_attrs, "priority") {
+                                cf_rule.priority = pri.parse().ok();
+                            }
+                            if let Some(sq) = get_attr(cf_attrs, "sqref") {
+                                cf_rule.sqref = sq.clone();
+                            }
+                            if let Some(di) = get_attr(cf_attrs, "dxfId") {
+                                cf_rule.dxf_index = di.parse().ok();
+                            }
+                            if let Some(st) = get_attr(cf_attrs, "stopIfTrue") {
+                                cf_rule.stop_if_true = Some(st == "1" || st == "true");
+                            }
+                            if let Some(op) = get_attr(cf_attrs, "operator") {
+                                cf_rule.content = Some(serde_json::json!({ "operator": op }));
+                            }
 
-                                // Parse cfRule children
-                                for cr in cf_inner {
-                                    if let XmlNode::Element {
-                                        name: cr_name,
-                                        attributes: cr_attrs,
-                                        children: cr_inner,
-                                        ..
-                                    } = cr
-                                    {
-                                        if cr_name.local_name == "cfRule" {
-                                            let mut cf_rule = ConditionalFormat::default();
-
-                                            if let Some(r#type) = get_attr(cr_attrs, "type") {
-                                                cf_rule.r#type = r#type.clone();
+                            // cfRule children: <formula> (child element only per
+                            // CT_CfRule) and composite rule bodies.
+                            for cr_child in cf_inner {
+                                if let XmlNode::Element {
+                                    name: child_name,
+                                    children: child_inner,
+                                    ..
+                                } = cr_child
+                                {
+                                    match child_name.local_name.as_str() {
+                                        "formula" => {
+                                            let mut fval = String::new();
+                                            extract_text_from_children(child_inner, &mut fval);
+                                            if cf_rule.formula.is_none() {
+                                                cf_rule.formula = Some(fval);
+                                            } else {
+                                                // multiple formulas — append
+                                                cf_rule.formula = Some(format!(
+                                                    "{},{}",
+                                                    cf_rule.formula.unwrap_or_default(),
+                                                    fval
+                                                ));
                                             }
-                                            if let Some(pri) = get_attr(cr_attrs, "priority") {
-                                                cf_rule.priority = pri.parse().ok();
-                                            }
-                                            if let Some(sq) = get_attr(cr_attrs, "sqref") {
-                                                cf_rule.sqref = sq.clone();
-                                            }
-                                            if let Some(di) = get_attr(cr_attrs, "dxfId") {
-                                                cf_rule.dxf_index = di.parse().ok();
-                                            }
-                                            if let Some(st) = get_attr(cr_attrs, "stopIfTrue") {
-                                                cf_rule.stop_if_true =
-                                                    Some(st == "1" || st == "true");
-                                            }
-
-                                            // Look for formula children
-                                            for cr_child in cr_inner {
-                                                if let XmlNode::Element {
-                                                    name: formula_name,
-                                                    children: formula_children,
-                                                    ..
-                                                } = cr_child
-                                                {
-                                                    if formula_name.local_name == "formula" {
-                                                        let mut fval = String::new();
-                                                        extract_text_from_children(
-                                                            formula_children,
-                                                            &mut fval,
-                                                        );
-                                                        if cf_rule.formula.is_none() {
-                                                            cf_rule.formula = Some(fval);
-                                                        } else {
-                                                            // multiple formulas — append
-                                                            cf_rule.formula = Some(format!(
-                                                                "{},{}",
-                                                                cf_rule.formula.unwrap_or_default(),
-                                                                fval
-                                                            ));
-                                                        }
-                                                    }
-                                                }
-                                            }
-
-                                            formats.push(cf_rule);
                                         }
+                                        "colorScale" | "dataBar" | "iconSet" | "extLst" => {
+                                            let kind = child_name.local_name.clone();
+                                            let entry = cf_rule
+                                                .content
+                                                .get_or_insert_with(|| serde_json::json!({}));
+                                            if let Some(obj) = entry.as_object_mut() {
+                                                obj.insert(kind, serde_json::json!(true));
+                                            }
+                                        }
+                                        _ => {}
                                     }
                                 }
                             }
+
+                            formats.push(cf_rule);
                         }
                     }
                 }
@@ -1394,7 +1422,15 @@ fn parse_data_validations(doc: &XmlNode) -> Vec<DataValidation> {
 }
 
 /// Parse table-related elements from a worksheet XML document.
-fn parse_tables(doc: &XmlNode, package: &OpcPackage, _sheet_name: &str) -> Vec<XlsxTable> {
+///
+/// `<tableParts><tablePart r:id="rIdN"/></tableParts>` references are resolved
+/// through the worksheet's relationship map (r:id → part URI), not by guessing
+/// `table{rId}.xml` from the relationship id (W7b).
+fn parse_tables(
+    doc: &XmlNode,
+    package: &OpcPackage,
+    ws_rels: &BTreeMap<String, String>,
+) -> Vec<XlsxTable> {
     let mut tables: Vec<XlsxTable> = Vec::new();
 
     if let XmlNode::Element { children, .. } = doc {
@@ -1410,15 +1446,23 @@ fn parse_tables(doc: &XmlNode, package: &OpcPackage, _sheet_name: &str) -> Vec<X
                     // The actual table definitions are in tableN.xml within the package
                     for tp in inner {
                         if let XmlNode::Element { attributes, .. } = tp {
-                            if let Some(id_attr) = get_attr(attributes, "id") {
-                                // Try to find tableN.xml
-                                let table_uri = format!("xl/tables/table{}.xml", id_attr);
-                                if let Ok(table_part) = find_part(package, &table_uri) {
-                                    if let Ok(table_doc) = parse_xml(&table_part.data) {
-                                        if let Some(table) = parse_table_definition(&table_doc.root)
-                                        {
-                                            tables.push(table);
-                                        }
+                            // tablePart uses `r:id` (stored unsplit by the parser);
+                            // fall back to a bare `id` for hand-written fixtures.
+                            let id_attr =
+                                get_attr(attributes, "r:id").or_else(|| get_attr(attributes, "id"));
+                            let Some(id_attr) = id_attr else {
+                                continue;
+                            };
+                            let table_uri = if let Some(uri) = ws_rels.get(id_attr) {
+                                uri.clone()
+                            } else {
+                                // No relationship entry — guess the canonical path.
+                                format!("xl/tables/table{}.xml", id_attr)
+                            };
+                            if let Ok(table_part) = find_part(package, &table_uri) {
+                                if let Ok(table_doc) = parse_xml(&table_part.data) {
+                                    if let Some(table) = parse_table_definition(&table_doc.root) {
+                                        tables.push(table);
                                     }
                                 }
                             }
@@ -1435,8 +1479,24 @@ fn parse_tables(doc: &XmlNode, package: &OpcPackage, _sheet_name: &str) -> Vec<X
     tables
 }
 
-/// Parse a table definition from tableN.xml
+/// Parse a table definition from tableN.xml.
+///
+/// The `<table>` element is the document root of a table part (CT_Table);
+/// hand-written fixtures may nest it, so both shapes are accepted.
 fn parse_table_definition(doc: &XmlNode) -> Option<XlsxTable> {
+    // Direct match: root element is <table>.
+    if let XmlNode::Element {
+        name,
+        attributes,
+        children,
+        ..
+    } = doc
+    {
+        if name.local_name == "table" {
+            return build_table_from_attrs(attributes, children);
+        }
+    }
+    // Nested fallback.
     if let XmlNode::Element { children, .. } = doc {
         for child in children {
             if let XmlNode::Element {
@@ -1447,62 +1507,74 @@ fn parse_table_definition(doc: &XmlNode) -> Option<XlsxTable> {
             } = child
             {
                 if table_name.local_name == "table" {
-                    let mut tbl = XlsxTable::default();
-
-                    if let Some(id) = get_attr(table_attrs, "id") {
-                        tbl.id = id.clone();
-                    }
-                    if let Some(name_val) = get_attr(table_attrs, "name") {
-                        tbl.name = name_val.clone();
-                    }
-                    if let Some(display_name) = get_attr(table_attrs, "displayName") {
-                        tbl.display_name = display_name.clone();
-                    }
-                    if let Some(ref_r) = get_attr(table_attrs, "ref") {
-                        tbl.ref_range = ref_r.clone();
-                    }
-                    if get_attr(table_attrs, "autofilter").is_some() {
-                        tbl.auto_filter = Some(true);
-                    }
-                    if let Some(tots) = get_attr(table_attrs, "totalsRowCount") {
-                        tbl.totals_row_shown = Some(tots == "1" || tots == "true");
-                    }
-
-                    // Parse tableColumn children
-                    for tc in table_inner {
-                        if let XmlNode::Element {
-                            name: tc_name,
-                            attributes: tc_attrs,
-                            ..
-                        } = tc
-                        {
-                            if tc_name.local_name == "tableColumn" {
-                                let mut col = TableColumn::default();
-                                if let Some(id) = get_attr(tc_attrs, "id") {
-                                    col.id = id.parse().unwrap_or(0);
-                                }
-                                if let Some(name_val) = get_attr(tc_attrs, "name") {
-                                    col.name = name_val.clone();
-                                }
-                                tbl.columns.push(col);
-                            }
-                        }
-                    }
-
-                    // Check for autoFilterElement
-                    for tc in table_inner {
-                        if let XmlNode::Element { name: af_name, .. } = tc {
-                            if af_name.local_name == "autoFilter" {
-                                tbl.auto_filter = Some(true);
-                            }
-                        }
-                    }
-
-                    if !tbl.id.is_empty() || !tbl.name.is_empty() {
+                    if let Some(tbl) = build_table_from_attrs(table_attrs, table_inner) {
                         return Some(tbl);
                     }
                 }
             }
+        }
+    }
+    None
+}
+
+fn build_table_from_attrs(
+    table_attrs: &BTreeMap<super::xml::TagName, String>,
+    table_inner: &[XmlNode],
+) -> Option<XlsxTable> {
+    {
+        let mut tbl = XlsxTable::default();
+
+        if let Some(id) = get_attr(table_attrs, "id") {
+            tbl.id = id.clone();
+        }
+        if let Some(name_val) = get_attr(table_attrs, "name") {
+            tbl.name = name_val.clone();
+        }
+        if let Some(display_name) = get_attr(table_attrs, "displayName") {
+            tbl.display_name = display_name.clone();
+        }
+        if let Some(ref_r) = get_attr(table_attrs, "ref") {
+            tbl.ref_range = ref_r.clone();
+        }
+        if get_attr(table_attrs, "autofilter").is_some() {
+            tbl.auto_filter = Some(true);
+        }
+        if let Some(tots) = get_attr(table_attrs, "totalsRowCount") {
+            tbl.totals_row_shown = Some(tots == "1" || tots == "true");
+        }
+
+        // Parse tableColumn children
+        for tc in table_inner {
+            if let XmlNode::Element {
+                name: tc_name,
+                attributes: tc_attrs,
+                ..
+            } = tc
+            {
+                if tc_name.local_name == "tableColumn" {
+                    let mut col = TableColumn::default();
+                    if let Some(id) = get_attr(tc_attrs, "id") {
+                        col.id = id.parse().unwrap_or(0);
+                    }
+                    if let Some(name_val) = get_attr(tc_attrs, "name") {
+                        col.name = name_val.clone();
+                    }
+                    tbl.columns.push(col);
+                }
+            }
+        }
+
+        // Check for autoFilterElement
+        for tc in table_inner {
+            if let XmlNode::Element { name: af_name, .. } = tc {
+                if af_name.local_name == "autoFilter" {
+                    tbl.auto_filter = Some(true);
+                }
+            }
+        }
+
+        if !tbl.id.is_empty() || !tbl.name.is_empty() {
+            return Some(tbl);
         }
     }
     None
@@ -1760,6 +1832,9 @@ fn parse_hyperlinks(doc: &XmlNode, rels: &BTreeMap<String, String>) -> Vec<Hyper
                                 if let Some(r_id) = get_attr(hl_attrs, "r:id") {
                                     link.rid = Some(r_id.clone());
                                     // Resolve the r:id to an actual URL via relationships
+                                    // (targets are pre-resolved by parse_worksheet_rels:
+                                    // external URLs kept verbatim, part targets
+                                    // normalized against xl/worksheets/).
                                     if let Some(target) = rels.get(r_id) {
                                         link.target = Some(target.clone());
                                     }
@@ -1767,8 +1842,13 @@ fn parse_hyperlinks(doc: &XmlNode, rels: &BTreeMap<String, String>) -> Vec<Hyper
                                 if let Some(tooltip) = get_attr(hl_attrs, "tooltip") {
                                     link.tooltip = Some(tooltip.clone());
                                 }
+                                if let Some(loc) = get_attr(hl_attrs, "location") {
+                                    link.anchor = Some(loc.clone());
+                                }
                                 if let Some(anchor) = get_attr(hl_attrs, "anchor") {
-                                    link.anchor = Some(anchor.clone());
+                                    if link.anchor.is_none() {
+                                        link.anchor = Some(anchor.clone());
+                                    }
                                 }
 
                                 hyperlinks.push(link);
@@ -1783,18 +1863,56 @@ fn parse_hyperlinks(doc: &XmlNode, rels: &BTreeMap<String, String>) -> Vec<Hyper
     hyperlinks
 }
 
+/// True when a rel target is a URI (not a package-relative part path) and must
+/// be kept verbatim: absolute URLs, fragment anchors, and External rels.
+fn is_uri_target(target: &str) -> bool {
+    let t = target.trim_start();
+    if t.starts_with('#') {
+        return true;
+    }
+    let lower = t.to_ascii_lowercase();
+    lower.contains("://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("tel:")
+        || lower.starts_with("sms:")
+        || lower.starts_with("file:")
+        || lower.starts_with("ftp:")
+}
+
+/// Resolve a relative relationship `target` against the directory of
+/// `base_uri` (the source part), producing a package part URI (W7c).
+fn resolve_part_uri(base_uri: &str, target: &str) -> String {
+    if let Some(abs) = target.strip_prefix('/') {
+        return abs.to_string();
+    }
+    let dir = match base_uri.rfind('/') {
+        Some(p) => &base_uri[..p],
+        None => "",
+    };
+    let mut stack: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
+    for seg in target.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            s => stack.push(s),
+        }
+    }
+    stack.join("/")
+}
+
 /// Parse worksheet relationships for resolving r:id references (hyperlinks, drawings, etc.)
+///
+/// The rels part for `xl/worksheets/sheet1.xml` is `xl/worksheets/_rels/sheet1.xml.rels`.
+/// Relative targets are resolved against the worksheet directory; URI-style and
+/// `TargetMode="External"` targets are kept verbatim (W7c).
 fn parse_worksheet_rels(package: &OpcPackage, sheet_uri: &str) -> BTreeMap<String, String> {
     let mut rels: BTreeMap<String, String> = BTreeMap::new();
 
-    // Construct the rels URI: xl/worksheets/sheet1.xml -> xl/worksheets/_rels/sheet1.xml.rels
-    let rels_uri = if let Some(stripped) = sheet_uri.strip_prefix("xl/") {
-        format!(
-            "xl/worksheets/_rels/{}.rels",
-            stripped.replace(".xml", ".xml.rels")
-        )
-    } else {
-        format!("xl/_rels/{}.rels", sheet_uri.replace(".xml", ".xml.rels"))
+    let rels_uri = match sheet_uri.rfind('/') {
+        Some(pos) => format!("{}/_rels/{}.rels", &sheet_uri[..pos], &sheet_uri[pos + 1..]),
+        None => format!("_rels/{}.rels", sheet_uri),
     };
 
     if let Ok(part) = find_part(package, &rels_uri) {
@@ -1809,7 +1927,17 @@ fn parse_worksheet_rels(package: &OpcPackage, sheet_uri: &str) -> BTreeMap<Strin
                             if let (Some(id), Some(target)) =
                                 (get_attr(attributes, "Id"), get_attr(attributes, "Target"))
                             {
-                                rels.insert(id.clone(), target.clone());
+                                let mode = get_attr(attributes, "TargetMode")
+                                    .map(|s| s.as_str())
+                                    .unwrap_or("");
+                                let resolved = if mode.eq_ignore_ascii_case("External")
+                                    || is_uri_target(target)
+                                {
+                                    target.clone()
+                                } else {
+                                    resolve_part_uri(sheet_uri, target)
+                                };
+                                rels.insert(id.clone(), resolved);
                             }
                         }
                     }
@@ -2054,8 +2182,8 @@ fn read_sheet(
     // Parse dataValidation
     let data_validations = parse_data_validations(&doc.root);
 
-    // Parse table parts / tables
-    let tables = parse_tables(&doc.root, package, sheet_name);
+    // Parse table parts / tables (r:id resolved through worksheet rels)
+    let tables = parse_tables(&doc.root, package, &ws_rels);
 
     // Parse sheetProtection
     let protection = parse_sheet_protection(&doc.root);
