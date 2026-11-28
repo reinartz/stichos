@@ -546,7 +546,7 @@ impl SurgicalPatchExecutor {
                 | PatchOp::SetDefinedName { .. }
                 | PatchOp::AddTable { .. }
                 | PatchOp::RemoveTable { .. } => &DeniedAction::MacroPartWrite,
-                PatchOp::InsertPicture { .. } => &DeniedAction::ExternalRelAdd,
+                PatchOp::InsertPicture { .. } => &DeniedAction::MacroPartWrite,
                 #[allow(unreachable_patterns)]
                 _ => &DeniedAction::UnknownAction,
             })

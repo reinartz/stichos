@@ -524,16 +524,28 @@ impl<'a> SurgicalWriter<'a> {
     }
 
     /// Generate XML for relationships.
+    ///
+    /// All attribute values are escaped — rel targets/type URIs originate from
+    /// caller-supplied strings and must not be able to break out of the attribute.
     fn rels_to_xml(rels: &[Relationship]) -> String {
         let mut xml = String::from(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#);
         xml.push_str("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">");
         for rel in rels {
             xml.push_str("<Relationship ");
-            xml.push_str(&format!("Id=\"{}\"", rel.id));
-            xml.push_str(&format!(" Type=\"{}\"", rel.relationship_type));
-            xml.push_str(&format!(" Target=\"{}\"", rel.target));
+            xml.push_str(&format!("Id=\"{}\"", super::xml::escape_xml_attr(&rel.id)));
+            xml.push_str(&format!(
+                " Type=\"{}\"",
+                super::xml::escape_xml_attr(&rel.relationship_type)
+            ));
+            xml.push_str(&format!(
+                " Target=\"{}\"",
+                super::xml::escape_xml_attr(&rel.target)
+            ));
             if let Some(mode) = rel.target_mode {
-                xml.push_str(&format!(" TargetMode=\"{}\"", mode));
+                xml.push_str(&format!(
+                    " TargetMode=\"{}\"",
+                    super::xml::escape_xml_attr(mode)
+                ));
             }
             xml.push_str("/>");
         }
@@ -552,14 +564,26 @@ impl<'a> SurgicalWriter<'a> {
         );
         for default in defaults {
             xml.push_str("<Default ");
-            xml.push_str(&format!("Extension=\"{}\"", default.extension));
-            xml.push_str(&format!(" ContentType=\"{}\"", default.content_type));
+            xml.push_str(&format!(
+                "Extension=\"{}\"",
+                super::xml::escape_xml_attr(&default.extension)
+            ));
+            xml.push_str(&format!(
+                " ContentType=\"{}\"",
+                super::xml::escape_xml_attr(&default.content_type)
+            ));
             xml.push_str("/>");
         }
         for override_ in overrides {
             xml.push_str("<Override ");
-            xml.push_str(&format!("PartName=\"{}\"", override_.part_name));
-            xml.push_str(&format!(" ContentType=\"{}\"", override_.content_type));
+            xml.push_str(&format!(
+                "PartName=\"{}\"",
+                super::xml::escape_xml_attr(&override_.part_name)
+            ));
+            xml.push_str(&format!(
+                " ContentType=\"{}\"",
+                super::xml::escape_xml_attr(&override_.content_type)
+            ));
             xml.push_str("/>");
         }
         xml.push_str("</Types>");
@@ -615,9 +639,18 @@ impl<'a> SurgicalWriter<'a> {
             .values()
             .any(|m| matches!(m, PartMutation::UpdateContentTypes { .. }));
 
-        // Build CT XML: use original bytes when no CT mutations (byte-identity),
-        // otherwise regenerate from mutations and parts.
-        let content_types_xml = if let Some(ref orig) = original_ct_bytes {
+        // Build CT XML: an explicit Replace on [Content_Types].xml wins (that is how
+        // format writers make surgical, minimal CT edits). Otherwise use the original
+        // bytes when there are no CT mutations (byte-identity), else regenerate.
+        let ct_replace: Option<Vec<u8>> =
+            mutations.get("[Content_Types].xml").and_then(|m| match m {
+                PartMutation::Replace { data, .. } => Some(data.clone()),
+                _ => None,
+            });
+
+        let content_types_xml = if let Some(data) = ct_replace {
+            String::from_utf8_lossy(&data).into_owned()
+        } else if let Some(ref orig) = original_ct_bytes {
             if !has_ct_mutations {
                 // Zero-patch: preserve original CT bytes for byte-identity.
                 String::from_utf8_lossy(orig).into_owned()
@@ -630,6 +663,20 @@ impl<'a> SurgicalWriter<'a> {
             Self::build_content_types_xml_inner(&mutations, parts)
         };
 
+        // Resolve UpdateRels into concrete rels-part paths up front so the main loop can
+        // override an existing rels part instead of emitting a duplicate ZIP entry.
+        let mut rels_writes: BTreeMap<String, String> = BTreeMap::new();
+        for m in mutations.values() {
+            if let PartMutation::UpdateRels { source_uri, rels } = m {
+                let path = if source_uri.ends_with(".rels") {
+                    source_uri.clone()
+                } else {
+                    Self::part_uri_to_rels_path(source_uri)
+                };
+                rels_writes.insert(path, Self::rels_to_xml(rels));
+            }
+        }
+
         let remove_uris: HashSet<&str> = mutations
             .iter()
             .filter_map(|(uri, m)| match m {
@@ -637,6 +684,8 @@ impl<'a> SurgicalWriter<'a> {
                 _ => None,
             })
             .collect();
+
+        let part_uris: HashSet<&str> = parts.iter().map(|p| p.uri.as_str()).collect();
 
         let mut write_report = WriteReport::default();
         let mut output = Vec::new();
@@ -689,9 +738,16 @@ impl<'a> SurgicalWriter<'a> {
                 if let Some(ref rels_list) = rels {
                     let rels_content = Self::rels_to_xml(rels_list);
                     let rels_path = Self::part_uri_to_rels_path(uri);
+                    rels_writes.remove(&rels_path);
                     let _ = zip_writer.start_file(&rels_path, opts);
                     let _ = zip_writer.write_all(rels_content.as_bytes());
                 }
+            } else if let Some(rels_content) = rels_writes.remove(uri) {
+                // An UpdateRels mutation targets this existing rels part — write the
+                // updated relationships instead of the original bytes (no duplicate entry).
+                let _ = zip_writer.start_file(uri, opts);
+                let _ = zip_writer.write_all(rels_content.as_bytes());
+                write_report.rels_updated.push(uri.clone());
             } else {
                 let _ = zip_writer.start_file(uri, opts);
                 let _ = zip_writer.write_all(&part.data);
@@ -699,13 +755,37 @@ impl<'a> SurgicalWriter<'a> {
             }
         }
 
-        for (_uri, m) in &mutations {
-            if let PartMutation::UpdateRels { source_uri, rels } = m {
-                let rels_content = Self::rels_to_xml(rels);
-                let rels_path = Self::part_uri_to_rels_path(source_uri);
-                let _ = zip_writer.start_file(&rels_path, opts);
-                let _ = zip_writer.write_all(rels_content.as_bytes());
-                write_report.rels_updated.push(_uri.clone());
+        // Write rels parts and new parts that are not present in the source package.
+        // `Add`/`Replace` for a URI that has no source entry must still land in the
+        // output — otherwise new media/style parts silently disappear from the package.
+        for (rels_path, rels_content) in &rels_writes {
+            let _ = zip_writer.start_file(rels_path, opts);
+            let _ = zip_writer.write_all(rels_content.as_bytes());
+            write_report.rels_updated.push(rels_path.clone());
+        }
+
+        for (uri, m) in &mutations {
+            if uri == "[Content_Types].xml" || part_uris.contains(uri.as_str()) {
+                continue;
+            }
+            match m {
+                PartMutation::Add { data, rels, .. } => {
+                    let _ = zip_writer.start_file(uri, opts);
+                    let _ = zip_writer.write_all(data);
+                    write_report.parts_added.push(uri.clone());
+                    if let Some(ref rels_list) = rels {
+                        let rels_content = Self::rels_to_xml(rels_list);
+                        let rels_path = Self::part_uri_to_rels_path(uri);
+                        let _ = zip_writer.start_file(&rels_path, opts);
+                        let _ = zip_writer.write_all(rels_content.as_bytes());
+                    }
+                }
+                PartMutation::Replace { data, .. } => {
+                    let _ = zip_writer.start_file(uri, opts);
+                    let _ = zip_writer.write_all(data);
+                    write_report.parts_written.push(uri.clone());
+                }
+                _ => {}
             }
         }
 
