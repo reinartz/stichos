@@ -44,6 +44,16 @@ fn build_spreadsheet_node(spreadsheet: &Spreadsheet) -> TaggedNode {
         let sheet_node = build_sheet_node(sheet, si);
         children.push(sheet_node);
     }
+    // R26.5-4: workbook-level defined names, surfaced as tagged nodes.
+    for dn in &spreadsheet.defined_names {
+        children.push(TaggedNode {
+            id: ElementId::derive("definedname", &["spreadsheet:0", &dn.name], dn),
+            tag: format!("definedname:{}", dn.name),
+            alt_text: Some(serde_json::to_string(dn).unwrap_or_default()),
+            bbox: None,
+            children: vec![],
+        });
+    }
     TaggedNode {
         id: ElementId::content_anchored("spreadsheet", &["spreadsheet:0"], &spreadsheet.ir_version),
         tag: "spreadsheet".to_string(),
@@ -76,6 +86,111 @@ fn build_sheet_node(sheet: &Sheet, sheet_idx: usize) -> TaggedNode {
             ),
             tag: "__merged_ranges".to_string(),
             alt_text: Some(merged_json),
+            bbox: None,
+            children: vec![],
+        });
+    }
+    // R26.5-4: surface every populated Sheet.* family as tagged nodes so the
+    // readers' work actually reaches inspect (previously all dropped here).
+    let base = format!("sheet:{}", sheet_idx);
+    if let Some(ref fp) = sheet.freeze_panes {
+        children.push(TaggedNode {
+            id: ElementId::derive("sheetview:freeze", &[&base], fp),
+            tag: "sheetview:freeze".to_string(),
+            alt_text: Some(serde_json::to_string(fp).unwrap_or_default()),
+            bbox: None,
+            children: vec![],
+        });
+    }
+    if let Some(ref af) = sheet.auto_filter {
+        children.push(TaggedNode {
+            id: ElementId::derive("autofilter", &[&base], af),
+            tag: "autofilter".to_string(),
+            alt_text: Some(serde_json::to_string(af).unwrap_or_default()),
+            bbox: None,
+            children: vec![],
+        });
+    }
+    for (ci, cf) in sheet.conditional_formats.iter().enumerate() {
+        children.push(TaggedNode {
+            id: ElementId::derive("cf", &[&base, &cf.sqref], cf),
+            tag: format!("cf:{}:{}", ci, cf.r#type),
+            alt_text: Some(serde_json::to_string(cf).unwrap_or_default()),
+            bbox: None,
+            children: vec![],
+        });
+    }
+    for (di, dv) in sheet.data_validations.iter().enumerate() {
+        children.push(TaggedNode {
+            id: ElementId::derive("dataval", &[&base, &dv.sqref], dv),
+            tag: format!("dataval:{}:{}", di, dv.r#type),
+            alt_text: Some(serde_json::to_string(dv).unwrap_or_default()),
+            bbox: None,
+            children: vec![],
+        });
+    }
+    if let Some(ref prot) = sheet.protection {
+        children.push(TaggedNode {
+            id: ElementId::derive("sheetprotection", &[&base], prot),
+            tag: "sheetprotection".to_string(),
+            alt_text: Some(serde_json::to_string(prot).unwrap_or_default()),
+            bbox: None,
+            children: vec![],
+        });
+    }
+    if let Some(ref ps) = sheet.page_setup {
+        children.push(TaggedNode {
+            id: ElementId::derive("pagesetup", &[&base], ps),
+            tag: format!(
+                "pagesetup:{}",
+                ps.orientation.clone().unwrap_or_else(|| "default".into())
+            ),
+            alt_text: Some(serde_json::to_string(ps).unwrap_or_default()),
+            bbox: None,
+            children: vec![],
+        });
+    }
+    for (hi, hl) in sheet.hyperlinks.iter().enumerate() {
+        children.push(TaggedNode {
+            id: ElementId::derive("hyperlink", &[&base, &hi.to_string()], hl),
+            tag: format!("hyperlink:{}", hi),
+            alt_text: Some(serde_json::to_string(hl).unwrap_or_default()),
+            bbox: None,
+            children: vec![],
+        });
+    }
+    for tbl in &sheet.tables {
+        children.push(TaggedNode {
+            id: ElementId::derive("table", &[&base, &tbl.name], tbl),
+            tag: format!("table:{}", tbl.name),
+            alt_text: Some(serde_json::to_string(tbl).unwrap_or_default()),
+            bbox: None,
+            children: vec![],
+        });
+    }
+    for cd in &sheet.column_dimensions {
+        children.push(TaggedNode {
+            id: ElementId::derive("col", &[&base, &cd.min.to_string()], cd),
+            tag: format!("col:{}", cd.min),
+            alt_text: Some(serde_json::to_string(cd).unwrap_or_default()),
+            bbox: None,
+            children: vec![],
+        });
+    }
+    for rd in &sheet.row_dimensions {
+        children.push(TaggedNode {
+            id: ElementId::derive("rowdim", &[&base, &rd.index.to_string()], rd),
+            tag: format!("rowdim:{}", rd.index),
+            alt_text: Some(serde_json::to_string(rd).unwrap_or_default()),
+            bbox: None,
+            children: vec![],
+        });
+    }
+    if let Some(ref hf) = sheet.header_footer {
+        children.push(TaggedNode {
+            id: ElementId::derive("headerfooter", &[&base], hf),
+            tag: "headerfooter".to_string(),
+            alt_text: Some(serde_json::to_string(hf).unwrap_or_default()),
             bbox: None,
             children: vec![],
         });
@@ -546,6 +661,85 @@ mod tests {
             rich: None,
         };
         assert_eq!(cell_display_value(&cell4), None);
+    }
+
+    /// R26.5-4: Sheet.* feature families must surface as tagged nodes.
+    #[test]
+    fn sheet_feature_families_are_surfaced() {
+        let sheet = Sheet {
+            id: ElementId::content_anchored("sheet", &["sheet:0"], "s"),
+            name: "Data".into(),
+            rows: vec![],
+            freeze_panes: Some(FreezePanes {
+                y_split: Some(1),
+                top_left_cell: Some("A2".into()),
+                ..Default::default()
+            }),
+            auto_filter: Some(AutoFilter {
+                ref_range: "A1:C1".into(),
+                filter_column: vec![],
+            }),
+            conditional_formats: vec![ConditionalFormat {
+                r#type: "cellIs".into(),
+                sqref: "A1:A5".into(),
+                ..Default::default()
+            }],
+            protection: Some(SheetProtection {
+                sheet: Some(true),
+                ..Default::default()
+            }),
+            tables: vec![XlsxTable {
+                name: "Tbl1".into(),
+                display_name: "Tbl1".into(),
+                ref_range: "A1:C9".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let ss = Spreadsheet {
+            ir_version: IR_VERSION.to_string(),
+            ir_version_migration: None,
+            sheets: vec![sheet],
+            defined_names: vec![DefinedName {
+                name: "MyRange".into(),
+                ref_formula: "Data!$A$1".into(),
+                ..Default::default()
+            }],
+        };
+        let doc = ir_document_from_spreadsheet(&ss);
+        let tags: Vec<String> = doc
+            .root
+            .children
+            .iter()
+            .flat_map(|sp| {
+                let mut v: Vec<String> = sp
+                    .children
+                    .iter()
+                    .flat_map(|sh| {
+                        let mut t = vec![sh.tag.clone()];
+                        t.extend(sh.children.iter().map(|c| c.tag.clone()));
+                        t
+                    })
+                    .collect();
+                v.extend(sp.children.iter().map(|c| c.tag.clone()));
+                v
+            })
+            .collect();
+        assert!(tags.iter().any(|t| t == "sheetview:freeze"), "{:?}", tags);
+        assert!(tags.iter().any(|t| t == "autofilter"), "{:?}", tags);
+        assert!(
+            tags.iter()
+                .any(|t| t.starts_with("cf:") && t.contains("cellIs")),
+            "{:?}",
+            tags
+        );
+        assert!(tags.iter().any(|t| t == "sheetprotection"), "{:?}", tags);
+        assert!(tags.iter().any(|t| t == "table:Tbl1"), "{:?}", tags);
+        assert!(
+            tags.iter().any(|t| t == "definedname:MyRange"),
+            "{:?}",
+            tags
+        );
     }
 
     /// Presentation with one slide, two shapes.

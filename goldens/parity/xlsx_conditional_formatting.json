@@ -2,7 +2,7 @@
   "__budget": {
     "elements_count": 5,
     "image_count": 0,
-    "tokens_est": 357
+    "tokens_est": 366
   },
   "bboxes": [],
   "coordinates": [],
@@ -21,7 +21,7 @@
       "path": "/document/spreadsheet"
     },
     {
-      "id": "id-cffe3684e159",
+      "id": "id-b8278bf2ddbc",
       "kind": "sheet:CF",
       "path": "/document/spreadsheet/sheet:CF"
     },
@@ -59,6 +59,8 @@
     "cell:7,0": 1,
     "cell:8,0": 1,
     "cell:9,0": 1,
+    "cf:0:colorScale": 1,
+    "cf:1:cellIs": 1,
     "document": 1,
     "row:0": 1,
     "row:1": 1,
@@ -98,5 +100,5 @@
     "sheet_count": 1
   },
   "tool": "inspect_document",
-  "total_elements": 64
+  "total_elements": 66
 }

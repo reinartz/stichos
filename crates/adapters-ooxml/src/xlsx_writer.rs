@@ -16,12 +16,118 @@
 use gp_core::diagnostics::{Diagnostic, Severity};
 use gp_core::ir::ElementId;
 use gp_core::patch::PatchOp;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::opc::OpcPackage;
-use super::span_mut::{apply_span_mutations, MutationKind, SpanMutation};
+use super::span_mut::{apply_span_mutations, set_attr, MutationKind, SpanMutation};
 use super::writer::{PartMutation, SurgicalWriter};
-use super::xml::{ByteSpan, TagName, XmlDocument, XmlNode};
+use super::xml::{
+    escape_xml_attr, escape_xml_text, parse_xml, ByteSpan, Namespace, TagName, XmlDocument, XmlNode,
+};
+
+// ---------------------------------------------------------------------------
+// Namespaces / constants
+// ---------------------------------------------------------------------------
+
+const XML_PROLOG: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#;
+const SS_NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const RELS_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+const RELS_CONTENT_TYPE: &str = "application/vnd.openxmlformats-package.relationships+xml";
+const TABLE_CONTENT_TYPE: &str =
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml";
+const REL_TYPE_HYPERLINK: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink";
+const REL_TYPE_TABLE: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/table";
+
+/// CT_Worksheet child element sequence (ECMA-376 Part 1 §18.3.1.99).
+/// Elements are inserted at the position dictated by this order (W1).
+const WORKSHEET_CHILD_ORDER: &[&str] = &[
+    "sheetPr",
+    "dimension",
+    "sheetViews",
+    "sheetFormatPr",
+    "cols",
+    "sheetData",
+    "sheetCalcPr",
+    "sheetProtection",
+    "protectedRanges",
+    "scenarios",
+    "autoFilter",
+    "sortState",
+    "dataConsolidate",
+    "customSheetViews",
+    "mergeCells",
+    "phoneticPr",
+    "conditionalFormatting",
+    "dataValidations",
+    "hyperlinks",
+    "printOptions",
+    "pageMargins",
+    "pageSetup",
+    "headerFooter",
+    "rowBreaks",
+    "colBreaks",
+    "customProperties",
+    "cellWatches",
+    "ignoredErrors",
+    "smartTags",
+    "drawing",
+    "legacyDrawing",
+    "legacyDrawingHF",
+    "picture",
+    "oleObjects",
+    "controls",
+    "webPublishItems",
+    "tableParts",
+    "extLst",
+];
+
+/// CT_Workbook child sequence (for definedNames placement).
+const WORKBOOK_CHILD_ORDER: &[&str] = &[
+    "fileVersion",
+    "fileSharing",
+    "workbookPr",
+    "workbookProtection",
+    "bookViews",
+    "sheets",
+    "functionGroups",
+    "externalReferences",
+    "definedNames",
+    "calcPr",
+    "oleSize",
+    "customWorkbookViews",
+    "pivotCaches",
+    "smartTagPr",
+    "smartTagTypes",
+    "webPublishing",
+    "fileRecoveryPr",
+    "webPublishObjects",
+    "extLst",
+];
+
+/// CT_StyleSheet child sequence (styles.xml).
+const STYLESHEET_CHILD_ORDER: &[&str] = &[
+    "numFmts",
+    "fonts",
+    "fills",
+    "borders",
+    "cellStyleXfs",
+    "cellXfs",
+    "cellStyles",
+    "dxfs",
+    "tableStyles",
+    "colors",
+    "extLst",
+];
+
+fn rank_in(order: &[&str], local: &str) -> usize {
+    order
+        .iter()
+        .position(|n| *n == local)
+        .unwrap_or(usize::MAX / 2)
+}
 
 // ===========================================================================
 // Types
@@ -49,6 +155,34 @@ pub struct XlsxPatchResult {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+/// A relationship to add to a part's `.rels` file.
+#[derive(Debug, Clone)]
+struct RelsEntry {
+    id: String,
+    rel_type: String,
+    target: String,
+    mode: Option<String>,
+}
+
+/// Package-level side effects collected by the structural pass.
+#[derive(Default)]
+struct StructuralCtx {
+    /// source part uri → relationship additions (append, never replace).
+    rels_add: BTreeMap<String, Vec<RelsEntry>>,
+    /// source part uri → relationship ids to drop.
+    rels_remove: BTreeMap<String, Vec<String>>,
+    /// new part uri → (content type, data).
+    new_parts: BTreeMap<String, (String, Vec<u8>)>,
+    /// parts to drop from the output package.
+    remove_parts: BTreeSet<String>,
+    /// [Content_Types].xml overrides to add: (PartName, ContentType).
+    ct_add: Vec<(String, String)>,
+    /// [Content_Types].xml overrides to remove: PartName.
+    ct_remove: Vec<String>,
+    /// op-level info/warning diagnostics collected during the pass.
+    info: Vec<Diagnostic>,
+}
+
 impl<'a> XlsxPatchWriter<'a> {
     /// Create a new XLSX patch writer.
     pub fn new(package: &'a OpcPackage, ops: Vec<PatchOp>) -> Self {
@@ -68,7 +202,15 @@ impl<'a> XlsxPatchWriter<'a> {
             }
         };
 
-        // 2. Route patch ops to span mutations per part.
+        // 1b. Workbook-level parts (workbook.xml, styles.xml) for structural
+        // ops — SetDefinedName / SetCellStyle route through these (W3).
+        let mut wb_parts = self.parse_workbook_parts();
+
+        // 1c. W2: resolve sheet name → worksheet part URI through
+        // workbook.xml `<sheet name r:id>` + OPC relationships.
+        let sheet_targets = self.build_sheet_targets();
+
+        // 2. Route patch ops to span mutations (cell text / rich text / delete).
         let mutations_by_part = match self.route_ops(&parts) {
             Ok(m) => m,
             Err(e) => {
@@ -102,58 +244,164 @@ impl<'a> XlsxPatchWriter<'a> {
             }
         }
 
-        // 4. Apply page_setup ops directly to worksheet parts (bypass SpanMutation).
+        // 4. Structural ops — schema-correct DOM edits on the worksheet,
+        // workbook and styles parts, plus package-level rels/parts/CT effects.
+        let mut ctx = StructuralCtx::default();
         for op in &self.ops {
-            if let PatchOp::SetPageSetup {
-                sheet_name,
-                orientation,
-                paper_size,
-                margin_top,
-                margin_bottom,
-                margin_left,
-                margin_right,
-            } = op
+            match self.apply_structural_op(op, &mut parts, &mut wb_parts, &sheet_targets, &mut ctx)
             {
-                // Find matching sheet part by URI containing the sheet name (lowercase)
-                for (part_uri, doc) in &mut parts {
-                    if part_uri.contains("sheet")
-                        && part_uri
-                            .to_lowercase()
-                            .contains(&sheet_name.to_lowercase().replace(' ', ""))
-                    {
-                        let ps = self.create_page_setup(orientation, paper_size);
-                        let pm = self.create_page_margins(
-                            margin_top,
-                            margin_bottom,
-                            margin_left,
-                            margin_right,
-                        );
-                        if let XmlNode::Element { children, .. } = &mut doc.root {
-                            children.push(ps);
-                            children.push(pm);
-                        }
-                        break;
-                    }
+                Ok(Some(id)) => changed_element_ids.push(id),
+                Ok(None) => {}
+                Err(d) => diags.push(d),
+            }
+        }
+        diags.extend(ctx.info.drain(..));
+
+        if diags.iter().any(|d| d.severity == Severity::Error) {
+            return Err(diags);
+        }
+
+        // 5. Build the PartMutation map. Only re-serialize parts that are dirty;
+        // untouched parts pass through byte-identical (zero-patch guarantee).
+        let mut mutations: BTreeMap<String, PartMutation> = BTreeMap::new();
+        for (uri, doc) in parts.iter_mut() {
+            if doc.is_dirty() {
+                let data = doc.to_bytes();
+                mutations.insert(
+                    uri.clone(),
+                    PartMutation::Replace {
+                        data,
+                        content_type: None,
+                    },
+                );
+                if !modified_parts.contains(uri) {
+                    modified_parts.push(uri.clone());
+                }
+            }
+        }
+        for (uri, doc) in wb_parts.iter_mut() {
+            if doc.is_dirty() {
+                let data = doc.to_bytes();
+                mutations.insert(
+                    uri.clone(),
+                    PartMutation::Replace {
+                        data,
+                        content_type: None,
+                    },
+                );
+                if !modified_parts.contains(uri) {
+                    modified_parts.push(uri.clone());
                 }
             }
         }
 
-        // 5. Detect stale cached values by scanning formula references.
-        let _stale = self.detect_stale_cached_values(&parts);
-
-        // 6. Build PartMutation map and write via SurgicalWriter.
-        let mut mutations = BTreeMap::new();
-        for (uri, doc) in parts.iter_mut() {
-            let part_data = doc.to_bytes();
-            mutations.insert(
-                uri.clone(),
-                PartMutation::Replace {
-                    data: part_data,
-                    content_type: None,
-                },
+        // 5b. Relationships: append (or drop) entries, preserving all originals.
+        let rel_sources: BTreeSet<String> = ctx
+            .rels_add
+            .keys()
+            .chain(ctx.rels_remove.keys())
+            .cloned()
+            .collect();
+        for src in rel_sources {
+            let rels_uri = rels_path_for(&src);
+            let bytes = self.build_rels_content(
+                &src,
+                ctx.rels_add.get(&src).map(|v| v.as_slice()).unwrap_or(&[]),
+                ctx.rels_remove
+                    .get(&src)
+                    .map(|v| v.as_slice())
+                    .unwrap_or(&[]),
             );
+            if self.package.parts.iter().any(|p| p.uri == rels_uri) {
+                mutations.insert(
+                    rels_uri.clone(),
+                    PartMutation::Replace {
+                        data: bytes,
+                        content_type: Some(RELS_CONTENT_TYPE.to_string()),
+                    },
+                );
+            } else {
+                mutations.insert(
+                    rels_uri.clone(),
+                    PartMutation::Add {
+                        uri: rels_uri.clone(),
+                        content_type: RELS_CONTENT_TYPE.to_string(),
+                        data: bytes,
+                        rels: None,
+                    },
+                );
+            }
+            if !modified_parts.contains(&rels_uri) {
+                modified_parts.push(rels_uri);
+            }
         }
 
+        // 5c. New parts (tableN.xml, synthesized styles).
+        for (uri, (ct, data)) in ctx.new_parts {
+            if self.package.parts.iter().any(|p| p.uri == uri) {
+                mutations.insert(
+                    uri.clone(),
+                    PartMutation::Replace {
+                        data,
+                        content_type: Some(ct),
+                    },
+                );
+            } else {
+                mutations.insert(
+                    uri.clone(),
+                    PartMutation::Add {
+                        uri: uri.clone(),
+                        content_type: ct,
+                        data,
+                        rels: None,
+                    },
+                );
+            }
+            if !modified_parts.contains(&uri) {
+                modified_parts.push(uri);
+            }
+        }
+
+        // 5d. Removed parts (RemoveTable: tableN.xml and any rels it owns).
+        for uri in ctx.remove_parts {
+            mutations.insert(uri.clone(), PartMutation::Remove);
+            let owned_rels = rels_path_for(&uri);
+            if self.package.parts.iter().any(|p| p.uri == owned_rels) {
+                mutations.insert(owned_rels.clone(), PartMutation::Remove);
+                if !modified_parts.contains(&owned_rels) {
+                    modified_parts.push(owned_rels);
+                }
+            }
+            if !modified_parts.contains(&uri) {
+                modified_parts.push(uri);
+            }
+        }
+
+        // 5e. [Content_Types].xml — surgical Override add/remove.
+        if !ctx.ct_add.is_empty() || !ctx.ct_remove.is_empty() {
+            match self.edit_content_types(&ctx.ct_add, &ctx.ct_remove) {
+                Some(bytes) => {
+                    mutations.insert(
+                        "[Content_Types].xml".to_string(),
+                        PartMutation::Replace {
+                            data: bytes,
+                            content_type: Some("application/xml".to_string()),
+                        },
+                    );
+                    if !modified_parts.contains(&"[Content_Types].xml".to_string()) {
+                        modified_parts.push("[Content_Types].xml".to_string());
+                    }
+                }
+                None => diags.push(Diagnostic::new(
+                    "OOX-W-024",
+                    Severity::Warning,
+                    "Could not edit [Content_Types].xml — new parts may lack a content type"
+                        .to_string(),
+                )),
+            }
+        }
+
+        // 6. Write via SurgicalWriter.
         let writer = SurgicalWriter::new(&[]);
         let write_result = match writer.write_from_parts(&self.package.parts, mutations) {
             Ok(r) => r,
@@ -227,6 +475,136 @@ impl<'a> XlsxPatchWriter<'a> {
         parts
     }
 
+    // -----------------------------------------------------------------------
+    // W2: sheet name → part URI resolution (workbook.xml → r:id → rels → URI)
+    // -----------------------------------------------------------------------
+
+    /// Build the ordered (sheet name, worksheet part URI) map from
+    /// workbook.xml `<sheet name r:id>` entries resolved through the workbook
+    /// relationships — the wiring that `parse_workbook_parts` never had
+    /// callers for (W2).
+    fn build_sheet_targets(&self) -> Vec<(String, String)> {
+        let mut targets: Vec<(String, String)> = Vec::new();
+        let Some(wb_part) = self.package.parts.iter().find(|p| {
+            p.uri == "xl/workbook.xml"
+                || (p.uri.ends_with("/workbook.xml") && p.uri.starts_with("xl/"))
+        }) else {
+            return targets;
+        };
+        let Ok(doc) = parse_xml(&wb_part.data) else {
+            return targets;
+        };
+        let XmlNode::Element { children, .. } = &doc.root else {
+            return targets;
+        };
+        for child in children {
+            let XmlNode::Element {
+                name,
+                children: inner,
+                ..
+            } = child
+            else {
+                continue;
+            };
+            if name.local_name != "sheets" {
+                continue;
+            }
+            for s in inner {
+                let XmlNode::Element { attributes, .. } = s else {
+                    continue;
+                };
+                let Some(sheet_name) = attr_local(attributes, "name") else {
+                    continue;
+                };
+                let rid = attr_local(attributes, "r:id").or_else(|| attr_local(attributes, "id"));
+                let uri = rid
+                    .and_then(|rid| {
+                        self.package
+                            .relationships
+                            .get("xl/workbook.xml")
+                            .into_iter()
+                            .flatten()
+                            .find(|r| &r.id == rid)
+                    })
+                    .map(|rel| resolve_part_uri("xl/workbook.xml", &rel.target))
+                    .unwrap_or_else(|| {
+                        // No resolvable relationship: fall back to the
+                        // positional convention so single-sheet fixtures
+                        // still target correctly.
+                        let sid = attr_local(attributes, "sheetId")
+                            .cloned()
+                            .unwrap_or_default();
+                        if sid.is_empty() {
+                            String::new()
+                        } else {
+                            format!("xl/worksheets/sheet{}.xml", sid)
+                        }
+                    });
+                if !uri.is_empty() {
+                    targets.push((sheet_name.clone(), uri));
+                }
+            }
+        }
+        targets
+    }
+
+    /// Resolve an op's `sheet_name` to a worksheet part URI.
+    ///
+    /// Exact match → case-insensitive match → single-sheet fallback (Warning
+    /// OOX-W-032; with exactly one sheet the target is unambiguous). Unknown
+    /// name in a multi-sheet workbook → Error OOX-E-027 and no mutation (W2).
+    fn resolve_sheet_target(
+        &self,
+        sheet_name: &str,
+        targets: &[(String, String)],
+        diags: &mut Vec<Diagnostic>,
+    ) -> Option<String> {
+        if let Some((_, uri)) = targets.iter().find(|(n, _)| n == sheet_name) {
+            return Some(uri.clone());
+        }
+        if let Some((_, uri)) = targets
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(sheet_name))
+        {
+            return Some(uri.clone());
+        }
+        if targets.len() == 1 {
+            let (name, uri) = &targets[0];
+            diags.push(Diagnostic::new(
+                "OOX-W-032",
+                Severity::Warning,
+                format!(
+                    "Sheet name '{}' not found; applying to the workbook's only sheet '{}'",
+                    sheet_name, name
+                ),
+            ));
+            return Some(uri.clone());
+        }
+        diags.push(Diagnostic::new(
+            "OOX-E-027",
+            Severity::Error,
+            format!(
+                "Sheet '{}' not found in workbook — no mutation applied (sheets: {:?})",
+                sheet_name,
+                targets.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>()
+            ),
+        ));
+        None
+    }
+
+    /// First sheet of the workbook (document order); falls back to the first
+    /// worksheet part. Cell-scoped ops (style, hyperlink) target the first
+    /// sheet because the op carries only a cell reference.
+    fn first_sheet_uri(&self, targets: &[(String, String)]) -> Option<String> {
+        targets.first().map(|(_, uri)| uri.clone()).or_else(|| {
+            self.package
+                .parts
+                .iter()
+                .find(|p| p.uri.starts_with("xl/worksheets/") && p.uri.ends_with(".xml"))
+                .map(|p| p.uri.clone())
+        })
+    }
+
     /// Route patch ops to span mutations.
     fn route_ops(
         &self,
@@ -292,227 +670,20 @@ impl<'a> XlsxPatchWriter<'a> {
                 | PatchOp::AddHyperlink { .. } => {
                     // PPTX/DOCX-specific ops — not applicable to xlsx.
                 }
-                PatchOp::SetCellStyle {
-                    cell_ref,
-                    font_color,
-                    fill_color,
-                    bold,
-                    italic,
-                    number_format,
-                    border,
-                } => {
-                    match self.route_set_cell_style(
-                        cell_ref,
-                        font_color,
-                        fill_color,
-                        bold,
-                        italic,
-                        number_format,
-                        border,
-                        parts,
-                        &mut mutations_by_part,
-                    ) {
-                        Ok(_) => {}
-                        Err(e) => diags.extend(e),
-                    }
-                }
-                PatchOp::SetFreezePane {
-                    sheet_name,
-                    row,
-                    col,
-                } => {
-                    match self.route_set_freeze_pane(
-                        sheet_name,
-                        row,
-                        col,
-                        parts,
-                        &mut mutations_by_part,
-                    ) {
-                        Ok(_) => {}
-                        Err(e) => diags.extend(e),
-                    }
-                }
-                PatchOp::SetRowColDim {
-                    sheet_name,
-                    col_index,
-                    width,
-                    row_index,
-                    height,
-                    hidden,
-                } => {
-                    match self.route_set_rowcol_dim(
-                        sheet_name,
-                        col_index,
-                        width,
-                        row_index,
-                        height,
-                        hidden,
-                        parts,
-                        &mut mutations_by_part,
-                    ) {
-                        Ok(_) => {}
-                        Err(e) => diags.extend(e),
-                    }
-                }
-                PatchOp::SetAutoFilter { sheet_name, range } => {
-                    match self.route_set_auto_filter(
-                        sheet_name,
-                        &range,
-                        parts,
-                        &mut mutations_by_part,
-                    ) {
-                        Ok(_) => {}
-                        Err(e) => diags.extend(e),
-                    }
-                }
-                PatchOp::SetConditionalFormat {
-                    sheet_name,
-                    sqref,
-                    cf_type,
-                    formula,
-                    priority,
-                } => {
-                    match self.route_set_conditional_format(
-                        sheet_name,
-                        sqref,
-                        cf_type,
-                        &formula,
-                        priority,
-                        parts,
-                        &mut mutations_by_part,
-                    ) {
-                        Ok(_) => {}
-                        Err(e) => diags.extend(e),
-                    }
-                }
-                PatchOp::SetSheetProtection {
-                    sheet_name,
-                    password,
-                    protect_sheet,
-                    protect_content,
-                } => {
-                    match self.route_set_sheet_protection(
-                        sheet_name,
-                        &password,
-                        protect_sheet,
-                        protect_content,
-                        parts,
-                        &mut mutations_by_part,
-                    ) {
-                        Ok(_) => {}
-                        Err(e) => diags.extend(e),
-                    }
-                }
-                PatchOp::SetPageSetup {
-                    sheet_name,
-                    orientation,
-                    paper_size,
-                    margin_top,
-                    margin_bottom,
-                    margin_left,
-                    margin_right,
-                } => {
-                    match self.route_set_page_setup(
-                        sheet_name,
-                        &orientation,
-                        paper_size,
-                        margin_top,
-                        margin_bottom,
-                        margin_left,
-                        margin_right,
-                        parts,
-                        &mut mutations_by_part,
-                    ) {
-                        Ok(_) => {}
-                        Err(e) => diags.extend(e),
-                    }
-                }
-                PatchOp::SetCellHyperlink {
-                    cell_ref,
-                    target_url,
-                    tooltip,
-                } => {
-                    match self.route_set_cell_hyperlink(
-                        cell_ref,
-                        target_url,
-                        tooltip,
-                        parts,
-                        &mut mutations_by_part,
-                    ) {
-                        Ok(_) => {}
-                        Err(e) => diags.extend(e),
-                    }
-                }
-                PatchOp::SetDefinedName {
-                    name,
-                    formula,
-                    sheet_id,
-                } => {
-                    match self.route_set_defined_name(
-                        name,
-                        formula,
-                        &sheet_id,
-                        parts,
-                        &mut mutations_by_part,
-                    ) {
-                        Ok(_) => {}
-                        Err(e) => diags.extend(e),
-                    }
-                }
-                PatchOp::SetDataValidation {
-                    cell_ref,
-                    validation_type,
-                    formula1,
-                    formula2,
-                    operator,
-                    allow_blank,
-                } => {
-                    match self.route_set_data_validation(
-                        cell_ref,
-                        &validation_type,
-                        &formula1,
-                        &formula2,
-                        &operator,
-                        allow_blank,
-                        parts,
-                        &mut mutations_by_part,
-                    ) {
-                        Ok(_) => {}
-                        Err(e) => diags.extend(e),
-                    }
-                }
-                PatchOp::AddTable {
-                    sheet_name,
-                    range,
-                    table_name,
-                    display_name,
-                } => {
-                    match self.route_add_table(
-                        sheet_name,
-                        &range,
-                        &table_name,
-                        &display_name,
-                        parts,
-                        &mut mutations_by_part,
-                    ) {
-                        Ok(_) => {}
-                        Err(e) => diags.extend(e),
-                    }
-                }
-                PatchOp::RemoveTable {
-                    sheet_name,
-                    table_name,
-                } => {
-                    match self.route_remove_table(
-                        sheet_name,
-                        &table_name,
-                        parts,
-                        &mut mutations_by_part,
-                    ) {
-                        Ok(_) => {}
-                        Err(e) => diags.extend(e),
-                    }
-                }
+                // Structural XLSX ops — applied through apply_structural_op as
+                // schema-ordered DOM edits, not span mutations (W1).
+                PatchOp::SetCellStyle { .. }
+                | PatchOp::SetFreezePane { .. }
+                | PatchOp::SetRowColDim { .. }
+                | PatchOp::SetAutoFilter { .. }
+                | PatchOp::SetConditionalFormat { .. }
+                | PatchOp::SetSheetProtection { .. }
+                | PatchOp::SetPageSetup { .. }
+                | PatchOp::SetCellHyperlink { .. }
+                | PatchOp::SetDefinedName { .. }
+                | PatchOp::SetDataValidation { .. }
+                | PatchOp::AddTable { .. }
+                | PatchOp::RemoveTable { .. } => {}
             }
         }
 
@@ -962,99 +1133,6 @@ impl<'a> XlsxPatchWriter<'a> {
     // Structural route handlers for XLSX ops
     // =========================================================================
 
-    /// Route SetCellStyle — find the target cell in worksheet XML and apply style.
-    fn route_set_cell_style(
-        &self,
-        cell_ref: &str,
-        font_color: &Option<String>,
-        fill_color: &Option<String>,
-        bold: &Option<bool>,
-        italic: &Option<bool>,
-        number_format: &Option<String>,
-        border: &Option<String>,
-        parts: &BTreeMap<String, XmlDocument>,
-        mutations_by_part: &mut BTreeMap<String, Vec<SpanMutation>>,
-    ) -> Result<(), Vec<Diagnostic>> {
-        // The style index will be looked up/created by the writer.
-        // For now, we create a marker that the cell needs styling.
-        for (part_uri, doc) in parts {
-            if let Some(cell_span) = self.find_cell_span_by_id(
-                doc,
-                &ElementId::content_anchored("cell", &[cell_ref], cell_ref),
-            ) {
-                let style_props = self.build_style_xml(
-                    font_color,
-                    fill_color,
-                    bold,
-                    italic,
-                    number_format,
-                    border,
-                );
-                mutations_by_part
-                    .entry(part_uri.clone())
-                    .or_default()
-                    .push(SpanMutation {
-                        span: cell_span,
-                        kind: MutationKind::InsertNode(style_props),
-                    });
-                return Ok(());
-            }
-        }
-        Ok(())
-    }
-
-    /// Build an <xf> element for styles.xml with the given style properties.
-    fn build_style_xml(
-        &self,
-        _font_color: &Option<String>,
-        _fill_color: &Option<String>,
-        _bold: &Option<bool>,
-        _italic: &Option<bool>,
-        _number_format: &Option<String>,
-        _border: &Option<String>,
-    ) -> XmlNode {
-        // Create a minimal xf element placeholder.
-        // The actual style index management happens at write time.
-        XmlNode::Element {
-            name: TagName::local("xf"),
-            attributes: BTreeMap::new(),
-            namespaces: vec![],
-            children: vec![],
-            span: ByteSpan {
-                offset: 0,
-                length: 4,
-            },
-        }
-    }
-
-    /// Route SetFreezePane — add <pane> element in sheet's <sheetViews>.
-    fn route_set_freeze_pane(
-        &self,
-        sheet_name: &str,
-        row: &usize,
-        col: &usize,
-        parts: &BTreeMap<String, XmlDocument>,
-        mutations_by_part: &mut BTreeMap<String, Vec<SpanMutation>>,
-    ) -> Result<(), Vec<Diagnostic>> {
-        let pane_xml = self.create_freeze_pane(*row, *col);
-        for (part_uri, doc) in parts {
-            // Match by sheet name in part URI
-            if part_uri.contains("sheet") {
-                if let Some(span) = self.find_sheet_views_span(doc, sheet_name, part_uri) {
-                    mutations_by_part
-                        .entry(part_uri.clone())
-                        .or_default()
-                        .push(SpanMutation {
-                            span,
-                            kind: MutationKind::InsertNode(pane_xml.clone()),
-                        });
-                    return Ok(());
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Create a <pane> element for freeze panes.
     fn create_freeze_pane(&self, row: usize, col: usize) -> XmlNode {
         let mut attrs = BTreeMap::new();
@@ -1065,12 +1143,12 @@ impl<'a> XlsxPatchWriter<'a> {
             attrs.insert(TagName::local("xSplit"), col.to_string());
         }
         let topLeft = if row > 0 && col > 0 {
-            let col_letter = Self::col_index_to_letter(col);
+            let col_letter = Self::col_index_to_letter(col + 1);
             format!("{}{}", col_letter, row + 1)
         } else if row > 0 {
             format!("A{}", row + 1)
         } else if col > 0 {
-            let col_letter = Self::col_index_to_letter(col);
+            let col_letter = Self::col_index_to_letter(col + 1);
             format!("{}1", col_letter)
         } else {
             "A1".to_string()
@@ -1141,81 +1219,6 @@ impl<'a> XlsxPatchWriter<'a> {
             n /= 26;
         }
         result.chars().rev().collect()
-    }
-
-    /// Route SetRowColDim — add <col> or <row> elements to the sheet.
-    fn route_set_rowcol_dim(
-        &self,
-        sheet_name: &str,
-        col_index: &Option<usize>,
-        width: &Option<f64>,
-        row_index: &Option<usize>,
-        height: &Option<f64>,
-        hidden: &Option<bool>,
-        parts: &BTreeMap<String, XmlDocument>,
-        mutations_by_part: &mut BTreeMap<String, Vec<SpanMutation>>,
-    ) -> Result<(), Vec<Diagnostic>> {
-        if let Some(ci) = col_index {
-            let col_xml = self.create_col_element(*ci, *width, *hidden);
-            for (part_uri, doc) in parts {
-                if part_uri.contains("sheet") {
-                    if let Some(span) = self.find_sheet_data_span(doc) {
-                        mutations_by_part
-                            .entry(part_uri.clone())
-                            .or_default()
-                            .push(SpanMutation {
-                                span,
-                                kind: MutationKind::InsertNode(col_xml.clone()),
-                            });
-                        return Ok(());
-                    }
-                }
-            }
-        } else if let Some(ri) = row_index {
-            let row_xml = self.create_row_element(*ri, *height, *hidden);
-            for (part_uri, doc) in parts {
-                if part_uri.contains("sheet") {
-                    if let Some(span) = self.find_sheet_data_span(doc) {
-                        mutations_by_part
-                            .entry(part_uri.clone())
-                            .or_default()
-                            .push(SpanMutation {
-                                span,
-                                kind: MutationKind::InsertNode(row_xml.clone()),
-                            });
-                        return Ok(());
-                    }
-                }
-            }
-        }
-        // If neither col nor row index specified, try to find the sheet by name
-        if col_index.is_none() && row_index.is_none() {
-            for (part_uri, doc) in parts {
-                if part_uri.contains("sheet") {
-                    if let Some(span) = self.find_sheet_data_span(doc) {
-                        let dim_xml = XmlNode::Element {
-                            name: TagName::local("col"),
-                            attributes: BTreeMap::new(),
-                            namespaces: vec![],
-                            children: vec![],
-                            span: ByteSpan {
-                                offset: 0,
-                                length: 4,
-                            },
-                        };
-                        mutations_by_part
-                            .entry(part_uri.clone())
-                            .or_default()
-                            .push(SpanMutation {
-                                span,
-                                kind: MutationKind::InsertNode(dim_xml),
-                            });
-                        return Ok(());
-                    }
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Create a <col> element for column dimensions.
@@ -1292,60 +1295,6 @@ impl<'a> XlsxPatchWriter<'a> {
             })
     }
 
-    /// Route SetAutoFilter — add <autoFilter ref="..."/> to the sheet.
-    fn route_set_auto_filter(
-        &self,
-        sheet_name: &str,
-        range: &Option<String>,
-        parts: &BTreeMap<String, XmlDocument>,
-        mutations_by_part: &mut BTreeMap<String, Vec<SpanMutation>>,
-    ) -> Result<(), Vec<Diagnostic>> {
-        if let Some(ref r) = range {
-            let af_xml = self.create_auto_filter(r);
-            for (part_uri, doc) in parts {
-                if part_uri.contains("sheet") {
-                    if let Some(span) = self.find_sheet_data_span(doc) {
-                        mutations_by_part
-                            .entry(part_uri.clone())
-                            .or_default()
-                            .push(SpanMutation {
-                                span,
-                                kind: MutationKind::InsertNode(af_xml.clone()),
-                            });
-                        return Ok(());
-                    }
-                }
-            }
-        } else {
-            // Remove auto-filter: we mark it for deletion
-            for (part_uri, doc) in parts {
-                if part_uri.contains("sheet") {
-                    if let Some(span) = self
-                        .find_element_by_local_name(&doc.root, "autoFilter")
-                        .map(|node| match node {
-                            XmlNode::Element { span, .. } => span.clone(),
-                            _ => ByteSpan {
-                                offset: 0,
-                                length: 0,
-                            },
-                        })
-                    {
-                        mutations_by_part
-                            .entry(part_uri.clone())
-                            .or_default()
-                            .push(SpanMutation {
-                                span,
-                                kind: MutationKind::DeleteNode,
-                            });
-                        return Ok(());
-                    }
-                }
-            }
-        }
-        let _ = sheet_name;
-        Ok(())
-    }
-
     /// Create an <autoFilter ref="..."/> element.
     fn create_auto_filter(&self, ref_range: &str) -> XmlNode {
         let mut attrs = BTreeMap::new();
@@ -1362,36 +1311,6 @@ impl<'a> XlsxPatchWriter<'a> {
         }
     }
 
-    /// Route SetConditionalFormat — add conditionalFormatting section.
-    fn route_set_conditional_format(
-        &self,
-        sheet_name: &str,
-        sqref: &str,
-        cf_type: &str,
-        formula: &Option<String>,
-        priority: &Option<usize>,
-        parts: &BTreeMap<String, XmlDocument>,
-        mutations_by_part: &mut BTreeMap<String, Vec<SpanMutation>>,
-    ) -> Result<(), Vec<Diagnostic>> {
-        let cf_xml = self.create_conditional_format(sqref, cf_type, formula, priority);
-        for (part_uri, doc) in parts {
-            if part_uri.contains("sheet") {
-                if let Some(span) = self.find_sheet_data_span(doc) {
-                    mutations_by_part
-                        .entry(part_uri.clone())
-                        .or_default()
-                        .push(SpanMutation {
-                            span,
-                            kind: MutationKind::InsertNode(cf_xml.clone()),
-                        });
-                    return Ok(());
-                }
-            }
-        }
-        let _ = sheet_name;
-        Ok(())
-    }
-
     /// Create a <conditionalFormatting> element with a <cfRule>.
     fn create_conditional_format(
         &self,
@@ -1401,13 +1320,12 @@ impl<'a> XlsxPatchWriter<'a> {
         priority: &Option<usize>,
     ) -> XmlNode {
         let mut cf_rule_attrs = BTreeMap::new();
-        cf_rule_attrs.insert(TagName::local("type"), cf_type.to_string());
+        cf_rule_attrs.insert(TagName::local("type"), escape_xml_attr(cf_type));
         if let Some(p) = priority {
             cf_rule_attrs.insert(TagName::local("priority"), p.to_string());
         }
-        if let Some(ref f) = formula {
-            cf_rule_attrs.insert(TagName::local("formula"), f.clone());
-        }
+        // W6: CT_CfRule has NO formula attribute — the formula is only the
+        // <formula> CHILD element (writing both made openpyxl crash).
 
         // Build the cfRule element's children first
         let inner_children: Vec<XmlNode> = if let Some(ref f) = formula {
@@ -1416,7 +1334,7 @@ impl<'a> XlsxPatchWriter<'a> {
                 attributes: BTreeMap::new(),
                 namespaces: vec![],
                 children: vec![XmlNode::Text {
-                    text: f.clone(),
+                    text: escape_xml_text(f),
                     span: ByteSpan {
                         offset: 0,
                         length: f.len(),
@@ -1444,7 +1362,7 @@ impl<'a> XlsxPatchWriter<'a> {
         };
 
         let mut attrs = BTreeMap::new();
-        attrs.insert(TagName::local("sqref"), sqref.to_string());
+        attrs.insert(TagName::local("sqref"), escape_xml_attr(sqref));
 
         XmlNode::Element {
             name: TagName::local("conditionalFormatting"),
@@ -1456,36 +1374,6 @@ impl<'a> XlsxPatchWriter<'a> {
                 length: 18,
             },
         }
-    }
-
-    /// Route SetSheetProtection — add <sheetProtection .../> to the sheet.
-    fn route_set_sheet_protection(
-        &self,
-        sheet_name: &str,
-        password: &Option<String>,
-        protect_sheet: &Option<bool>,
-        protect_content: &Option<bool>,
-        parts: &BTreeMap<String, XmlDocument>,
-        mutations_by_part: &mut BTreeMap<String, Vec<SpanMutation>>,
-    ) -> Result<(), Vec<Diagnostic>> {
-        let prot_xml = self.create_sheet_protection(password, protect_sheet, protect_content);
-        for (part_uri, doc) in parts {
-            if part_uri.contains("sheet") {
-                // Try to find sheetProtection to replace, or insert before sheetData
-                if let Some(span) = self.find_sheet_data_span(doc) {
-                    mutations_by_part
-                        .entry(part_uri.clone())
-                        .or_default()
-                        .push(SpanMutation {
-                            span,
-                            kind: MutationKind::InsertNode(prot_xml.clone()),
-                        });
-                    return Ok(());
-                }
-            }
-        }
-        let _ = sheet_name;
-        Ok(())
     }
 
     /// Create a <sheetProtection .../> element.
@@ -1523,28 +1411,6 @@ impl<'a> XlsxPatchWriter<'a> {
                 length: 16,
             },
         }
-    }
-
-    /// Route SetPageSetup — add <pageSetup/> and <pageMargins/> to the sheet.
-    fn route_set_page_setup(
-        &self,
-        sheet_name: &str,
-        orientation: &Option<String>,
-        paper_size: &Option<usize>,
-        margin_top: &Option<f64>,
-        margin_bottom: &Option<f64>,
-        margin_left: &Option<f64>,
-        margin_right: &Option<f64>,
-        parts: &BTreeMap<String, XmlDocument>,
-        mutations_by_part: &mut BTreeMap<String, Vec<SpanMutation>>,
-    ) -> Result<(), Vec<Diagnostic>> {
-        let ps_xml = self.create_page_setup(orientation, paper_size);
-        let pm_xml = self.create_page_margins(margin_top, margin_bottom, margin_left, margin_right);
-
-        // Skip SpanMutation for page_setup — handled directly in write()
-        // to avoid span reindexing issues when inserting sibling elements
-        let _ = (sheet_name, ps_xml, pm_xml);
-        Ok(())
     }
 
     /// Create a <pageSetup .../> element.
@@ -1609,74 +1475,23 @@ impl<'a> XlsxPatchWriter<'a> {
         }
     }
 
-    /// Route SetCellHyperlink — add <hyperlink> to the sheet.
-    fn route_set_cell_hyperlink(
-        &self,
-        cell_ref: &str,
-        target_url: &str,
-        tooltip: &Option<String>,
-        parts: &BTreeMap<String, XmlDocument>,
-        mutations_by_part: &mut BTreeMap<String, Vec<SpanMutation>>,
-    ) -> Result<(), Vec<Diagnostic>> {
-        let hl_xml = self.create_hyperlink(cell_ref, target_url, tooltip);
-        for (part_uri, doc) in parts {
-            if part_uri.contains("sheet") {
-                // Find the cell element and add hyperlink as a sibling
-                let cell_id = ElementId::content_anchored("cell", &[cell_ref], cell_ref);
-                if let Some(cell_span) = self.find_cell_span_by_id(doc, &cell_id) {
-                    mutations_by_part
-                        .entry(part_uri.clone())
-                        .or_default()
-                        .push(SpanMutation {
-                            span: cell_span,
-                            kind: MutationKind::InsertNode(hl_xml.clone()),
-                        });
-                    return Ok(());
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Create a <hyperlink r:id="..." ref="A1"/> element.
-    fn create_hyperlink(
-        &self,
-        cell_ref: &str,
-        target_url: &str,
-        tooltip: &Option<String>,
-    ) -> XmlNode {
+    fn create_hyperlink(&self, cell_ref: &str, rid: &str, tooltip: &Option<String>) -> XmlNode {
         let mut attrs = BTreeMap::new();
-        attrs.insert(TagName::local("ref"), cell_ref.to_string());
-        attrs.insert(TagName::local("r:id"), "rId_hyperlink".to_string());
+        attrs.insert(TagName::local("ref"), escape_xml_attr(cell_ref));
+        attrs.insert(TagName::local("r:id"), escape_xml_attr(rid));
         if let Some(ref t) = tooltip {
-            attrs.insert(TagName::local("tooltip"), t.clone());
+            attrs.insert(TagName::local("tooltip"), escape_xml_attr(t));
         }
-
-        // The actual relationship needs to be added to the .rels file.
-        // For the minimum viable implementation, we create a placeholder.
-        let mut url_child = Vec::new();
-        url_child.push(XmlNode::Element {
-            name: TagName::local("r:id"),
-            attributes: attrs.clone(),
-            namespaces: vec![],
-            children: vec![XmlNode::Text {
-                text: target_url.to_string(),
-                span: ByteSpan {
-                    offset: 0,
-                    length: target_url.len(),
-                },
-            }],
-            span: ByteSpan {
-                offset: 0,
-                length: target_url.len(),
-            },
-        });
 
         XmlNode::Element {
             name: TagName::local("hyperlink"),
             attributes: attrs,
-            namespaces: vec![],
-            children: url_child,
+            namespaces: vec![Namespace {
+                prefix: "r".into(),
+                uri: REL_NS.into(),
+            }],
+            children: vec![],
             span: ByteSpan {
                 offset: 0,
                 length: 10,
@@ -1684,32 +1499,64 @@ impl<'a> XlsxPatchWriter<'a> {
         }
     }
 
-    /// Route SetDefinedName — add <definedName> to workbook.xml.
-    fn route_set_defined_name(
+    /// Build a single `<dataValidation>` child: per CT_Worksheet it lives
+    /// inside a `<dataValidations>` container and
+    /// formula1/formula2 are CHILD elements, not attributes (W5).
+    fn create_data_validation(
         &self,
-        name: &str,
-        formula: &str,
-        sheet_id: &Option<String>,
-        parts: &BTreeMap<String, XmlDocument>,
-        mutations_by_part: &mut BTreeMap<String, Vec<SpanMutation>>,
-    ) -> Result<(), Vec<Diagnostic>> {
-        let dn_xml = self.create_defined_name(name, formula, sheet_id);
-        for (part_uri, doc) in parts {
-            // workbook.xml typically lives at xl/workbook.xml
-            if part_uri.ends_with("workbook.xml") || part_uri.contains("workbook") {
-                if let Some(span) = self.find_defined_names_span(doc) {
-                    mutations_by_part
-                        .entry(part_uri.clone())
-                        .or_default()
-                        .push(SpanMutation {
-                            span,
-                            kind: MutationKind::InsertNode(dn_xml.clone()),
-                        });
-                    return Ok(());
-                }
-            }
+        cell_ref: &str,
+        validation_type: &str,
+        formula1: &Option<String>,
+        formula2: &Option<String>,
+        operator: &Option<String>,
+        allow_blank: &Option<bool>,
+    ) -> XmlNode {
+        let mut attrs = BTreeMap::new();
+        attrs.insert(TagName::local("sqref"), escape_xml_attr(cell_ref));
+        attrs.insert(TagName::local("type"), escape_xml_attr(validation_type));
+        if let Some(ref op) = operator {
+            attrs.insert(TagName::local("operator"), escape_xml_attr(op));
         }
-        Ok(())
+        if let Some(ab) = allow_blank {
+            attrs.insert(
+                TagName::local("allowBlank"),
+                if *ab { "1" } else { "0" }.to_string(),
+            );
+        }
+        let formula_child = |tag: &str, val: &str| XmlNode::Element {
+            name: TagName::local(tag),
+            attributes: BTreeMap::new(),
+            namespaces: vec![],
+            children: vec![XmlNode::Text {
+                text: escape_xml_text(val),
+                span: ByteSpan {
+                    offset: 0,
+                    length: val.len(),
+                },
+            }],
+            span: ByteSpan {
+                offset: 0,
+                length: val.len(),
+            },
+        };
+        let mut dv_children = Vec::new();
+        if let Some(ref f1) = formula1 {
+            dv_children.push(formula_child("formula1", f1));
+        }
+        if let Some(ref f2) = formula2 {
+            dv_children.push(formula_child("formula2", f2));
+        }
+        let dv = XmlNode::Element {
+            name: TagName::local("dataValidation"),
+            attributes: attrs,
+            namespaces: vec![],
+            children: dv_children,
+            span: ByteSpan {
+                offset: 0,
+                length: 16,
+            },
+        };
+        dv
     }
 
     /// Create a <definedName> element.
@@ -1749,115 +1596,6 @@ impl<'a> XlsxPatchWriter<'a> {
                     length: 0,
                 },
             })
-    }
-
-    /// Route SetDataValidation — add <dataValidation> to the sheet.
-    fn route_set_data_validation(
-        &self,
-        cell_ref: &str,
-        validation_type: &str,
-        formula1: &Option<String>,
-        formula2: &Option<String>,
-        operator: &Option<String>,
-        allow_blank: &Option<bool>,
-        parts: &BTreeMap<String, XmlDocument>,
-        mutations_by_part: &mut BTreeMap<String, Vec<SpanMutation>>,
-    ) -> Result<(), Vec<Diagnostic>> {
-        let dv_xml = self.create_data_validation(
-            cell_ref,
-            validation_type,
-            formula1,
-            formula2,
-            operator,
-            allow_blank,
-        );
-        for (part_uri, doc) in parts {
-            if part_uri.contains("sheet") {
-                if let Some(span) = self.find_sheet_data_span(doc) {
-                    mutations_by_part
-                        .entry(part_uri.clone())
-                        .or_default()
-                        .push(SpanMutation {
-                            span,
-                            kind: MutationKind::InsertNode(dv_xml.clone()),
-                        });
-                    return Ok(());
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Create a <dataValidation> element.
-    fn create_data_validation(
-        &self,
-        cell_ref: &str,
-        validation_type: &str,
-        formula1: &Option<String>,
-        formula2: &Option<String>,
-        operator: &Option<String>,
-        allow_blank: &Option<bool>,
-    ) -> XmlNode {
-        let mut attrs = BTreeMap::new();
-        attrs.insert(TagName::local("sqref"), cell_ref.to_string());
-        attrs.insert(TagName::local("type"), validation_type.to_string());
-        if let Some(ref f1) = formula1 {
-            attrs.insert(TagName::local("formula1"), f1.clone());
-        }
-        if let Some(ref f2) = formula2 {
-            attrs.insert(TagName::local("formula2"), f2.clone());
-        }
-        if let Some(ref op) = operator {
-            attrs.insert(TagName::local("operator"), op.clone());
-        }
-        if let Some(ab) = allow_blank {
-            attrs.insert(
-                TagName::local("allowBlank"),
-                if *ab { "1" } else { "0" }.to_string(),
-            );
-        }
-        attrs.insert(TagName::local("showDropdown"), "1".to_string());
-        attrs.insert(TagName::local("errorStyle"), "stop".to_string());
-
-        XmlNode::Element {
-            name: TagName::local("dataValidation"),
-            attributes: attrs,
-            namespaces: vec![],
-            children: vec![],
-            span: ByteSpan {
-                offset: 0,
-                length: 16,
-            },
-        }
-    }
-
-    /// Route AddTable — add <table> element and table parts.
-    fn route_add_table(
-        &self,
-        sheet_name: &str,
-        range: &str,
-        table_name: &str,
-        display_name: &Option<String>,
-        parts: &BTreeMap<String, XmlDocument>,
-        mutations_by_part: &mut BTreeMap<String, Vec<SpanMutation>>,
-    ) -> Result<(), Vec<Diagnostic>> {
-        let table_xml = self.create_table(range, table_name, display_name);
-        for (part_uri, doc) in parts {
-            if part_uri.contains("sheet") {
-                if let Some(span) = self.find_sheet_data_span(doc) {
-                    mutations_by_part
-                        .entry(part_uri.clone())
-                        .or_default()
-                        .push(SpanMutation {
-                            span,
-                            kind: MutationKind::InsertNode(table_xml.clone()),
-                        });
-                    return Ok(());
-                }
-            }
-        }
-        let _ = sheet_name;
-        Ok(())
     }
 
     /// Create a <table> element for ListObject.
@@ -1925,33 +1663,6 @@ impl<'a> XlsxPatchWriter<'a> {
         }
     }
 
-    /// Route RemoveTable — remove <table> element from the sheet.
-    fn route_remove_table(
-        &self,
-        sheet_name: &str,
-        table_name: &str,
-        parts: &BTreeMap<String, XmlDocument>,
-        mutations_by_part: &mut BTreeMap<String, Vec<SpanMutation>>,
-    ) -> Result<(), Vec<Diagnostic>> {
-        for (part_uri, doc) in parts {
-            if part_uri.contains("sheet") {
-                if let Some(span) = self.find_table_by_name(doc, table_name) {
-                    mutations_by_part
-                        .entry(part_uri.clone())
-                        .or_default()
-                        .push(SpanMutation {
-                            span,
-                            kind: MutationKind::DeleteNode,
-                        });
-                    return Ok(());
-                }
-            }
-        }
-        let _ = sheet_name;
-        let _ = table_name;
-        Ok(())
-    }
-
     /// Find a <table> element by its name attribute.
     fn find_table_by_name(&self, doc: &XmlDocument, name: &str) -> Option<ByteSpan> {
         self.find_table_by_name_node(&doc.root, name)
@@ -1984,6 +1695,1742 @@ impl<'a> XlsxPatchWriter<'a> {
         }
         None
     }
+
+    // =======================================================================
+    // R26.5-6b: structural op engine — schema-ordered DOM edits (W1/W2/W3/W4)
+    // =======================================================================
+
+    /// Apply one structural op as schema-ordered DOM edits on the worksheet,
+    /// workbook and styles parts, plus package-level rels/parts/CT effects.
+    fn apply_structural_op(
+        &self,
+        op: &PatchOp,
+        parts: &mut BTreeMap<String, XmlDocument>,
+        wb_parts: &mut BTreeMap<String, XmlDocument>,
+        sheet_targets: &[(String, String)],
+        ctx: &mut StructuralCtx,
+    ) -> Result<Option<String>, Diagnostic> {
+        let mut local_diags: Vec<Diagnostic> = Vec::new();
+        let result: Result<Option<String>, Diagnostic> = match op {
+            PatchOp::SetFreezePane {
+                sheet_name,
+                row,
+                col,
+            } => {
+                match self.resolve_sheet_target_or_collect(
+                    sheet_name,
+                    sheet_targets,
+                    &mut local_diags,
+                ) {
+                    Some(Some(u)) => self.op_set_freeze(parts, &u, *row, *col).map(Some),
+                    _ => Ok(None),
+                }
+            }
+            PatchOp::SetRowColDim {
+                sheet_name,
+                col_index,
+                width,
+                row_index,
+                height,
+                hidden,
+            } => {
+                let uri = match self.resolve_sheet_target_or_collect(
+                    sheet_name,
+                    sheet_targets,
+                    &mut local_diags,
+                ) {
+                    Some(Some(u)) => u,
+                    _ => return finish_structural(&mut local_diags, Ok(None)),
+                };
+                self.op_set_rowcol(
+                    parts, &uri, *col_index, *width, *row_index, *height, *hidden,
+                )
+                .map(Some)
+            }
+            PatchOp::SetAutoFilter { sheet_name, range } => {
+                let uri = match self.resolve_sheet_target_or_collect(
+                    sheet_name,
+                    sheet_targets,
+                    &mut local_diags,
+                ) {
+                    Some(Some(u)) => u,
+                    _ => return finish_structural(&mut local_diags, Ok(None)),
+                };
+                let range = range.clone().unwrap_or_else(|| "A1".to_string());
+                self.op_simple_child(
+                    parts,
+                    &uri,
+                    self.create_auto_filter(&range),
+                    true,
+                    WORKSHEET_CHILD_ORDER,
+                )
+                .map(|()| Some(ElementId::derive("xlsx_autofilter", &[&uri], &range).to_string()))
+            }
+            PatchOp::SetConditionalFormat {
+                sheet_name,
+                sqref,
+                cf_type,
+                formula,
+                priority,
+            } => {
+                let uri = match self.resolve_sheet_target_or_collect(
+                    sheet_name,
+                    sheet_targets,
+                    &mut local_diags,
+                ) {
+                    Some(Some(u)) => u,
+                    _ => return finish_structural(&mut local_diags, Ok(None)),
+                };
+                let node = self.create_conditional_format(sqref, cf_type, formula, priority);
+                // Append the conditionalFormatting block (multiple allowed);
+                // replace a previous block with the same sqref.
+                self.op_append_or_replace_keyed(parts, &uri, node, "sqref", WORKSHEET_CHILD_ORDER)
+                    .map(|()| {
+                        Some(ElementId::derive("xlsx_cf", &[&uri, sqref], &cf_type).to_string())
+                    })
+            }
+            PatchOp::SetSheetProtection {
+                sheet_name,
+                password,
+                protect_sheet,
+                protect_content,
+            } => {
+                let uri = match self.resolve_sheet_target_or_collect(
+                    sheet_name,
+                    sheet_targets,
+                    &mut local_diags,
+                ) {
+                    Some(Some(u)) => u,
+                    _ => return finish_structural(&mut local_diags, Ok(None)),
+                };
+                let node = self.create_sheet_protection(password, protect_sheet, protect_content);
+                self.op_simple_child(parts, &uri, node, true, WORKSHEET_CHILD_ORDER)
+                    .map(|()| {
+                        Some(ElementId::derive("xlsx_protect", &[&uri], &"sheet").to_string())
+                    })
+            }
+            PatchOp::SetPageSetup {
+                sheet_name,
+                orientation,
+                paper_size,
+                margin_top,
+                margin_bottom,
+                margin_left,
+                margin_right,
+            } => {
+                let uri = match self.resolve_sheet_target_or_collect(
+                    sheet_name,
+                    sheet_targets,
+                    &mut local_diags,
+                ) {
+                    Some(Some(u)) => u,
+                    _ => return finish_structural(&mut local_diags, Ok(None)),
+                };
+                let pm =
+                    self.create_page_margins(margin_top, margin_bottom, margin_left, margin_right);
+                self.op_simple_child(parts, &uri, pm, true, WORKSHEET_CHILD_ORDER)?;
+                let mut ps = self.create_page_setup(orientation, paper_size);
+                if let XmlNode::Element { attributes, .. } = &mut ps {
+                    attributes.remove(&TagName::local("sheetId"));
+                }
+                self.op_simple_child(parts, &uri, ps, true, WORKSHEET_CHILD_ORDER)?;
+                Ok(Some(
+                    ElementId::derive(
+                        "xlsx_pagesetup",
+                        &[&uri],
+                        &orientation.as_deref().unwrap_or(""),
+                    )
+                    .to_string(),
+                ))
+            }
+            PatchOp::SetCellHyperlink {
+                cell_ref,
+                target_url,
+                tooltip,
+            } => {
+                let Some(uri) = self.first_sheet_uri(sheet_targets) else {
+                    local_diags.push(Diagnostic::new(
+                        "OOX-E-027",
+                        Severity::Error,
+                        "No worksheet found for SetCellHyperlink".to_string(),
+                    ));
+                    return finish_structural(&mut local_diags, Ok(None));
+                };
+                let rid = next_rid(self.package, &uri, ctx);
+                let node = self.create_hyperlink(cell_ref, &rid, tooltip);
+                self.op_in_container(
+                    parts,
+                    &uri,
+                    "hyperlinks",
+                    node,
+                    "ref",
+                    WORKSHEET_CHILD_ORDER,
+                    false,
+                )?;
+                ctx.rels_add
+                    .entry(uri.clone())
+                    .or_default()
+                    .push(RelsEntry {
+                        id: rid,
+                        rel_type: REL_TYPE_HYPERLINK.to_string(),
+                        target: target_url.clone(),
+                        mode: Some("External".to_string()),
+                    });
+                Ok(Some(
+                    ElementId::derive("xlsx_hyperlink", &[&uri, cell_ref], &target_url).to_string(),
+                ))
+            }
+            PatchOp::SetDataValidation {
+                cell_ref,
+                validation_type,
+                formula1,
+                formula2,
+                operator,
+                allow_blank,
+            } => {
+                let Some(uri) = self.first_sheet_uri_checked(sheet_targets) else {
+                    local_diags.push(Diagnostic::new(
+                        "OOX-E-027",
+                        Severity::Error,
+                        "No worksheet found for SetDataValidation".to_string(),
+                    ));
+                    return finish_structural(&mut local_diags, Ok(None));
+                };
+                let dv = self.create_data_validation(
+                    cell_ref,
+                    validation_type,
+                    formula1,
+                    formula2,
+                    operator,
+                    allow_blank,
+                );
+                self.op_in_container(
+                    parts,
+                    &uri,
+                    "dataValidations",
+                    dv,
+                    "sqref",
+                    WORKSHEET_CHILD_ORDER,
+                    true,
+                )
+                .map(|()| {
+                    Some(
+                        ElementId::derive("xlsx_dv", &[&uri, cell_ref], &validation_type)
+                            .to_string(),
+                    )
+                })
+            }
+            PatchOp::SetDefinedName {
+                name,
+                formula,
+                sheet_id,
+            } => self
+                .op_set_defined_name(wb_parts, name, formula, sheet_id)
+                .map(Some),
+            PatchOp::SetCellStyle {
+                cell_ref,
+                font_color,
+                fill_color,
+                bold,
+                italic,
+                number_format,
+                border,
+            } => {
+                let Some(uri) = self.first_sheet_uri_checked(sheet_targets) else {
+                    local_diags.push(Diagnostic::new(
+                        "OOX-E-027",
+                        Severity::Error,
+                        "No worksheet found for SetCellStyle".to_string(),
+                    ));
+                    return finish_structural(&mut local_diags, Ok(None));
+                };
+                self.op_set_cell_style(
+                    parts,
+                    wb_parts,
+                    &uri,
+                    cell_ref,
+                    font_color.as_deref(),
+                    fill_color.as_deref(),
+                    *bold,
+                    *italic,
+                    number_format.as_deref(),
+                    border.as_deref(),
+                )
+                .map(Some)
+            }
+            PatchOp::AddTable {
+                sheet_name,
+                range,
+                table_name,
+                display_name,
+            } => {
+                let uri = match self.resolve_sheet_target_or_collect(
+                    sheet_name,
+                    sheet_targets,
+                    &mut local_diags,
+                ) {
+                    Some(Some(u)) => u,
+                    _ => return finish_structural(&mut local_diags, Ok(None)),
+                };
+                self.op_add_table(parts, &uri, range, table_name, display_name.as_deref(), ctx)
+                    .map(Some)
+            }
+            PatchOp::RemoveTable {
+                sheet_name,
+                table_name,
+            } => {
+                let uri = match self.resolve_sheet_target_or_collect(
+                    sheet_name,
+                    sheet_targets,
+                    &mut local_diags,
+                ) {
+                    Some(Some(u)) => u,
+                    _ => return finish_structural(&mut local_diags, Ok(None)),
+                };
+                self.op_remove_table(parts, &uri, table_name, ctx).map(Some)
+            }
+            _ => Ok(None),
+        };
+        finish_structural(&mut local_diags, result)
+    }
+
+    /// Resolve a sheet target, routing warnings into the local diag vec.
+    fn resolve_sheet_target_or_collect(
+        &self,
+        sheet_name: &str,
+        targets: &[(String, String)],
+        diags: &mut Vec<Diagnostic>,
+    ) -> Option<Option<String>> {
+        Some(self.resolve_sheet_target(sheet_name, targets, diags))
+    }
+
+    fn first_sheet_uri_checked(&self, targets: &[(String, String)]) -> Option<String> {
+        self.first_sheet_uri(targets)
+    }
+
+    /// Replace-or-insert a single child of the worksheet root, respecting
+    /// `order` (W1). The worksheet document is marked dirty on success.
+    fn op_simple_child(
+        &self,
+        parts: &mut BTreeMap<String, XmlDocument>,
+        uri: &str,
+        node: XmlNode,
+        replace: bool,
+        order: &[&str],
+    ) -> Result<(), Diagnostic> {
+        let doc = parts
+            .get_mut(uri)
+            .ok_or_else(|| unsupported_sheet(uri, "worksheet part not found"))?;
+        if !matches!(doc.root, XmlNode::Element { .. }) {
+            return Err(unsupported_sheet(uri, "worksheet root is not an element"));
+        }
+        let prefix = root_prefix(&doc.root);
+        let node = reprefix(node, &prefix);
+        if let XmlNode::Element { children, .. } = &mut doc.root {
+            insert_ordered_children(children, order, node, replace);
+        }
+        doc.mark_dirty();
+        Ok(())
+    }
+
+    /// Append a block, replacing a previous sibling of the same tag with an
+    /// equal key attribute (sqref/ref) if present.
+    fn op_append_or_replace_keyed(
+        &self,
+        parts: &mut BTreeMap<String, XmlDocument>,
+        uri: &str,
+        node: XmlNode,
+        key_attr: &str,
+        order: &[&str],
+    ) -> Result<(), Diagnostic> {
+        let doc = parts
+            .get_mut(uri)
+            .ok_or_else(|| unsupported_sheet(uri, "worksheet part not found"))?;
+        let prefix = root_prefix(&doc.root);
+        let node = reprefix(node, &prefix);
+        let local = node_local(&node);
+        let key_val = node_attr_qname(&node, key_attr).cloned();
+        if let XmlNode::Element { children, .. } = &mut doc.root {
+            let dup = children.iter().position(|c| {
+                node_local(c) == local
+                    && node_attr_qname(c, key_attr).map(|v| v.as_str()) == key_val.as_deref()
+            });
+            if let Some(i) = dup {
+                children[i] = node;
+            } else {
+                let rank = rank_in(order, &local);
+                let pos = children
+                    .iter()
+                    .position(|c| rank_in(order, &node_local(c)) > rank)
+                    .unwrap_or(children.len());
+                children.insert(pos, node);
+            }
+        }
+        doc.mark_dirty();
+        Ok(())
+    }
+
+    /// Insert `child` into a keyed container element (e.g. `<hyperlink>` into
+    /// `<hyperlinks>`), creating the container in schema order when absent and
+    /// replacing an existing child with the same `key_attr` value.
+    fn op_in_container(
+        &self,
+        parts: &mut BTreeMap<String, XmlDocument>,
+        uri: &str,
+        container_local: &str,
+        child: XmlNode,
+        key_attr: &str,
+        order: &[&str],
+        set_count: bool,
+    ) -> Result<(), Diagnostic> {
+        let doc = parts
+            .get_mut(uri)
+            .ok_or_else(|| unsupported_sheet(uri, "worksheet part not found"))?;
+        let prefix = root_prefix(&doc.root);
+        let child = reprefix(child, &prefix);
+        let child_local = node_local(&child);
+        let key_val = node_attr_qname(&child, key_attr).cloned();
+        if let XmlNode::Element { children, .. } = &mut doc.root {
+            let cidx = match children
+                .iter()
+                .position(|c| node_local(c) == container_local)
+            {
+                Some(i) => i,
+                None => {
+                    let rank = rank_in(order, container_local);
+                    let pos = children
+                        .iter()
+                        .position(|c| rank_in(order, &node_local(c)) > rank)
+                        .unwrap_or(children.len());
+                    children.insert(
+                        pos,
+                        XmlNode::Element {
+                            name: mk_tag(container_local, &prefix),
+                            attributes: BTreeMap::new(),
+                            namespaces: vec![],
+                            children: vec![],
+                            span: ByteSpan {
+                                offset: 0,
+                                length: 0,
+                            },
+                        },
+                    );
+                    pos
+                }
+            };
+            if let XmlNode::Element {
+                attributes: c_attrs,
+                children: inner,
+                ..
+            } = &mut children[cidx]
+            {
+                let dup = inner.iter().position(|c| {
+                    node_local(c) == child_local
+                        && node_attr_qname(c, key_attr).map(|v| v.as_str()) == key_val.as_deref()
+                });
+                match dup {
+                    Some(i) => inner[i] = child,
+                    None => inner.push(child),
+                }
+                if set_count {
+                    set_attr(c_attrs, "count", inner.len().to_string());
+                }
+            }
+        }
+        doc.mark_dirty();
+        Ok(())
+    }
+
+    /// SetFreezePane: `<pane>` must be the FIRST child of a `<sheetView>`
+    /// inside `<sheetViews>` — the exact spot the old span path missed (W1).
+    fn op_set_freeze(
+        &self,
+        parts: &mut BTreeMap<String, XmlDocument>,
+        uri: &str,
+        row: usize,
+        col: usize,
+    ) -> Result<String, Diagnostic> {
+        let pane = self.create_freeze_pane(row, col);
+        let doc = parts
+            .get_mut(uri)
+            .ok_or_else(|| unsupported_sheet(uri, "worksheet part not found"))?;
+        let prefix = root_prefix(&doc.root);
+        let pane = reprefix(pane, &prefix);
+        if let XmlNode::Element { children, .. } = &mut doc.root {
+            // Find or create sheetViews.
+            let sv_idx = match children.iter().position(|c| node_local(c) == "sheetViews") {
+                Some(i) => i,
+                None => {
+                    let sv = XmlNode::Element {
+                        name: mk_tag("sheetViews", &prefix),
+                        attributes: BTreeMap::new(),
+                        namespaces: vec![],
+                        children: vec![XmlNode::Element {
+                            name: mk_tag("sheetView", &prefix),
+                            attributes: BTreeMap::new(),
+                            namespaces: vec![],
+                            children: vec![],
+                            span: ByteSpan {
+                                offset: 0,
+                                length: 0,
+                            },
+                        }],
+                        span: ByteSpan {
+                            offset: 0,
+                            length: 0,
+                        },
+                    };
+                    let rank = rank_in(WORKSHEET_CHILD_ORDER, "sheetViews");
+                    let pos = children
+                        .iter()
+                        .position(|c| rank_in(WORKSHEET_CHILD_ORDER, &node_local(c)) > rank)
+                        .unwrap_or(children.len());
+                    children.insert(pos, sv);
+                    pos
+                }
+            };
+            // First sheetView inside it.
+            if let XmlNode::Element {
+                children: sv_children,
+                ..
+            } = &mut children[sv_idx]
+            {
+                let view_idx = match sv_children
+                    .iter()
+                    .position(|c| node_local(c) == "sheetView")
+                {
+                    Some(i) => i,
+                    None => {
+                        sv_children.insert(
+                            0,
+                            XmlNode::Element {
+                                name: mk_tag("sheetView", &prefix),
+                                attributes: BTreeMap::new(),
+                                namespaces: vec![],
+                                children: vec![],
+                                span: ByteSpan {
+                                    offset: 0,
+                                    length: 0,
+                                },
+                            },
+                        );
+                        0
+                    }
+                };
+                if let XmlNode::Element {
+                    children: view_children,
+                    ..
+                } = &mut sv_children[view_idx]
+                {
+                    // pane replaces any existing pane and must come first.
+                    if let Some(p) = view_children.iter().position(|c| node_local(c) == "pane") {
+                        view_children.remove(p);
+                    }
+                    view_children.insert(0, pane);
+                }
+            }
+        }
+        doc.mark_dirty();
+        Ok(ElementId::derive("xlsx_freeze", &[uri], &(row, col)).to_string())
+    }
+
+    /// SetRowColDim: <col> inside <cols> (schema position before sheetData),
+    /// and ht/customHeight/hidden attributes on the target <row>.
+    fn op_set_rowcol(
+        &self,
+        parts: &mut BTreeMap<String, XmlDocument>,
+        uri: &str,
+        col_index: Option<usize>,
+        width: Option<f64>,
+        row_index: Option<usize>,
+        height: Option<f64>,
+        hidden: Option<bool>,
+    ) -> Result<String, Diagnostic> {
+        let doc = parts
+            .get_mut(uri)
+            .ok_or_else(|| unsupported_sheet(uri, "worksheet part not found"))?;
+        let prefix = root_prefix(&doc.root);
+        let mut ids = Vec::new();
+        if let XmlNode::Element { children, .. } = &mut doc.root {
+            if let Some(ci) = col_index {
+                let col = reprefix(self.create_col_element(ci, width, hidden), &prefix);
+                // Ensure <cols> container exists at the schema position.
+                let cols_idx = match children.iter().position(|c| node_local(c) == "cols") {
+                    Some(i) => i,
+                    None => {
+                        let rank = rank_in(WORKSHEET_CHILD_ORDER, "cols");
+                        let pos = children
+                            .iter()
+                            .position(|c| rank_in(WORKSHEET_CHILD_ORDER, &node_local(c)) > rank)
+                            .unwrap_or(children.len());
+                        children.insert(
+                            pos,
+                            XmlNode::Element {
+                                name: mk_tag("cols", &prefix),
+                                attributes: BTreeMap::new(),
+                                namespaces: vec![],
+                                children: vec![],
+                                span: ByteSpan {
+                                    offset: 0,
+                                    length: 0,
+                                },
+                            },
+                        );
+                        pos
+                    }
+                };
+                if let XmlNode::Element {
+                    children: col_children,
+                    attributes: cols_attrs,
+                    ..
+                } = &mut children[cols_idx]
+                {
+                    let min_v = (ci + 1).to_string();
+                    let dup = col_children.iter().position(|c| {
+                        node_attr_qname(c, "min").map(|v| v.as_str()) == Some(min_v.as_str())
+                    });
+                    match dup {
+                        Some(i) => col_children[i] = col,
+                        None => col_children.push(col),
+                    }
+                    set_attr(cols_attrs, "count", col_children.len().to_string());
+                }
+                ids.push(format!("col{}", ci));
+            }
+            if let Some(ri) = row_index {
+                let r_attr = (ri + 1).to_string();
+                let sd = children.iter_mut().find(|c| node_local(c) == "sheetData");
+                if let Some(XmlNode::Element { children: rows, .. }) = sd {
+                    let row = rows.iter_mut().find(|c| {
+                        node_local(c) == "row"
+                            && node_attr_qname(c, "r").map(|v| v.as_str()) == Some(r_attr.as_str())
+                    });
+                    if let Some(XmlNode::Element { attributes, .. }) = row {
+                        if let Some(h) = height {
+                            set_attr(attributes, "ht", format!("{:.2}", h));
+                            set_attr(attributes, "customHeight", "1".to_string());
+                        }
+                        if let Some(hd) = hidden {
+                            set_attr(attributes, "hidden", if hd { "1" } else { "0" }.to_string());
+                        }
+                        ids.push(format!("row{}", ri));
+                    } else {
+                        // Row element absent: create it at the right ordinal.
+                        rows.push(reprefix(
+                            self.create_row_element(ri, height, hidden),
+                            &prefix,
+                        ));
+                        rows.sort_by_key(|c| {
+                            node_attr_qname(c, "r")
+                                .and_then(|v| v.parse::<usize>().ok())
+                                .unwrap_or(usize::MAX)
+                        });
+                        ids.push(format!("row{}", ri));
+                    }
+                }
+            }
+        }
+        doc.mark_dirty();
+        Ok(ElementId::derive("xlsx_rowcol", &[uri], &ids.join(",")).to_string())
+    }
+
+    /// SetDefinedName: <definedNames> in workbook.xml (schema position after
+    /// <sheets>), replace-by-name (W3/W2 — the part `parse_workbook_parts`
+    /// was never wired for).
+    fn op_set_defined_name(
+        &self,
+        wb_parts: &mut BTreeMap<String, XmlDocument>,
+        name: &str,
+        formula: &str,
+        sheet_id: &Option<String>,
+    ) -> Result<String, Diagnostic> {
+        let uri = "xl/workbook.xml";
+        let doc = wb_parts.get_mut(uri).ok_or_else(|| {
+            Diagnostic::new(
+                "OOX-E-027",
+                Severity::Error,
+                "workbook.xml not found for SetDefinedName".to_string(),
+            )
+        })?;
+        let prefix = root_prefix(&doc.root);
+        let dn = reprefix(self.create_defined_name(name, formula, sheet_id), &prefix);
+        let dn_name = name.to_string();
+        if let XmlNode::Element { children, .. } = &mut doc.root {
+            let dn_idx = match children
+                .iter()
+                .position(|c| node_local(c) == "definedNames")
+            {
+                Some(i) => i,
+                None => {
+                    let rank = rank_in(WORKBOOK_CHILD_ORDER, "definedNames");
+                    let pos = children
+                        .iter()
+                        .position(|c| rank_in(WORKBOOK_CHILD_ORDER, &node_local(c)) > rank)
+                        .unwrap_or(children.len());
+                    children.insert(
+                        pos,
+                        XmlNode::Element {
+                            name: mk_tag("definedNames", &prefix),
+                            attributes: BTreeMap::new(),
+                            namespaces: vec![],
+                            children: vec![],
+                            span: ByteSpan {
+                                offset: 0,
+                                length: 0,
+                            },
+                        },
+                    );
+                    pos
+                }
+            };
+            if let XmlNode::Element {
+                children: dn_children,
+                ..
+            } = &mut children[dn_idx]
+            {
+                let dup = dn_children.iter().position(|c| {
+                    node_local(c) == "definedName"
+                        && node_attr_qname(c, "name").map(|v| v.as_str()) == Some(dn_name.as_str())
+                });
+                match dup {
+                    Some(i) => dn_children[i] = dn,
+                    None => dn_children.push(dn),
+                }
+            }
+        }
+        doc.mark_dirty();
+        Ok(ElementId::derive("xlsx_defined_name", &["xl/workbook.xml"], &name).to_string())
+    }
+
+    /// SetCellStyle: append font/fill/(border)/(numFmt) entries to styles.xml,
+    /// add a cellXfs xf referencing them, and point the cell's `s` attribute
+    /// at the new xf (W3 — previously a pure no-op).
+    #[allow(clippy::too_many_arguments)]
+    fn op_set_cell_style(
+        &self,
+        parts: &mut BTreeMap<String, XmlDocument>,
+        wb_parts: &mut BTreeMap<String, XmlDocument>,
+        sheet_uri: &str,
+        cell_ref: &str,
+        font_color: Option<&str>,
+        fill_color: Option<&str>,
+        bold: Option<bool>,
+        italic: Option<bool>,
+        number_format: Option<&str>,
+        border: Option<&str>,
+    ) -> Result<String, Diagnostic> {
+        let styles_uri = "xl/styles.xml";
+        let sheet_prefix;
+        // --- styles.xml edits -----------------------------------------------
+        let xf_index = {
+            let doc = wb_parts.get_mut(styles_uri).ok_or_else(|| {
+                Diagnostic::new(
+                    "OOX-E-027",
+                    Severity::Error,
+                    "styles.xml not found for SetCellStyle".to_string(),
+                )
+            })?;
+            let prefix = root_prefix(&doc.root);
+            let mut font_id: Option<usize> = None;
+            let mut fill_id: Option<usize> = None;
+            let mut border_id: Option<usize> = None;
+            let mut num_fmt_id: Option<usize> = None;
+            if let XmlNode::Element { children, .. } = &mut doc.root {
+                let append_child =
+                    |children: &mut Vec<XmlNode>, local: &str, node: XmlNode| -> usize {
+                        match child_idx_static(children, local) {
+                            Some(i) => {
+                                if let XmlNode::Element {
+                                    children: inner, ..
+                                } = &mut children[i]
+                                {
+                                    inner.push(node);
+                                    return inner.len() - 1;
+                                }
+                                0
+                            }
+                            None => {
+                                let rank = rank_in(STYLESHEET_CHILD_ORDER, local);
+                                let pos = children
+                                    .iter()
+                                    .position(|c| {
+                                        rank_in(STYLESHEET_CHILD_ORDER, &node_local(c)) > rank
+                                    })
+                                    .unwrap_or(children.len());
+                                children.insert(
+                                    pos,
+                                    XmlNode::Element {
+                                        name: mk_tag(local, &None),
+                                        attributes: BTreeMap::new(),
+                                        namespaces: vec![],
+                                        children: vec![node],
+                                        span: ByteSpan {
+                                            offset: 0,
+                                            length: 0,
+                                        },
+                                    },
+                                );
+                                0
+                            }
+                        }
+                    };
+                // numFmts
+                if let Some(fmt) = number_format.filter(|f| *f != "General") {
+                    let fmt_esc = escape_xml_attr(fmt);
+                    // reuse existing numFmt with same formatCode, else append
+                    let existing = children
+                        .iter()
+                        .position(|c| node_local(c) == "numFmts")
+                        .and_then(|i| {
+                            if let XmlNode::Element { children: nf, .. } = &children[i] {
+                                nf.iter().position(|c| {
+                                    node_attr_qname(c, "formatCode").map(|v| v.as_str())
+                                        == Some(fmt_esc.as_str())
+                                })
+                            } else {
+                                None
+                            }
+                        });
+                    if let Some(i) = existing {
+                        let nf_child = &children[children
+                            .iter()
+                            .position(|c| node_local(c) == "numFmts")
+                            .unwrap()];
+                        if let XmlNode::Element { children: nf, .. } = nf_child {
+                            num_fmt_id =
+                                node_attr_qname(&nf[i], "numId").and_then(|v| v.parse().ok());
+                        }
+                    } else {
+                        let next_id = children
+                            .iter()
+                            .position(|c| node_local(c) == "numFmts")
+                            .and_then(|i| {
+                                if let XmlNode::Element { children: nf, .. } = &children[i] {
+                                    nf.iter()
+                                        .filter_map(|c| {
+                                            node_attr_qname(c, "numId")
+                                                .and_then(|v| v.parse::<u32>().ok())
+                                        })
+                                        .max()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(163)
+                            .max(163)
+                            + 1;
+                        let node = XmlNode::Element {
+                            name: mk_tag("numFmt", &prefix),
+                            attributes: BTreeMap::from([
+                                (TagName::local("numFmtId"), next_id.to_string()),
+                                (TagName::local("formatCode"), fmt_esc),
+                            ]),
+                            namespaces: vec![],
+                            children: vec![],
+                            span: ByteSpan {
+                                offset: 0,
+                                length: 0,
+                            },
+                        };
+                        let _ = append_child(children, "numFmts", node);
+                        num_fmt_id = Some(next_id as usize);
+                    }
+                }
+                // fonts
+                if bold == Some(true) || italic == Some(true) || font_color.is_some() {
+                    let mut font_children = Vec::new();
+                    if bold == Some(true) {
+                        font_children.push(empty_elem("b", &prefix));
+                    }
+                    if italic == Some(true) {
+                        font_children.push(empty_elem("i", &prefix));
+                    }
+                    if let Some(fc) = font_color {
+                        font_children.push(XmlNode::Element {
+                            name: mk_tag("color", &prefix),
+                            attributes: BTreeMap::from([(TagName::local("rgb"), argb(fc))]),
+                            namespaces: vec![],
+                            children: vec![],
+                            span: ByteSpan {
+                                offset: 0,
+                                length: 0,
+                            },
+                        });
+                    }
+                    let node = XmlNode::Element {
+                        name: mk_tag("font", &prefix),
+                        attributes: BTreeMap::new(),
+                        namespaces: vec![],
+                        children: font_children,
+                        span: ByteSpan {
+                            offset: 0,
+                            length: 0,
+                        },
+                    };
+                    font_id = Some(append_child(children, "fonts", node));
+                }
+                // fills
+                if let Some(flc) = fill_color {
+                    let node = XmlNode::Element {
+                        name: mk_tag("fill", &prefix),
+                        attributes: BTreeMap::new(),
+                        namespaces: vec![],
+                        children: vec![XmlNode::Element {
+                            name: mk_tag("patternFill", &prefix),
+                            attributes: BTreeMap::from([(
+                                TagName::local("patternType"),
+                                "solid".to_string(),
+                            )]),
+                            namespaces: vec![],
+                            children: vec![
+                                XmlNode::Element {
+                                    name: mk_tag("fgColor", &prefix),
+                                    attributes: BTreeMap::from([(
+                                        TagName::local("rgb"),
+                                        argb(flc),
+                                    )]),
+                                    namespaces: vec![],
+                                    children: vec![],
+                                    span: ByteSpan {
+                                        offset: 0,
+                                        length: 0,
+                                    },
+                                },
+                                empty_elem("bgColor", &prefix),
+                            ],
+                            span: ByteSpan {
+                                offset: 0,
+                                length: 0,
+                            },
+                        }],
+                        span: ByteSpan {
+                            offset: 0,
+                            length: 0,
+                        },
+                    };
+                    fill_id = Some(append_child(children, "fills", node));
+                }
+                // borders
+                if border.is_some() {
+                    let side = |tag: &str| XmlNode::Element {
+                        name: mk_tag(tag, &prefix),
+                        attributes: BTreeMap::from([(
+                            TagName::local("style"),
+                            escape_xml_attr(border.unwrap_or("thin")),
+                        )]),
+                        namespaces: vec![],
+                        children: vec![],
+                        span: ByteSpan {
+                            offset: 0,
+                            length: 0,
+                        },
+                    };
+                    let node = XmlNode::Element {
+                        name: mk_tag("border", &prefix),
+                        attributes: BTreeMap::new(),
+                        namespaces: vec![],
+                        children: vec![side("left"), side("right"), side("top"), side("bottom")],
+                        span: ByteSpan {
+                            offset: 0,
+                            length: 0,
+                        },
+                    };
+                    border_id = Some(append_child(children, "borders", node));
+                }
+                // fix collection counts
+                for local in ["numFmts", "fonts", "fills", "borders", "cellXfs"] {
+                    if let Some(i) = child_idx_static(children, local) {
+                        if let XmlNode::Element {
+                            attributes,
+                            children: inner,
+                            ..
+                        } = &mut children[i]
+                        {
+                            set_attr(attributes, "count", inner.len().to_string());
+                        }
+                    }
+                }
+                // cellXfs entry
+                let mut xf_attrs = BTreeMap::new();
+                xf_attrs.insert(
+                    TagName::local("numFmtId"),
+                    num_fmt_id.unwrap_or(0).to_string(),
+                );
+                xf_attrs.insert(TagName::local("fontId"), font_id.unwrap_or(0).to_string());
+                xf_attrs.insert(TagName::local("fillId"), fill_id.unwrap_or(0).to_string());
+                xf_attrs.insert(
+                    TagName::local("borderId"),
+                    border_id.unwrap_or(0).to_string(),
+                );
+                xf_attrs.insert(TagName::local("xfId"), "0".to_string());
+                if num_fmt_id.is_some() {
+                    xf_attrs.insert(TagName::local("applyNumberFormat"), "1".to_string());
+                }
+                if font_id.is_some() {
+                    xf_attrs.insert(TagName::local("applyFont"), "1".to_string());
+                }
+                if fill_id.is_some() {
+                    xf_attrs.insert(TagName::local("applyFill"), "1".to_string());
+                }
+                if border_id.is_some() {
+                    xf_attrs.insert(TagName::local("applyBorder"), "1".to_string());
+                }
+                let xf = XmlNode::Element {
+                    name: mk_tag("xf", &prefix),
+                    attributes: xf_attrs,
+                    namespaces: vec![],
+                    children: vec![],
+                    span: ByteSpan {
+                        offset: 0,
+                        length: 0,
+                    },
+                };
+                let xf_index = append_child(children, "cellXfs", xf);
+                doc.mark_dirty();
+                xf_index
+            } else {
+                return Err(Diagnostic::new(
+                    "OOX-E-027",
+                    Severity::Error,
+                    "styles.xml root is not an element".to_string(),
+                ));
+            }
+        };
+        // --- worksheet cell s= attribute ------------------------------------
+        sheet_prefix = root_prefix(
+            &parts
+                .get(sheet_uri)
+                .ok_or_else(|| unsupported_sheet(sheet_uri, "worksheet part not found"))?
+                .root,
+        );
+        let _ = sheet_prefix;
+        let doc = parts
+            .get_mut(sheet_uri)
+            .ok_or_else(|| unsupported_sheet(sheet_uri, "worksheet part not found"))?;
+        let found = set_cell_style_attr(&mut doc.root, cell_ref, &xf_index.to_string());
+        if !found {
+            return Err(Diagnostic::new(
+                "OOX-W-031",
+                Severity::Warning,
+                format!(
+                    "SetCellStyle: cell {} not found on {} — style entry created but not applied",
+                    cell_ref, sheet_uri
+                ),
+            ));
+        }
+        doc.mark_dirty();
+        Ok(ElementId::derive("xlsx_cell_style", &[sheet_uri, cell_ref], &xf_index).to_string())
+    }
+
+    /// AddTable: real xl/tables/tableN.xml part + sheet tableParts entry +
+    /// relationship + [Content_Types] Override (W4 — previously an inline
+    /// `<table>` element inside the sheet, which is not a ListObject).
+    fn op_add_table(
+        &self,
+        parts: &mut BTreeMap<String, XmlDocument>,
+        sheet_uri: &str,
+        range: &str,
+        table_name: &str,
+        display_name: Option<&str>,
+        ctx: &mut StructuralCtx,
+    ) -> Result<String, Diagnostic> {
+        let display = display_name.unwrap_or(table_name);
+        // Next tableN part number.
+        let next_n = self
+            .package
+            .parts
+            .iter()
+            .filter(|p| p.uri.starts_with("xl/tables/table") && p.uri.ends_with(".xml"))
+            .filter_map(|p| {
+                p.uri
+                    .trim_start_matches("xl/tables/table")
+                    .trim_end_matches(".xml")
+                    .parse::<usize>()
+                    .ok()
+            })
+            .max()
+            .map(|m| m + 1)
+            .unwrap_or(1);
+        let table_part_uri = format!("xl/tables/table{}.xml", next_n);
+        let rid = next_rid(self.package, sheet_uri, ctx);
+        let table_id = next_n;
+
+        // Column names from the header row of the range.
+        let sheet_doc = parts
+            .get(sheet_uri)
+            .ok_or_else(|| unsupported_sheet(sheet_uri, "worksheet part not found"))?;
+        let columns = header_column_names(sheet_doc, &self.package, range);
+
+        let table_xml = build_table_xml(table_id, table_name, display, range, &columns);
+        ctx.new_parts.insert(
+            table_part_uri.clone(),
+            (TABLE_CONTENT_TYPE.to_string(), table_xml),
+        );
+        ctx.ct_add.push((
+            format!("/{}", table_part_uri),
+            TABLE_CONTENT_TYPE.to_string(),
+        ));
+        ctx.rels_add
+            .entry(sheet_uri.to_string())
+            .or_default()
+            .push(RelsEntry {
+                id: rid.clone(),
+                rel_type: REL_TYPE_TABLE.to_string(),
+                // relative from xl/worksheets/ to xl/tables/
+                target: "../tables/table{}.xml"
+                    .to_string()
+                    .replace("{}", &next_n.to_string()),
+                mode: None,
+            });
+
+        // tableParts entry in the sheet, schema-correct position (end, before extLst).
+        let doc = parts
+            .get_mut(sheet_uri)
+            .ok_or_else(|| unsupported_sheet(sheet_uri, "worksheet part not found"))?;
+        let prefix = root_prefix(&doc.root);
+        if let XmlNode::Element { children, .. } = &mut doc.root {
+            let tp_idx = match children.iter().position(|c| node_local(c) == "tableParts") {
+                Some(i) => i,
+                None => {
+                    let rank = rank_in(WORKSHEET_CHILD_ORDER, "tableParts");
+                    let pos = children
+                        .iter()
+                        .position(|c| rank_in(WORKSHEET_CHILD_ORDER, &node_local(c)) > rank)
+                        .unwrap_or(children.len());
+                    children.insert(
+                        pos,
+                        XmlNode::Element {
+                            name: mk_tag("tableParts", &prefix),
+                            attributes: BTreeMap::new(),
+                            namespaces: vec![],
+                            children: vec![],
+                            span: ByteSpan {
+                                offset: 0,
+                                length: 0,
+                            },
+                        },
+                    );
+                    pos
+                }
+            };
+            if let XmlNode::Element {
+                children: tp_children,
+                attributes: tp_attrs,
+                ..
+            } = &mut children[tp_idx]
+            {
+                let mut r_attrs = BTreeMap::new();
+                r_attrs.insert(TagName::local("r:id"), rid.clone());
+                tp_children.push(XmlNode::Element {
+                    name: mk_tag("tablePart", &prefix),
+                    attributes: r_attrs,
+                    namespaces: vec![Namespace {
+                        prefix: "r".into(),
+                        uri: REL_NS.into(),
+                    }],
+                    children: vec![],
+                    span: ByteSpan {
+                        offset: 0,
+                        length: 0,
+                    },
+                });
+                set_attr(tp_attrs, "count", tp_children.len().to_string());
+            }
+        }
+        doc.mark_dirty();
+        Ok(ElementId::derive("xlsx_add_table", &["add_table", sheet_uri], &table_name).to_string())
+    }
+
+    /// RemoveTable: remove the tablePart entry, the relationship, the
+    /// xl/tables/tableN.xml part and its content-type Override.
+    fn op_remove_table(
+        &self,
+        parts: &mut BTreeMap<String, XmlDocument>,
+        sheet_uri: &str,
+        table_name: &str,
+        ctx: &mut StructuralCtx,
+    ) -> Result<String, Diagnostic> {
+        let doc = parts
+            .get_mut(sheet_uri)
+            .ok_or_else(|| unsupported_sheet(sheet_uri, "worksheet part not found"))?;
+        // Which rels of this sheet point at a table part with that name?
+        let rels = self
+            .package
+            .relationships
+            .get(sheet_uri)
+            .cloned()
+            .unwrap_or_default();
+        let mut removed_any = false;
+        for rel in rels
+            .iter()
+            .filter(|r| r.relationship_type == REL_TYPE_TABLE)
+        {
+            let part_uri = resolve_part_uri(sheet_uri, &rel.target);
+            let name_matches = self
+                .package
+                .parts
+                .iter()
+                .find(|p| p.uri == part_uri)
+                .and_then(|p| parse_xml(&p.data).ok())
+                .and_then(|d| node_attr_qname(&d.root, "name").cloned())
+                .map(|n| n == table_name)
+                .unwrap_or(false);
+            if !name_matches {
+                continue;
+            }
+            let rid = rel.id.clone();
+            if let XmlNode::Element { children, .. } = &mut doc.root {
+                if let Some(tp) = children.iter_mut().find(|c| node_local(c) == "tableParts") {
+                    if let XmlNode::Element {
+                        children: tpc,
+                        attributes: tpa,
+                        ..
+                    } = tp
+                    {
+                        let before = tpc.len();
+                        tpc.retain(|c| {
+                            node_attr_qname(c, "r:id").map(|v| v.as_str()) != Some(rid.as_str())
+                        });
+                        set_attr(tpa, "count", tpc.len().to_string());
+                        if tpc.len() != before {
+                            removed_any = true;
+                        }
+                        if tpc.is_empty() {
+                            // drop the empty container too
+                            let idx = children.iter().position(|c| node_local(c) == "tableParts");
+                            if let Some(i) = idx {
+                                children.remove(i);
+                            }
+                        }
+                    }
+                }
+            }
+            ctx.rels_remove
+                .entry(sheet_uri.to_string())
+                .or_default()
+                .push(rid);
+            ctx.remove_parts.insert(part_uri.clone());
+            ctx.ct_remove.push(format!("/{}", part_uri));
+        }
+        if removed_any {
+            doc.mark_dirty();
+            Ok(ElementId::derive("xlsx_remove_table", &[sheet_uri], &table_name).to_string())
+        } else {
+            Err(Diagnostic::new(
+                "OOX-W-033",
+                Severity::Warning,
+                format!(
+                    "RemoveTable: no table named '{}' on {}",
+                    table_name, sheet_uri
+                ),
+            ))
+        }
+    }
+
+    /// Serialize a part's relationships: all originals (minus `removes`) plus
+    /// `adds` — originals are NEVER dropped (rels-append doctrine).
+    fn build_rels_content(&self, src: &str, adds: &[RelsEntry], removes: &[String]) -> Vec<u8> {
+        let mut out = String::new();
+        out.push_str(XML_PROLOG);
+        out.push_str(&format!("<Relationships xmlns=\"{}\">", RELS_NS));
+        let existing = self
+            .package
+            .relationships
+            .get(src)
+            .cloned()
+            .unwrap_or_default();
+        for r in existing.iter().filter(|r| !removes.contains(&r.id)) {
+            out.push_str(&format!(
+                "<Relationship Id=\"{}\" Type=\"{}\" Target=\"{}\"{} />",
+                escape_xml_attr(&r.id),
+                escape_xml_attr(&r.relationship_type),
+                escape_xml_attr(&r.target),
+                r.target_mode
+                    .as_ref()
+                    .map(|m| format!(" TargetMode=\"{}\"", escape_xml_attr(m)))
+                    .unwrap_or_default()
+            ));
+        }
+        for a in adds {
+            out.push_str(&format!(
+                "<Relationship Id=\"{}\" Type=\"{}\" Target=\"{}\"{} />",
+                escape_xml_attr(&a.id),
+                escape_xml_attr(&a.rel_type),
+                escape_xml_attr(&a.target),
+                a.mode
+                    .as_ref()
+                    .map(|m| format!(" TargetMode=\"{}\"", escape_xml_attr(m)))
+                    .unwrap_or_default()
+            ));
+        }
+        out.push_str("</Relationships>");
+        out.into_bytes()
+    }
+
+    /// Surgical Override add/remove in [Content_Types].xml.
+    fn edit_content_types(&self, adds: &[(String, String)], removes: &[String]) -> Option<Vec<u8>> {
+        let part = self
+            .package
+            .parts
+            .iter()
+            .find(|p| p.uri == "[Content_Types].xml")?;
+        let mut doc = parse_xml(&part.data).ok()?;
+        if let XmlNode::Element { children, .. } = &mut doc.root {
+            children.retain(|c| {
+                !(node_local(c) == "Override"
+                    && removes.iter().any(|pn| {
+                        node_attr_qname(c, "PartName").map(|v| v.as_str()) == Some(pn.as_str())
+                    }))
+            });
+            for (pn, ct) in adds {
+                children.retain(|c| {
+                    !(node_local(c) == "Override"
+                        && node_attr_qname(c, "PartName").map(|v| v.as_str()) == Some(pn.as_str()))
+                });
+                children.push(XmlNode::Element {
+                    name: TagName::local("Override"),
+                    attributes: BTreeMap::from([
+                        (TagName::local("PartName"), escape_xml_attr(pn)),
+                        (TagName::local("ContentType"), escape_xml_attr(ct)),
+                    ]),
+                    namespaces: vec![],
+                    children: vec![],
+                    span: ByteSpan {
+                        offset: 0,
+                        length: 0,
+                    },
+                });
+            }
+        }
+        doc.mark_dirty();
+        Some(doc.to_bytes())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Structural-op helpers (free functions)
+// ---------------------------------------------------------------------------
+
+/// Attribute lookup tolerant of both TagName shapes in the DOM (the parser
+/// stores `r:id` unsplit; writers may build prefix+local).
+fn attr_local<'x>(attributes: &'x BTreeMap<TagName, String>, qname: &str) -> Option<&'x String> {
+    attributes
+        .iter()
+        .find(|(k, _)| k.qname() == qname)
+        .map(|(_, v)| v)
+}
+
+/// Part URI -> its relationships part URI.
+fn rels_path_for(part_uri: &str) -> String {
+    match part_uri.rsplit_once('/') {
+        Some((dir, name)) if !dir.is_empty() => format!("{}/_rels/{}.rels", dir, name),
+        _ => format!("_rels/{}.rels", part_uri),
+    }
+}
+
+/// Resolve a relationship target against its source part URI.
+fn resolve_part_uri(source_uri: &str, target: &str) -> String {
+    if let Some(abs) = target.strip_prefix('/') {
+        return abs.to_string();
+    }
+    let base: Vec<&str> = match source_uri.rsplit_once('/') {
+        Some((dir, _)) if !dir.is_empty() => dir.split('/').collect(),
+        _ => Vec::new(),
+    };
+    let mut segments: Vec<&str> = base;
+    for seg in target.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            s => segments.push(s),
+        }
+    }
+    segments.join("/")
+}
+
+fn node_local(node: &XmlNode) -> String {
+    match node {
+        XmlNode::Element { name, .. } => name.local_name.clone(),
+        _ => String::new(),
+    }
+}
+
+fn node_attr_qname<'x>(node: &'x XmlNode, qname: &str) -> Option<&'x String> {
+    match node {
+        XmlNode::Element { attributes, .. } => attr_local(attributes, qname),
+        _ => None,
+    }
+}
+
+fn root_prefix(node: &XmlNode) -> Option<String> {
+    match node {
+        XmlNode::Element { name, .. } => name.prefix.clone(),
+        _ => None,
+    }
+}
+
+fn mk_tag(local: &str, prefix: &Option<String>) -> TagName {
+    TagName {
+        prefix: prefix.clone(),
+        local_name: local.to_string(),
+        namespace_uri: None,
+    }
+}
+
+fn empty_elem(local: &str, prefix: &Option<String>) -> XmlNode {
+    XmlNode::Element {
+        name: mk_tag(local, prefix),
+        attributes: BTreeMap::new(),
+        namespaces: vec![],
+        children: vec![],
+        span: ByteSpan {
+            offset: 0,
+            length: 0,
+        },
+    }
+}
+
+/// Re-apply the host part's namespace prefix to a synthesized subtree so the
+/// new elements land in the same namespace as the rest of the document.
+fn reprefix(node: XmlNode, prefix: &Option<String>) -> XmlNode {
+    match node {
+        XmlNode::Element {
+            name,
+            attributes,
+            namespaces,
+            children,
+            span,
+        } => XmlNode::Element {
+            name: TagName {
+                prefix: prefix.clone(),
+                local_name: name.local_name,
+                namespace_uri: None,
+            },
+            attributes,
+            namespaces,
+            children: children.into_iter().map(|c| reprefix(c, prefix)).collect(),
+            span,
+        },
+        other => other,
+    }
+}
+
+fn child_idx_static(children: &[XmlNode], local: &str) -> Option<usize> {
+    children.iter().position(|c| node_local(c) == local)
+}
+
+/// Insert `node` into `children` at the position dictated by `order`
+/// (ECMA-376 child sequence), optionally replacing an existing sibling with
+/// the same local name (W1).
+fn insert_ordered_children(
+    children: &mut Vec<XmlNode>,
+    order: &[&str],
+    node: XmlNode,
+    replace: bool,
+) {
+    let local = node_local(&node);
+    if replace {
+        if let Some(i) = child_idx_static(children, &local) {
+            children.remove(i);
+        }
+    }
+    let rank = rank_in(order, &local);
+    let pos = children
+        .iter()
+        .position(|c| rank_in(order, &node_local(c)) > rank)
+        .unwrap_or(children.len());
+    children.insert(pos, node);
+}
+
+/// Set `s=` on the worksheet cell with r == cell_ref (recursively).
+fn set_cell_style_attr(node: &mut XmlNode, cell_ref: &str, style_id: &str) -> bool {
+    if let XmlNode::Element {
+        name,
+        attributes,
+        children,
+        ..
+    } = node
+    {
+        if name.local_name == "c"
+            && attr_local(attributes, "r").map(|v| v.as_str()) == Some(cell_ref)
+        {
+            set_attr(attributes, "s", style_id.to_string());
+            return true;
+        }
+        for child in children.iter_mut() {
+            if set_cell_style_attr(child, cell_ref, style_id) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn finish_structural(
+    local_diags: &mut Vec<Diagnostic>,
+    result: Result<Option<String>, Diagnostic>,
+) -> Result<Option<String>, Diagnostic> {
+    // Warnings collected during target resolution are surfaced via the caller
+    // (StructuralCtx.info) by the write() loop; here we only propagate errors.
+    match result {
+        Ok(v) => {
+            if let Some(first_err) = local_diags
+                .iter()
+                .position(|d| d.severity == Severity::Error)
+            {
+                Err(local_diags.remove(first_err))
+            } else {
+                Ok(v)
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Next free rIdN for a source part, counting existing package rels and any
+/// additions already queued in the structural context.
+fn next_rid(package: &OpcPackage, source_uri: &str, ctx: &StructuralCtx) -> String {
+    let mut max = 0usize;
+    for r in package.relationships.get(source_uri).into_iter().flatten() {
+        if let Some(n) = r.id.strip_prefix("rId").and_then(|s| s.parse().ok()) {
+            max = max.max(n);
+        }
+    }
+    if let Some(added) = ctx.rels_add.get(source_uri) {
+        for r in added {
+            if let Some(n) = r.id.strip_prefix("rId").and_then(|s| s.parse().ok()) {
+                max = max.max(n);
+            }
+        }
+    }
+    format!("rId{}", max + 1)
+}
+
+fn unsupported_sheet(uri: &str, why: &str) -> Diagnostic {
+    Diagnostic::new("OOX-E-027", Severity::Error, format!("{}: {}", uri, why))
+}
+
+/// "#RRGGBB" or "RRGGBB" -> "FFRRGGBB" ARGB for OOXML color attrs.
+fn argb(color: &str) -> String {
+    let hex = color.trim_start_matches('#');
+    if hex.len() == 6 {
+        format!("FF{}", hex.to_uppercase())
+    } else {
+        color.to_uppercase()
+    }
+}
+
+/// Convert "A1:C10" to (min_col, max_col) as 0-based indices (None on parse fail).
+fn range_cols(range: &str) -> Option<(usize, usize)> {
+    let (a, b) = range.split_once(':')?;
+    let col_of = |s: &str| -> Option<usize> {
+        let letters: String = s.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+        let mut idx = 0usize;
+        for c in letters.chars() {
+            idx = idx * 26 + (c.to_ascii_uppercase() as usize - 'A' as usize + 1);
+        }
+        Some(idx - 1)
+    };
+    let (mut lo, mut hi) = (col_of(a)?, col_of(b)?);
+    if lo > hi {
+        std::mem::swap(&mut lo, &mut hi);
+    }
+    Some((lo, hi))
+}
+
+/// Column-letter index (0-based) from a cell ref like "B7".
+fn cell_col(ref_str: &str) -> Option<usize> {
+    let letters: String = ref_str
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect();
+    if letters.is_empty() {
+        return None;
+    }
+    let mut idx = 0usize;
+    for c in letters.chars() {
+        idx = idx * 26 + (c.to_ascii_uppercase() as usize - 'A' as usize + 1);
+    }
+    Some(idx - 1)
+}
+
+/// Cell text for header names: resolves t="s" through sharedStrings,
+/// t="inlineStr" via <is><t>, otherwise the raw <v> text.
+fn cell_text(node: &XmlNode, shared: &Option<XmlDocument>) -> Option<String> {
+    let XmlNode::Element {
+        attributes,
+        children,
+        ..
+    } = node
+    else {
+        return None;
+    };
+    let t = attr_local(attributes, "t").cloned().unwrap_or_default();
+    let first_text = |n: &XmlNode, tag: &str| -> Option<String> {
+        let XmlNode::Element { children, .. } = n else {
+            return None;
+        };
+        children
+            .iter()
+            .find(|c| node_local(c) == tag)
+            .and_then(|c| {
+                let XmlNode::Element { children, .. } = c else {
+                    return None;
+                };
+                children.iter().find_map(|cc| match cc {
+                    XmlNode::Text { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+            })
+    };
+    match t.as_str() {
+        "s" => {
+            let idx = first_text(node, "v")?.parse::<usize>().ok()?;
+            let shared = shared.as_ref()?;
+            let XmlNode::Element { children, .. } = &shared.root else {
+                return None;
+            };
+            children.get(idx).and_then(|si| {
+                let XmlNode::Element { children, .. } = si else {
+                    return None;
+                };
+                children.iter().find_map(|c| match c {
+                    XmlNode::Element { children: tc, .. } if node_local(c) == "t" => {
+                        tc.iter().find_map(|cc| match cc {
+                            XmlNode::Text { text, .. } => Some(text.clone()),
+                            _ => None,
+                        })
+                    }
+                    _ => None,
+                })
+            })
+        }
+        "inlineStr" => first_text(node, "is"),
+        _ => first_text(node, "v"),
+    }
+}
+
+/// Header-row column names for a new table; falls back to "Column{i}".
+fn header_column_names(sheet_doc: &XmlDocument, package: &OpcPackage, range: &str) -> Vec<String> {
+    let (lo, hi) = match range_cols(range) {
+        Some(v) => v,
+        None => return vec!["Column1".to_string()],
+    };
+    let shared = package
+        .parts
+        .iter()
+        .find(|p| p.uri == "xl/sharedStrings.xml")
+        .and_then(|p| parse_xml(&p.data).ok());
+    // First row of the range: find row elements, take the one whose r attr
+    // equals the range's start row (default 1).
+    let start_row = range
+        .split(':')
+        .next()
+        .and_then(|s| {
+            s.chars()
+                .skip_while(|c| c.is_ascii_alphabetic())
+                .collect::<String>()
+                .parse::<usize>()
+                .ok()
+        })
+        .unwrap_or(1);
+    let mut names: Vec<String> = Vec::new();
+    let mut stack = vec![&sheet_doc.root];
+    let mut target_row: Option<&XmlNode> = None;
+    while let Some(n) = stack.pop() {
+        if let XmlNode::Element {
+            name,
+            attributes,
+            children,
+            ..
+        } = n
+        {
+            if name.local_name == "row"
+                && attr_local(attributes, "r")
+                    .map(|v| v == &start_row.to_string())
+                    .unwrap_or(false)
+            {
+                target_row = Some(n);
+                break;
+            }
+            stack.extend(children.iter().rev());
+        }
+    }
+    if let Some(XmlNode::Element {
+        children: cells, ..
+    }) = target_row
+    {
+        for c in cells {
+            if node_local(c) != "c" {
+                continue;
+            }
+            if let Some(cell_r) = node_attr_qname(c, "r") {
+                if let Some(col) = cell_col(cell_r) {
+                    if col >= lo && col <= hi {
+                        let text = cell_text(c, &shared)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| format!("Column{}", col + 1));
+                        names.push(text);
+                    }
+                }
+            }
+        }
+    }
+    if names.is_empty() {
+        names = ((lo + 1)..=(hi + 1))
+            .map(|i| format!("Column{}", i))
+            .collect();
+    }
+    // de-duplicate (table column names must be unique)
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for n in names.iter_mut() {
+        let mut candidate = n.clone();
+        let mut k = 2;
+        while !seen.insert(candidate.clone()) {
+            candidate = format!("{}_{}", n, k);
+            k += 1;
+        }
+        *n = candidate;
+    }
+    names
+}
+
+/// Full CT_Table part bytes for AddTable.
+fn build_table_xml(
+    table_id: usize,
+    name: &str,
+    display_name: &str,
+    range: &str,
+    columns: &[String],
+) -> Vec<u8> {
+    let mut s = String::new();
+    s.push_str(XML_PROLOG);
+    s.push_str(&format!(
+        "<table xmlns=\"{}\" id=\"{}\" name=\"{}\" displayName=\"{}\" ref=\"{}\" totalsRowShown=\"0\">",
+        SS_NS,
+        table_id,
+        escape_xml_attr(name),
+        escape_xml_attr(display_name),
+        escape_xml_attr(range)
+    ));
+    s.push_str(&format!("<autoFilter ref=\"{}\"/>", escape_xml_attr(range)));
+    s.push_str(&format!("<tableColumns count=\"{}\">", columns.len()));
+    for (i, cname) in columns.iter().enumerate() {
+        s.push_str(&format!(
+            "<tableColumn id=\"{}\" name=\"{}\"/>",
+            i + 1,
+            escape_xml_attr(cname)
+        ));
+    }
+    s.push_str("</tableColumns>");
+    s.push_str(
+        "<tableStyleInfo name=\"TableStyleLight1\" showFirstColumn=\"0\" showLastColumn=\"0\" showRowStripes=\"0\" showColumnStripes=\"0\"/>",
+    );
+    s.push_str("</table>");
+    s.into_bytes()
 }
 
 // ===========================================================================
