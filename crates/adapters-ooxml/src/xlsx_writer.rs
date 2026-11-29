@@ -122,6 +122,26 @@ const STYLESHEET_CHILD_ORDER: &[&str] = &[
     "extLst",
 ];
 
+/// First Text-node span inside a subtree (used for inlineStr `<is><t>`).
+fn find_first_text_span_in(nodes: &[XmlNode]) -> Option<ByteSpan> {
+    for n in nodes {
+        match n {
+            XmlNode::Text { span, text } => {
+                if !text.is_empty() {
+                    return Some(span.clone());
+                }
+            }
+            XmlNode::Element { children, .. } => {
+                if let Some(sp) = find_first_text_span_in(children) {
+                    return Some(sp);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn rank_in(order: &[&str], local: &str) -> usize {
     order
         .iter()
@@ -265,7 +285,11 @@ impl<'a> XlsxPatchWriter<'a> {
         // untouched parts pass through byte-identical (zero-patch guarantee).
         let mut mutations: BTreeMap<String, PartMutation> = BTreeMap::new();
         for (uri, doc) in parts.iter_mut() {
-            if doc.is_dirty() {
+            // The span-mutation path (SetCellValue / SetCellRich) replaces the
+            // doc with a freshly parsed clean tree whose source already holds
+            // the spliced bytes; emit those parts even though the dirty flag
+            // is off (R26.5-3 sweep found the dirty-only gate dropped them).
+            if doc.is_dirty() || modified_parts.contains(uri) {
                 let data = doc.to_bytes();
                 mutations.insert(
                     uri.clone(),
@@ -1100,6 +1124,14 @@ impl<'a> XlsxPatchWriter<'a> {
                                     if let XmlNode::Text { span, .. } = text_child {
                                         return Some(span.clone());
                                     }
+                                }
+                            }
+                            // inlineStr cells carry their text in <is><t>
+                            // (or <is><r><t>); target the first <t> text node
+                            // (R26.5-3: corpus sheets are mostly inlineStr).
+                            if name.local_name == "is" {
+                                if let Some(span) = find_first_text_span_in(inner) {
+                                    return Some(span);
                                 }
                             }
                         }
