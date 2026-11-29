@@ -50,6 +50,17 @@ echo ""
 # Ensure golden directory exists
 mkdir -p "${GOLDEN_DIR}"
 
+# Environment normalization: the top-level absolute input path and the derived
+# tokens_est depend on the checkout location (/localdata vs /home/runner), so
+# both sides are masked before comparison and goldens are blessed in masked
+# form. Nested "path" entries (package-internal, deeper indent) stay verbatim.
+normalize_golden() {
+    sed -E \
+        -e 's|^  "path": "/[^"]*"$|  "path": "@@ABS_PATH@@"|' \
+        -e 's|^    "tokens_est": [0-9]+$|    "tokens_est": 0|' \
+        "$1"
+}
+
 # Counter for reporting
 pass=0
 fail=0
@@ -102,7 +113,8 @@ save_golden() {
             if [ ! -f "${golden_path}" ]; then
                 echo "       FAIL: committed golden missing: ${golden_path}" >&2
                 fail=$((fail + 1))
-            elif diff -u "${golden_path}" "${target_path}" >/tmp/golden_diff.$$ 2>&1; then
+            elif diff -u <(normalize_golden "${golden_path}") \
+                         <(normalize_golden "${target_path}") >/tmp/golden_diff.$$ 2>&1; then
                 echo "       OK:   ${golden_name} matches (${size} bytes)"
                 pass=$((pass + 1))
             else
@@ -111,6 +123,8 @@ save_golden() {
                 fail=$((fail + 1))
             fi
         else
+            normalize_golden "${golden_path}" > "${golden_path}.norm" && \
+                mv "${golden_path}.norm" "${golden_path}"
             echo "       OK:   ${golden_path}  (${size} bytes)"
             pass=$((pass + 1))
         fi
