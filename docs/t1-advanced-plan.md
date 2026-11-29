@@ -1858,3 +1858,55 @@ landed in a form that **regressed** the previously-open write gate. **This pass 
 working tree, 2026-11-27. §§3–25 retained verbatim; nothing prior deleted. Prior counter-records
 §16/§20/§25 and the R-records in `docs/t1-advanced-verification-2026-11-23.md` §§9–11 remain the
 historical record; §26 is the current grounded counter-record.)
+
+---
+
+## 27. Remediation execution record (2026.11-29 session) — §26.5 items 1–7 done, item 8 pending owner
+
+Executed the §26.5 sequenced remediation in order, one subagent at a time with independent
+lead verification of every subagent claim (runtime probes vs python-docx/openpyxl/python-pptx,
+raw-XML counts, byte-level checks). All items below are **measured**, not asserted.
+
+**Commits (this session, on `main`, ahead of `origin/main`):** `0035e44` (item 1), `9d95af6`
+(item 2), xml-foundation commit (item 5a), `1776943` (items 6a+5b DOCX), `28d3de4` (item 6b XLSX),
+`2d5a2d5` (item 6c PPTX), `a97b956` (item 4 DOCX surfacing), `42c4351` (item 7 truth surfaces),
+`e4a8f4c` (item 3 corpus net + 2 xlsx no-op fixes caught by it).
+
+| §26.5 | Outcome (measured) |
+|---|---|
+| 1 | Working tree landed; fabricated `__slide_size`/`__theme`/`__master_ids` metadata removed; corpus count dynamic. |
+| 2 | `validate_post_commit` blocks on Error/Fatal only; corpus docx apply now produces output files (regression test over 91 blobs); `apply -o` honored. |
+| 3 | `real_corpus_apply` rebuilt around `assert_apply_strong` (changed-parts≥1 ex-CT, absent-before/present-after markers, byte-level correct-parent chains) + 28 op×corpus sweeps over all 89 blobs + inline gap registry with bidirectional staleness guards, sabotage-proven to fail. 68/68 green. |
+| 4 | inspect now surfaces `comment:`/`revision:`/`drawing:`(+`media:` children)/`hyperlink:` nodes (counts == raw-XML truth on probe files; hyperlinks corpus-absent → synthetic test) and `--styles` emits 125 para + 96 char resolved styles (root-node bug fixed, non-docx output unchanged); Sheet.* + `definedname:` tagged nodes for XLSX; dead `__cell_count`/`__merged_count` arms deleted. |
+| 5a/5b | `XmlDocument` prolog preservation + `mark_dirty`/`to_bytes` re-serialization + escape helpers; `write_from_parts` honors `PartMutation::Remove`/`Add` + explicit-CT-Replace; rels append (TargetMode parsed+validated). |
+| 6a | DOCX writes real: styles land in styles.xml (python-docx sees them), pStyle placed in pPr, hyperlink rels appended, InsertPicture writes media+rel+CT+drawing. `docx_write_correctness` 7. |
+| 6b | XLSX structural engine rewritten to DOM edits: 12 structural ops verified observable via openpyxl (freeze `B3` pane-in-sheetView, CF formula-child, DV merged containers, protection, pageSetup+margins, col/row dims, cell styles with real xf/font/fill/numFmt, hyperlink rel TargetMode+escaping, definedName, table part+tableParts+CT, remove_table part-drop); 8-op cumulative coexistence; openpyxl re-save round-trip; zero-patch identity. `xlsx_write_correctness` 14. |
+| 6c | PPTX silent no-ops fixed: all 5 ops verified via python-pptx (slide text, EMU-correct shape props incl. rotation, notes with correct `notesSlideN` naming + slide-rel wiring + idempotent re-apply, table row/col targeting incl. row 1, picture with media+rel+CT); unresolvable slide/shape ids now Error (OOX-E-040/041) instead of silent success; reader gains p:pic images, table cell text, notes text. `pptx_write_correctness` 15. |
+| 7 | Capability matrix set to measured truth with `read_write` state added; both-direction guards `advertised_write_has_route` + `advertised_read_is_surfaced` + reverse-staleness guard; +54 diagnostic codes registered (172-code emitted-vs-registry test); CSV/TSV export gets budget envelope (`# budget: rows_total=N rows_emitted=M truncated=b`, cap 1000); MCP `detail` mapped (summary/ids/full) instead of discarded. |
+
+**Defects the new net found and that were fixed in-tree:** xlsx span-path ops (`set_cell_value`/
+`set_cell_rich`) never reached the dirty-only output step and `find_cell_value_node` ignored
+inlineStr (`<is><t>`) cells — both fixed in `e4a8f4c`, openpyxl-verified, zero-patch intact.
+
+**Known-broken ops explicitly registered as gaps (not silently green):** docx `delete` ×42
+(writer-defect: OOX-E-002 DeleteNode span resolution), docx `replace_text` ×1 toc-field-docx-001
+(field-code run writes text without `w:t` wrapper), `track_delete` ×6 (fixture already carries
+`w:del`), xlsx `remove_table` ×21 (no ListObject in corpus), pptx `set_table_cell_text` ×24 (deck
+has no table). Registry staleness fails in both directions.
+
+**Unchanged/deferred:** pptx `theme`/`slide_size` remain `none` (parsed, never surfaced); pptx
+`charts` is frame-surfacing only; `corpus/blobs/toc-field-docx-001.docx` dcterms fix is local-cache
+only (`corpus/blobs/` is gitignored).
+
+**Re-measured gates (2026-11-29, this tree):** workspace lib **2 393 pass / 0 fail / 2 ignored**
+(`--no-fail-fast`); adapters-ooxml all-targets **547/0** (real_corpus_apply 68, xlsx_write 14,
+pptx_write 15, docx_write 7, docx_read_surfacing 9, capability_guard 4, property 23, lib 390+);
+gp-core **680/0** (incl. diag_registry 3); stichos-mcp **93/0**; cli **121/0** (incl. csv_envelope 3);
+ooxfuzz **226/0**; pyoracle **61/0**; goldens `run_goldens.sh --check` **12/12** (5 goldens
+re-blessed for additive surfacing — diffs reviewed additive); `fmt --check` + `clippy --all-targets
+-D warnings` clean; `tools/check-deps.sh` 0 errors.
+
+**Gate posture:** G-A…G-F are now backed by the measurements above (each gate subclaim has a named
+test or probe in this section or §26.5 table). **G-G (track exit) is NOT met**: item 8 — push
+`main`, first-ever `parity.yml` run on a runner, and a final independent re-verification — requires
+the owner and has not happened. No historical ✅ in §§3–26 was altered or removed by this section.

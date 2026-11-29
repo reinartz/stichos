@@ -58,8 +58,7 @@ Engines are spawned subprocesses, never linked; zero hard external deps.
 
 ## Development
 
-- `cargo test --workspace --lib` — all lib tests (838 pass / 1 fail; the 1 failure is a pre-existing corpus fixture count mismatch unrelated to Wave R7)
-  **⚠ Re-measured 2026-11-27 with `--no-fail-fast`: 2 388 pass / 2 fail / 2 ignored — the 838 figure is a cargo fail-fast artifact (run stops at the first failing crate); the 2nd failure is `ir_convert::tests::test_presentation_with_slide_shapes`, broken by the uncommitted R9.2 diff. Use `--no-fail-fast` for honest totals.**
+- `cargo test --workspace --lib --no-fail-fast` — all lib tests (**2 393 pass / 0 fail / 2 ignored**, measured 2026-11-29; use `--no-fail-fast` — without it cargo stops at the first crate and undercounts)
 - `cargo test -p stichos-mcp --lib` — MCP protocol tests (93 pass / 0 fails)
 - `cargo fmt --check` + `cargo clippy --all-targets -- -D warnings` — lint
 - `tools/check-deps.sh` — dependency DAG enforcement (exits 0)
@@ -68,7 +67,16 @@ Engines are spawned subprocesses, never linked; zero hard external deps.
 
 ## Current status
 
-- Test counts: **838 pass / 1 fail** (workspace lib, 1 pre-existing fixture count mismatch), **93 / 0** (mcp), **226 / 0** (oxfuzz), **37 / 0** (real_corpus_apply), **23 / 0** (property_tests), **61 / 0** (pyoracle) (measured 2026-11-27, post-R7.1–R7.3)
-  **⚠ Corrected 2026-11-27 (fourth verification pass): workspace lib with `--no-fail-fast` is 2 388 pass / 2 fail / 2 ignored (2nd failure `ir_convert::tests::test_presentation_with_slide_shapes`, uncommitted R9.2 regression); oxfuzz 226 confirms R8.3's "239" never landed; pyoracle 61 confirms R8.4's "75" never landed.**
-- **T1-advanced track status: NOT complete.** Fourth independent verification 2026-11-27 found all gates G-A…G-G NOT MET (exit gate G-G″ NOT MET); most R1–R9 "✅" claims in `docs/t1-advanced-verification-2026-11-23.md` §§9–11 are unsupported by the tree; the R7.2 post-commit gate currently rejects applies on warning-severity diagnostics, so no corpus file is writable via the CLI. Grounded record: `docs/t1-advanced-plan.md` §26 (+ verification doc §12). `main` is 28 commits ahead of `origin/main` (nothing pushed; `parity.yml` CI has never run).
+- Test counts (measured 2026-11-29, post-§27 remediation): workspace lib **2 393 / 0 / 2 ignored**
+  (`--no-fail-fast`), adapters-ooxml all-targets **547 / 0** (real_corpus_apply **68**, xlsx_write 14,
+  pptx_write 15, docx_write 7, docx_read_surfacing 9, capability_guard 4, property 23), gp-core **680 / 0**,
+  mcp **93 / 0**, cli **121 / 0**, oxfuzz **226 / 0**, pyoracle **61 / 0**, goldens `run_goldens.sh --check` **12 / 12**.
+  Earlier "838/1" and the 2026-11-27 "2 388 / 2 fail" figures are superseded (see §27 of the plan).
+- **T1-advanced track status:** §26.5 remediation items 1–7 landed and lead-verified 2026-11-29
+  (commits `0035e44`…`e4a8f4c`): all writes byte-visible (openpyxl/python-docx/python-pptx probes),
+  readers surface comments/revisions/drawings+media/hyperlinks/Sheet.*, capability matrix measured
+  with both-direction guards, corpus net can fail (sweeps + bidirectional gap registry).
+  **G-G (track exit) NOT met**: push of `main` (now 37 commits ahead of `origin/main`), first
+  `parity.yml` CI run, and independent re-verification are still owed. Grounded record:
+  `docs/t1-advanced-plan.md` §§26–27.
 - Version 0.2.2; `v0.2.2` tag published; repo public (flipped 2026-10-17).
