@@ -67,17 +67,22 @@ Engines are spawned subprocesses, never linked; zero hard external deps.
 
 ## Current status
 
-- Test counts (measured 2026-11-29, post-§27 remediation): workspace lib **2 393 / 0 / 2 ignored**
-  (`--no-fail-fast`), adapters-ooxml all-targets **547 / 0** (real_corpus_apply **68**, xlsx_write 14,
-  pptx_write 15, docx_write 7, docx_read_surfacing 9, capability_guard 4, property 23), gp-core **680 / 0**,
-  mcp **93 / 0**, cli **121 / 0**, oxfuzz **226 / 0**, pyoracle **61 / 0**, goldens `run_goldens.sh --check` **12 / 12**.
-  Earlier "838/1" and the 2026-11-27 "2 388 / 2 fail" figures are superseded (see §27 of the plan).
+- Test counts (measured 2026-11-29, post-§28): workspace lib **2 393 / 0 / 2 ignored** and
+  workspace all-targets **2 700 / 0 / 4 ignored** (use `--no-fail-fast` — without it cargo stops
+  at the first crate and undercounts), adapters-ooxml all-targets **547 / 0** (real_corpus_apply
+  **68**, lib 390, property 23, pptx_write 15, xlsx_write 14, docx_read_surfacing 9,
+  lossless_suite 17, docx_write 7, capability_guard 4), gp-core **680 / 0** all-targets
+  (lib 677 + diag_registry 3), mcp **93 / 0**, cli **122 / 0** (package `stichos` is bin-only —
+  its suite is invisible to `--lib` runs), oxfuzz **226 / 0**, pyoracle **61 / 0**, goldens
+  `run_goldens.sh --check` **12 / 12**.
+  Earlier "838/1" and the 2026-11-27 "2 388 / 2 fail" figures are superseded (see §§27–28).
 - **T1-advanced track status:** §26.5 remediation items 1–7 landed and lead-verified 2026-11-29
   (commits `0035e44`…`e4a8f4c`): all writes byte-visible (openpyxl/python-docx/python-pptx probes),
   readers surface comments/revisions/drawings+media/hyperlinks/Sheet.*, capability matrix measured
   with both-direction guards, corpus net can fail (sweeps + bidirectional gap registry).
-  **Track-exit mechanics done 2026-11-29**: the 37-commit batch landed on `main` via PR #19
-  (rebase) plus CI follow-ups #20/#21, and `parity.yml` ran green on a runner (run 46251927240).
-  Independent re-verification is still owed before G-G can be claimed met. Grounded record:
-  `docs/t1-advanced-plan.md` §§26–27.1.
+  **G-G (track exit) MET 2026-11-29**: the 37-commit batch landed on `main` via PR #19
+  (rebase) plus follow-ups #20–#23, `parity.yml` ran green on a runner (46251927240;
+  confirmation 46290640106), and the final independent re-verification (audit subagent +
+  lead runtime probes, plan §28) found and fixed two real defects (cli fidelity-budget
+  formula; golden bless leak). Grounded record: `docs/t1-advanced-plan.md` §§26–28.
 - Version 0.2.2; `v0.2.2` tag published; repo public (flipped 2026-10-17).

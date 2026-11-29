@@ -1953,3 +1953,48 @@ Landing the §26.5 batch surfaced three first-CI-run defect classes, each fixed 
 `enforce_admins`), so every landing goes through a PR. `parity.yml` dispatched on `main`:
 **run 46251927240 = success** (first green). G-G additionally requires the final independent
 re-verification pass, which is not part of this record.
+
+## 28. G-G final independent re-verification (2026-11-29)
+
+**Method.** One independent audit subagent measured 11 claims (C1–C11) from scratch on
+`main` @ `d780430`, trusting no doc claim: workspace/ crate test sums, fmt/clippy/
+check-deps/deny, pyoracle, goldens (+ placeholder/leak grep), three end-to-end
+byte-visibility round-trips on /tmp copies (openpyxl freeze B3 + per-part sha zip diff;
+python-pptx notes text + added notesSlide parts; python-docx replace_text + raw XML),
+gap-registry sabotage (must fail, then revert), capability-matrix route/surfacing spot
+checks (3 ReadWrite both-direction, 1 None), gh CI state, corpus==manifest set equality.
+Every audit finding was then re-measured by the lead with independent probes.
+
+**Audit result: 9 claims PASS; 2 real defects; 3 count-wording clarifications.**
+
+1. **Fidelity-budget confidence formula (real regression, introduced inside the batch
+   at `352719c`):** `confidence = total_features / clamp(total, 0, 1)` gave 0.0 for an
+   empty document and clamped garbage for everything else; the cli *bin* suite
+   (`stichos` package has no lib target — `--lib` metrics never saw it) failed
+   `test_build_fidelity_budget` deterministically. Fixed in PR #23: confidence =
+   1 − dropped/total (1.0 when nothing dropped). Lead-verified: cli bin **122/0**.
+2. **Golden bless leak:** `pptx_charts.json` kept an unmasked `/localdata/...` path (a
+   pre-commit `git checkout --` in the masking-fix session silently reverted its
+   re-bless); and 9 goldens had *blessed* the broken confidence values (0.0 for
+   xlsx/pptx-shaped IRs). Re-blessed; diff across the 12 goldens is exactly 9
+   confidence lines (0.0→1.0) + 1 path-mask line. `--check` **12/12**, zero absolute
+   paths committed. CI portability was never at risk (masking applies both sides).
+3. Wording fixes: gp-core "680" = lib 677 + diag_registry integration 3 (all-targets);
+   adapters-ooxml 547 includes lossless_suite 17; "cli 121/0" was the bin suite and the
+   package has no lib target. Bonus fix: `stichos-lint` perf doctest referenced crate
+   `lint` (E0433, never compiled under `--lib` metrics) → `stichos_lint`.
+
+**Lead re-verification probes (all run personally, 2026-11-29):** cli bin 122/0;
+gp-core all-targets 680/0 (677+3); mcp 93/0; workspace all-targets **2 700 / 0 / 4
+ignored**; workspace lib **2 393 / 0 / 2**; freeze→`B3` via openpyxl with only
+`xl/worksheets/sheet1.xml` changed; notes→`LEAD-VERIFIED-9` via python-pptx with
+`notesSlide1.xml(+rels)` added; replace_text→`LEAD-REPLACED-31` via python-docx and raw
+`document.xml` (old string absent from both); registry sabotage caught by
+`gap_registry_is_consistent` + `sweep_docx_delete`, clean revert, 68/0 after; corpus ==
+manifest set 169/169 with 41 docx; PRs #19–#23 checks all green; parity green run
+46251927240 @ `7172fc5`, confirmation run 46290640106 @ `e1ea56c` (PR #23 fix tip).
+
+**G-G is MET.** Track-exit clauses: `main` updated (rebases of #19–#23); `parity.yml`
+observed green on a runner (twice: pre- and post-fix tips); final independent
+re-verification done via the audit above, with its two real findings fixed and
+lead-verified. No historical ✅ in §§3–27 was altered.
