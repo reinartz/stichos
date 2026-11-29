@@ -1444,7 +1444,7 @@
     "spreadsheet": 1
   },
   "fidelity_budget": {
-    "confidence": 0.0,
+    "confidence": 1.0,
     "dropped_features": [],
     "has_potentially_unsafe": false,
     "part_warnings": [],

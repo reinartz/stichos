@@ -15,7 +15,7 @@
 //!
 //! Library:
 //! ```no_run
-//! # use lint::perf::{measure_edit_render_loop, FixtureRef};
+//! # use stichos_lint::perf::{measure_edit_render_loop, FixtureRef};
 //! // let fixtures = vec![/* ... */];
 //! // let result = measure_edit_render_loop(&fixtures, &engine, &executor).await?;
 //! ```
