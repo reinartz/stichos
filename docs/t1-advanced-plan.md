@@ -1910,3 +1910,46 @@ re-blessed for additive surfacing — diffs reviewed additive); `fmt --check` + 
 test or probe in this section or §26.5 table). **G-G (track exit) is NOT met**: item 8 — push
 `main`, first-ever `parity.yml` run on a runner, and a final independent re-verification — requires
 the owner and has not happened. No historical ✅ in §§3–26 was altered or removed by this section.
+
+## 27.1 Track-exit mechanics — first CI run, failures found, fixes (2026-11-29)
+
+Landing the §26.5 batch surfaced three first-CI-run defect classes, each fixed and re-verified:
+
+1. **Gate reds on the PR (runs 46238734740/-23/-36), fixed in `e8642d0`:**
+   - p5_15_verify: SPDX header missing on `crates/gp-core/src/capability.rs` and
+     `harness/pyoracle/cross_check.py` (190/191 + 31/32 → 10 passed / 0 failed).
+   - cargo-deny: new upstream advisories RUSTSEC-2026-0543 (chrono, unmaintained, all
+     versions), -0545 (zip WinZip-AES HMAC) and -0548 (zip `ZipStreamReader` name
+     mismatch). Triaged as exceptions in `deny.toml` with the house rationale: the AES and
+     stream-reader code paths are never called (grep 2026-11-29 crates/*/src: 0 calls);
+     chrono has no fixed release; the zip 9.x migration was already tracked in the
+     existing exception comment. `cargo deny check`: advisories/bans/licenses/sources ok.
+   - `capability_guard::advertised_read_is_surfaced` read
+     `corpus/blobs/toc-field-docx-001.docx` — an **off-manifest** blob present only in the
+     local cache (corpus/blobs is gitignored; CI regenerates from `corpus/manifests`, which
+     has no such file). The local blob set is now provably == manifest set (169/169).
+     The `docx.complex_fields` read probe builds a synthetic fldChar package instead
+     (no generated docx carries fldChar — scanned all 41); gap-registry rows referencing
+     the off-manifest file were dropped (the plural `toc-fields-*` files carry no field
+     codes, so the old `replace_text` row was REGISTRY-STALE); corpus-dependent probes and
+     tests now skip cleanly when blobs are absent; docx-count baseline 42 → 41 = manifest.
+2. **docker-profile 403s (run 46244632336):** pandoc/typst were fetched via
+   `api.github.com/repos/.../releases/assets/<id>`, which hits unauthenticated GitHub API
+   rate limits on runners. `384f819` switched to canonical `releases/download` URLs; both
+   byte-match the pinned `PANDOC_SHA256`/`TYPST_SHA256` (verified by local download).
+3. **parity.yml on `main` — two environment defects (runs 46247503200, 46249632682):**
+   - the job never installed `xmllint` (all phase gates do), so OPC validation emitted
+     `OOX-E-021` Error on every part and zero-patch apply was rejected → PR #20 adds
+     `libxml2-utils`.
+   - goldens `--check` compared raw inspect output: the top-level absolute `path` and the
+     path-length-derived `tokens_est` made 12/12 goldens drift on any other checkout path
+     → PR #21 masks exactly those two fields (top-level `path` → `@@ABS_PATH@@`,
+     `tokens_est` → 0) in both check and bless, and re-blessed; verified by blessing
+     locally and checking against a runner-shaped path (12/12 match). All other golden
+     fields, incl. `elements_count`, still gate.
+
+**Mechanics status:** PR #19 (37 commits + `e8642d0` + `384f819`) rebased onto `main`; PRs
+#20/#21 followed (`a31f025`, `adc0b98`+`7172fc5`); `main` is protected (required checks +
+`enforce_admins`), so every landing goes through a PR. `parity.yml` dispatched on `main`:
+**run 46251927240 = success** (first green). G-G additionally requires the final independent
+re-verification pass, which is not part of this record.
