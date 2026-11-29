@@ -419,9 +419,8 @@ fn build_fidelity_budget(ir: &IRDocument) -> serde_json::Value {
 
     let total_features = paragraphs + tables + drawings + lists + cells + merged;
     let total = std::cmp::max(1, total_features);
-    let confidence = (total_features as f32) / (total as f32).clamp(0.0, 1.0);
 
-    let mut budget = FidelityBudget::new().with_confidence(confidence);
+    let mut budget = FidelityBudget::new();
 
     // Add warnings for features that may need attention
     if drawings > 50 {
@@ -430,6 +429,12 @@ fn build_fidelity_budget(ir: &IRDocument) -> serde_json::Value {
     if paragraphs > 500 {
         budget = budget.drop_feature("large_document", "very high paragraph count", paragraphs);
     }
+
+    // Confidence is the share of counted features that survive the budget
+    // policy: 1.0 when nothing is dropped, lower as drops grow.
+    let dropped: usize = budget.dropped_features.iter().map(|d| d.count).sum();
+    let confidence = 1.0 - (dropped as f32) / (total as f32);
+    let budget = budget.with_confidence(confidence);
 
     serde_json::to_value(&budget).unwrap_or_default()
 }
