@@ -103,14 +103,16 @@ RUN set -eux; \
 # ── pandoc 3.7.0.2 ──────────────────────────────────────────────────────────
 # The public releases/download/ URL 504s for this asset (observed 2026-11-08);
 # the REST asset endpoint mints a fresh redirect and serves the same bytes, so
-# it is used here. Asset 259081863 is pandoc-3.7.0.2-linux-amd64.tar.gz, and
+# it is used here. Canonical release/download URLs (not api.github.com asset
+# IDs, which hit unauthenticated API rate limits). Asset 259081863 is
+# pandoc-3.7.0.2-linux-amd64.tar.gz, and
 # the SHA256 pins the bytes (the tarball's binary is statically linked).
 ARG PANDOC_SHA256=8f8f67fdd540b6519326b0ac49d5c55c5d5d15e43920e80a086e02c8aff83268
 RUN set -eux; \
     curl -fL --retry 8 --retry-all-errors --retry-delay 15 --retry-max-time 300 \
         -H 'Accept: application/octet-stream' \
         -o /tmp/pandoc.tar.gz \
-        "https://api.github.com/repos/jgm/pandoc/releases/assets/259081863"; \
+        "https://github.com/jgm/pandoc/releases/download/3.7.0.2/pandoc-3.7.0.2-linux-amd64.tar.gz"; \
     echo "${PANDOC_SHA256}  /tmp/pandoc.tar.gz" | sha256sum -c -; \
     tar xzf /tmp/pandoc.tar.gz -C /tmp; \
     cp /tmp/pandoc-3.7.0.2/bin/pandoc /usr/local/bin/; \
@@ -124,7 +126,7 @@ RUN set -eux; \
     curl -fL --retry 8 --retry-all-errors --retry-delay 15 --retry-max-time 300 \
         -H 'Accept: application/octet-stream' \
         -o /tmp/typst.tar.xz \
-        "https://api.github.com/repos/typst/typst/releases/assets/235463347"; \
+        "https://github.com/typst/typst/releases/download/v0.13.1/typst-x86_64-unknown-linux-musl.tar.xz"; \
     echo "${TYPST_SHA256}  /tmp/typst.tar.xz" | sha256sum -c -; \
     tar -xJf /tmp/typst.tar.xz -C /tmp; \
     cp /tmp/typst-x86_64-unknown-linux-musl/typst /usr/local/bin/; \
