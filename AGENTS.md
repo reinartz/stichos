@@ -76,7 +76,8 @@ Engines are spawned subprocesses, never linked; zero hard external deps.
   (commits `0035e44`…`e4a8f4c`): all writes byte-visible (openpyxl/python-docx/python-pptx probes),
   readers surface comments/revisions/drawings+media/hyperlinks/Sheet.*, capability matrix measured
   with both-direction guards, corpus net can fail (sweeps + bidirectional gap registry).
-  **G-G (track exit) NOT met**: push of `main` (now 37 commits ahead of `origin/main`), first
-  `parity.yml` CI run, and independent re-verification are still owed. Grounded record:
-  `docs/t1-advanced-plan.md` §§26–27.
+  **Track-exit mechanics done 2026-11-29**: the 37-commit batch landed on `main` via PR #19
+  (rebase) plus CI follow-ups #20/#21, and `parity.yml` ran green on a runner (run 46251927240).
+  Independent re-verification is still owed before G-G can be claimed met. Grounded record:
+  `docs/t1-advanced-plan.md` §§26–27.1.
 - Version 0.2.2; `v0.2.2` tag published; repo public (flipped 2026-10-17).
