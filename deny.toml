@@ -35,6 +35,20 @@ ignore = [
     # read (adapters-odf/ooxml) and .extract() is never called (grep 2026-11-08
     # crates/: 0 calls). No 2.x patch; the 9.x upgrade is tracked above.
     "RUSTSEC-2026-0429",
+    # zip WinZip-AES entries accepted without HMAC check when data ends early
+    # (RUSTSEC-2026-0545). Ours: AE-1/AE-2 paths are unreachable — no password
+    # reader/writer API is ever called (grep 2026-11-29 crates/*/src: 0 calls to
+    # set_reader_password/Aes*). Fix requires the 9.x migration tracked above.
+    "RUSTSEC-2026-0545",
+    # ZipStreamReader extracts entries under local-header names differing from
+    # the central directory (RUSTSEC-2026-0548). Ours: ZipStreamReader is never
+    # used (grep 2026-11-29 crates/*/src: 0 references); we read whole archives
+    # via ZipArchive. Fix requires the 9.x migration tracked above.
+    "RUSTSEC-2026-0548",
+    # chrono unmaintained (RUSTSEC-2026-0543, all versions). Ours: chrono is a
+    # direct gp-core dep (timestamps in journal/signature paths). No fixed
+    # release exists; migration to time/jiff is a standalone follow-up decision.
+    "RUSTSEC-2026-0543",
     # RSA signing (PDF sign/verify) is local-only, never network-facing. The
     # advisory itself notes local use on a non-compromised machine is fine; no
     # safe upgrade exists (rsa 0.9.10 is latest stable; 0.10 is still RC).
