@@ -94,7 +94,7 @@
     "unknown_parts": []
   },
   "ir_version": "1.1.0",
-  "path": "/localdata/workspace/stichos/corpus/blobs/conditional-formatting-xlsx-001.xlsx",
+  "path": "@@ABS_PATH@@",
   "rendered_by": "stichos/0.2.2",
   "structure": {
     "sheet_count": 1

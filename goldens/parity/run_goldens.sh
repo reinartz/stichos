@@ -56,7 +56,7 @@ mkdir -p "${GOLDEN_DIR}"
 # form. Nested "path" entries (package-internal, deeper indent) stay verbatim.
 normalize_golden() {
     sed -E \
-        -e 's|^  "path": "/[^"]*"$|  "path": "@@ABS_PATH@@"|' \
+        -e 's|^  "path": "/[^"]*"(,?)$|  "path": "@@ABS_PATH@@"\1|' \
         -e 's|^    "tokens_est": [0-9]+$|    "tokens_est": 0|' \
         "$1"
 }
