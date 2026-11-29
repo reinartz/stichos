@@ -51,7 +51,7 @@
     "unknown_parts": []
   },
   "ir_version": "1.1.0",
-  "path": "/localdata/workspace/stichos/corpus/blobs/custom-styles-docx-001.docx",
+  "path": "@@ABS_PATH@@",
   "rendered_by": "stichos/0.2.2",
   "structure": {
     "sections": 1

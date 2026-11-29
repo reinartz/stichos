@@ -71,7 +71,7 @@
     "image_count": 1,
     "total_data_bytes": 90223
   },
-  "path": "/localdata/workspace/stichos/corpus/blobs/image-textwrap-docx-001.docx",
+  "path": "@@ABS_PATH@@",
   "rendered_by": "stichos/0.2.2",
   "structure": {
     "sections": 1
