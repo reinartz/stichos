@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT OR Apache-2.0
 """cross_check -- compare stichos IR output vs Python library values for corpus files."""
