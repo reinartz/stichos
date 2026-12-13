@@ -674,24 +674,31 @@ pub fn update_annotation_contents(object_id: PdfObjNum, contents: String) -> Pdf
     }
 }
 
-/// Create a mutation to set an AcroForm field value.
+/// Create a mutation that fills an existing AcroForm field in place (W7).
 ///
-/// The form field PDF object will have:
-/// ```text
-/// /V (value)
-/// /T (field name)
-/// /FT (field type: /Tx, /Ch, /Btn, /Sig)
-/// ```
-pub fn set_form_field_value(object_id: PdfObjNum, value: String, field_type: &str) -> PdfMutation {
-    let mut dict = BTreeMap::new();
+/// Produces a `Replace` mutation for `object_id`: the field's ORIGINAL lopdf
+/// dict is cloned, the stale `/AP` appearance stream reference is dropped (a
+/// viewer would otherwise render the OLD value — the caller must record the
+/// PDF-W-008 appearance warning), and `/V` is set to the new value as a
+/// literal string.  Never an `Add` of a detached object: the field keeps its
+/// object number, its /AcroForm linkage and every other dict key (/T, /FT,
+/// /Rect, /DA, ...).
+///
+/// `original_dict` must be the field dict as converted from the parsed source
+/// (see `form_fill::fill_route`, which builds it via
+/// `annot_write::pdf_object_to_lopdf`).
+pub fn set_form_field_value(
+    object_id: PdfObjNum,
+    original_dict: &BTreeVec,
+    value: &str,
+) -> PdfMutation {
+    let mut dict = original_dict.clone();
+    dict.remove(b"AP".as_slice());
     dict.insert(
         b"V".to_vec(),
-        Object::String(value.into_bytes(), lopdf::StringFormat::Literal),
+        Object::String(value.as_bytes().to_vec(), lopdf::StringFormat::Literal),
     );
-    if !field_type.is_empty() {
-        dict.insert(b"FT".to_vec(), Object::Name(field_type.as_bytes().to_vec()));
-    }
-    PdfMutation::Add {
+    PdfMutation::Replace {
         object_id,
         dict,
         data: None,
@@ -826,7 +833,19 @@ fn build_incremental(
     max_obj_num: u32,
 ) -> std::io::Result<Vec<u8>> {
     let source_len = source_bytes.len() as u64;
-    let original_offsets = find_original_object_offsets(source_bytes);
+    let mut original_offsets = find_original_object_offsets(source_bytes);
+    // The source xref table is authoritative for every live object: the
+    // byte-scan fallback's 100-byte window misses headers of objects with
+    // large payloads (streams), and a missed object would be marked FREE in
+    // the new xref even though it is still referenced.  Normal entries win
+    // over byte-scan guesses.
+    for obj_num in 1..=doc.reference_table.max_id() {
+        if let Some(lopdf::xref::XrefEntry::Normal { offset, .. }) =
+            doc.reference_table.get(obj_num)
+        {
+            original_offsets.insert(obj_num, *offset as u64);
+        }
+    }
 
     // Get original root object id.
     let original_root_id = doc
@@ -884,8 +903,10 @@ fn build_incremental(
         build_xref_entries(&original_offsets, &new_obj_offsets, delete_set, max_obj_num);
     write_xref_section(&mut buf, &xref_entries, max_obj_num, original_root_id);
 
-    // Append startxref + %%EOF.
-    writeln!(buf, "\nstartxref\n{}\n%%EOF", xref_start).unwrap();
+    // Append startxref + %%EOF.  startxref is an ABSOLUTE file offset: the
+    // xref section lives at `source_len + xref_start` in the appended
+    // output, not at the chunk-relative `xref_start`.
+    writeln!(buf, "\nstartxref\n{}\n%%EOF", source_len + xref_start).unwrap();
 
     Ok(buf)
 }
@@ -895,6 +916,13 @@ fn build_incremental(
 // ---------------------------------------------------------------------------
 
 /// Scan source bytes to find byte offsets of indirect objects.
+///
+/// Best-effort fallback: the 100-byte backward window from `endobj` misses
+/// headers of objects whose payload exceeds the window (e.g. large streams).
+/// Callers must therefore merge in the source xref table's offsets, which are
+/// authoritative for every live object (see `build_incremental`). When the
+/// window holds no `N M obj` header the scan must still advance past
+/// `endobj` — failing to do so spins forever on the same position.
 fn find_original_object_offsets(data: &[u8]) -> HashMap<u32, u64> {
     let mut offsets = HashMap::new();
     let mut pos = 0;
@@ -934,9 +962,11 @@ fn find_original_object_offsets(data: &[u8]) -> HashMap<u32, u64> {
                             }
                         }
                     }
-                    pos = abs_end + 1;
                     break;
                 }
+                // Advance past `endobj` even when the window held no header —
+                // otherwise the scan loops on the same position forever.
+                pos = abs_end + 1;
                 continue;
             }
             pos = abs_end + 1;
@@ -1014,10 +1044,15 @@ fn write_xref_section(buf: &mut Vec<u8>, entries: &[XrefEntry], max_obj_num: u32
                 byte_offset,
                 generation,
             } => {
-                writeln!(buf, "{:010} {:05} n", byte_offset, generation).unwrap();
+                // ISO 32000-1 §7.5.4: every entry is exactly 20 bytes ending
+                // in a 2-byte EOL form ("n \n" here).  19-byte entries are
+                // unreadable by strict 20-byte-stride consumers (including
+                // this workspace's own parser), which would silently fall
+                // back to the stale original xref.
+                writeln!(buf, "{:010} {:05} n ", byte_offset, generation).unwrap();
             }
             XrefEntry::Free { generation } => {
-                writeln!(buf, "{:010} {:05} f", 0, generation).unwrap();
+                writeln!(buf, "{:010} {:05} f ", 0, generation).unwrap();
             }
         }
     }
@@ -1041,7 +1076,13 @@ fn render_pdf_object(obj_id: PdfObjNum, dict: &BTreeVec, data: Option<&[u8]>) ->
     write_pdf_dict(&mut buf, dict);
 
     if let Some(stream_data) = data {
-        buf.extend(b"stream\n");
+        // The `stream` keyword must be preceded by an end-of-line marker:
+        // parsers (including this workspace's `find_stream_kw`, and strict
+        // readers generally) only recognise it after whitespace/EOL, and
+        // `>>stream` glued together silently downgrades the object to a
+        // bare dictionary.  The EOL is not part of the stream data, so
+        // /Length accounting is unaffected.
+        buf.extend(b"\nstream\n");
         buf.extend(stream_data);
         if !stream_data.is_empty() && !stream_data.ends_with(b"\n") {
             buf.push(b'\n');
@@ -1092,7 +1133,13 @@ fn write_pdf_object(buf: &mut Vec<u8>, obj: &Object) {
             write!(buf, "{}", i).unwrap();
         }
         Object::Real(r) => {
-            write!(buf, "{}", r).unwrap();
+            // ISO 32000-1 §7.3.3: a real number carries a decimal point —
+            // a bare "720" would lex as an integer.
+            let s = format!("{}", r);
+            buf.extend_from_slice(s.as_bytes());
+            if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+                buf.extend_from_slice(b".0");
+            }
         }
         Object::Name(n) => {
             buf.push(b'/');
@@ -1134,7 +1181,13 @@ fn write_pdf_object(buf: &mut Vec<u8>, obj: &Object) {
         }
         Object::Array(arr) => {
             buf.push(b'[');
-            for item in arr {
+            // Elements must be whitespace-separated: concatenating them
+            // (`[0720612792]`) lexes as a single integer and destroys
+            // /Rect, /MediaBox, /Color and every other array value.
+            for (i, item) in arr.iter().enumerate() {
+                if i > 0 {
+                    buf.push(b' ');
+                }
                 write_pdf_object(buf, item);
             }
             buf.push(b']');
@@ -1922,22 +1975,75 @@ mod tests {
         );
     }
 
+    /// Minimal PDF whose object 5 is a real AcroForm text field:
+    /// `<< /FT /Tx /T (Name) /V () /AP 4 0 R >>`, wired via /AcroForm (obj 6).
+    fn make_pdf_with_form_field() -> Vec<u8> {
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+        let mut offsets = [0u32; 7];
+        let objects: [&[u8]; 6] = [
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R /AcroForm 6 0 R >>\nendobj\n",
+            b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+              /Resources << >> /Contents 4 0 R >>\nendobj\n",
+            b"4 0 obj\n<< /Length 0 >>\nstream\nendstream\nendobj\n",
+            b"5 0 obj\n<< /FT /Tx /T (Name) /V () /AP 4 0 R >>\nendobj\n",
+            b"6 0 obj\n<< /Fields [5 0 R] >>\nendobj\n",
+        ];
+        for (idx, obj) in objects.iter().enumerate() {
+            offsets[idx + 1] = pdf.len() as u32;
+            pdf.extend_from_slice(obj);
+        }
+        let xref_off = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 7\n");
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        for off in offsets.iter().skip(1) {
+            let entry = format!("{:010} 00000 n \n", off);
+            pdf.extend_from_slice(entry.as_bytes());
+        }
+        pdf.extend_from_slice(b"trailer\n<< /Size 7 /Root 1 0 R >>\n");
+        pdf.extend_from_slice(format!("startxref\n{}\n%%EOF\n", xref_off).as_bytes());
+        pdf
+    }
+
     #[test]
     fn test_set_form_field_e2e() {
-        let pdf = make_minimal_pdf();
+        let pdf = make_pdf_with_form_field();
         let writer = IncrementalWriter::new(&pdf);
 
-        let mutation = set_form_field_value((5, 0), "Hello World".to_string(), "Tx");
+        // The field dict exactly as it appears in the source object 5
+        // (`<< /FT /Tx /T (Name) /V () /AP 4 0 R >>`), in mutation form.
+        let mut original_dict = BTreeMap::new();
+        original_dict.insert(b"FT".to_vec(), Object::Name(b"Tx".to_vec()));
+        original_dict.insert(
+            b"T".to_vec(),
+            Object::String(b"Name".to_vec(), lopdf::StringFormat::Literal),
+        );
+        original_dict.insert(
+            b"V".to_vec(),
+            Object::String(b"".to_vec(), lopdf::StringFormat::Literal),
+        );
+        original_dict.insert(b"AP".to_vec(), Object::Reference((4, 0)));
+
+        let mutation = set_form_field_value((5, 0), &original_dict, "Hello World");
 
         match &mutation {
-            PdfMutation::Add { dict, .. } => {
+            PdfMutation::Replace {
+                object_id,
+                dict,
+                data,
+            } => {
+                assert_eq!(*object_id, (5, 0));
+                assert!(data.is_none());
                 assert!(dict.contains_key(&b"V".to_vec()), "field should have value");
                 assert!(
-                    dict.contains_key(&b"FT".to_vec()),
-                    "field should have field type"
+                    !dict.contains_key(&b"AP".to_vec()),
+                    "stale /AP must be dropped"
                 );
+                assert!(dict.contains_key(&b"FT".to_vec()), "field type preserved");
+                assert!(dict.contains_key(&b"T".to_vec()), "field name preserved");
             }
-            _ => panic!("expected Add mutation"),
+            _ => panic!("expected Replace mutation"),
         }
 
         let mutations = PdfMutationSet {
@@ -1946,11 +2052,18 @@ mod tests {
         let result = writer.write(&mutations).expect("write");
         assert_eq!(&result.bytes[..pdf.len()], pdf.as_slice());
 
-        let doc_data = crate::parser::parse_pdf_data(&result.bytes).expect("parse output PDF");
-        assert!(
-            doc_data.objects.contains_key(&5),
-            "form field object 5 should exist"
-        );
+        let out = lopdf::Document::load_mem(&result.bytes).expect("parse output PDF");
+        let field = match out.get_object((5, 0)).expect("obj 5") {
+            lopdf::Object::Dictionary(d) => d.clone(),
+            other => panic!("expected dict, got {other:?}"),
+        };
+        match field.get(b"V").expect("/V present") {
+            lopdf::Object::String(s, _) => assert_eq!(s, b"Hello World"),
+            other => panic!("expected /V string, got {other:?}"),
+        }
+        assert!(!field.has(b"AP"), "/AP removed");
+        assert!(field.has(b"FT"), "/FT preserved");
+        assert!(field.has(b"T"), "/T preserved");
     }
 
     #[test]

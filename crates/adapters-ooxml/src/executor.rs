@@ -22,9 +22,78 @@ use gp_core::store::ContentStore;
 use gp_core::traits::PatchExecutor;
 use std::io::Read;
 
-use crate::commit::{CommitContext, FormatType as CommitFormatType, RevisionMeta};
-use crate::opc::parse_opc;
+use crate::commit::{CommitContext, CommitResult, FormatType as CommitFormatType, RevisionMeta};
+use crate::opc::{parse_opc, OpcPackage};
 use crate::opc_validate;
+use crate::xml_patch::apply_xml_patch_ops;
+
+// ---------------------------------------------------------------------------
+// W8: raw-XML escape hatch pre-pass
+// ---------------------------------------------------------------------------
+
+/// What the [`apply_xml_patch_ops`] pre-pass touched, for post-commit
+/// accounting (byte-diff folding + changed-element ids + revision warning).
+struct XmlPatchInfo {
+    /// Normalized target part URIs (deduplicated, leading `/` stripped).
+    targets: Vec<String>,
+    /// `ElementId::derive("xml_patch", ...)` ids — one per op, mirroring
+    /// [`gp_core::patch::apply_op`]'s IR-level marker.
+    element_ids: Vec<String>,
+}
+
+/// Fold xml_patch target parts into a commit result's byte-diff report.
+///
+/// The commit ran against the PATCHED package, so its before-hashes for the
+/// pre-pass targets are the patched bytes (making those parts look
+/// unchanged).  This recomputes each target's before side against the
+/// ORIGINAL package and re-derives `changed` / `changed_parts` /
+/// `unchanged_parts` — an identity patch (byte-identical output) honestly
+/// reports `changed: false`.
+fn fold_xml_patch_diffs(result: &mut CommitResult, original: &OpcPackage, info: &XmlPatchInfo) {
+    for uri in &info.targets {
+        let Some(orig_part) = original.parts.iter().find(|p| &p.uri == uri) else {
+            // Cannot happen: the pre-pass refuses unknown parts (OOX-E-075).
+            continue;
+        };
+        let before_hash = CommitContext::sha256(&orig_part.data);
+        let before_size = orig_part.data.len();
+        let Some(diff) = result.byte_diffs.iter_mut().find(|d| &d.part_uri == uri) else {
+            continue;
+        };
+        diff.before_hash = Some(before_hash.clone());
+        diff.before_size = before_size;
+        diff.size_diff = diff.after_size as i64 - before_size as i64;
+        let changed = diff.after_hash.as_deref() != Some(before_hash.as_str());
+        diff.changed = changed;
+        if changed {
+            if !result.changed_parts.contains(uri) {
+                result.changed_parts.push(uri.clone());
+            }
+            result.unchanged_parts.retain(|u| u != uri);
+        }
+    }
+}
+
+/// Build a refused (not-accepted) execute result — the shape every
+/// early-return failure path in this module uses.
+fn refusal(format: &str, diagnostics: Vec<Diagnostic>) -> ExecuteResult {
+    ExecuteResult {
+        output: Vec::new(),
+        accepted: false,
+        diagnostics,
+        changed_parts: Vec::new(),
+        unchanged_parts: Vec::new(),
+        changed_element_ids: Vec::new(),
+        stale_cached_values: Vec::new(),
+        byte_diffs: Vec::new(),
+        format: format.to_string(),
+        journal_id: None,
+        ir_diff: None,
+        invalidated_signatures: Vec::new(),
+        tainted_parts: Vec::new(),
+        policy_violations: Vec::new(),
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Schema validation post-commit (P2-31: LIN-04)
@@ -272,6 +341,58 @@ impl OoxmlExecutor {
         }
     }
 
+    /// W8 pre-pass: apply every `PatchOp::XmlPatch` in `ops` to the parsed
+    /// package as ONE atomic batch BEFORE the format writers run.
+    ///
+    /// `Ok(None)` — no XmlPatch ops (the caller keeps using `package`).
+    /// `Ok(Some((patched, info)))` — the batch applied; the commit must run
+    /// against `patched` and fold `info` back into the result afterwards.
+    /// `Err(diags)` — an op was refused (registered codes OOX-E-075…079 or
+    /// the parser's own); the caller refuses the whole execute.
+    fn xml_patch_prepass(
+        &self,
+        package: &OpcPackage,
+        ops: &[PatchOp],
+    ) -> Result<Option<(OpcPackage, XmlPatchInfo)>, Vec<Diagnostic>> {
+        let patched = match apply_xml_patch_ops(package, ops, self.base.config().policy.as_ref()) {
+            Ok(Some(p)) => p,
+            Ok(None) => return Ok(None),
+            Err(diags) => return Err(diags),
+        };
+        let mut targets: Vec<String> = Vec::new();
+        let mut element_ids: Vec<String> = Vec::new();
+        for op in ops {
+            if let PatchOp::XmlPatch {
+                part,
+                xpath,
+                action,
+                ..
+            } = op
+            {
+                let normalized = part.strip_prefix('/').unwrap_or(part.as_str());
+                if !targets.iter().any(|t| t == normalized) {
+                    targets.push(normalized.to_string());
+                }
+                element_ids.push(
+                    gp_core::ir::ElementId::derive(
+                        "xml_patch",
+                        &[normalized, action.as_str()],
+                        xpath,
+                    )
+                    .as_str()
+                    .to_string(),
+                );
+            }
+        }
+        Ok(Some((
+            patched,
+            XmlPatchInfo {
+                targets,
+                element_ids,
+            },
+        )))
+    }
+
     fn execute_docx(&self, source_bytes: &[u8], ops: &[PatchOp]) -> ExecuteResult {
         let package = match parse_opc(source_bytes) {
             Ok(pkg) => pkg,
@@ -294,8 +415,18 @@ impl OoxmlExecutor {
                 };
             }
         };
-        let mut ctx =
-            CommitContext::new(CommitFormatType::Docx, source_bytes, &package, ops.to_vec());
+        // W8: raw-XML escape hatch pre-pass (atomic; refusal = refusal).
+        let prepass = match self.xml_patch_prepass(&package, ops) {
+            Ok(opt) => opt,
+            Err(diags) => return refusal("docx", diags),
+        };
+        let package_for_commit = prepass.as_ref().map(|(p, _)| p).unwrap_or(&package);
+        let mut ctx = CommitContext::new(
+            CommitFormatType::Docx,
+            source_bytes,
+            package_for_commit,
+            ops.to_vec(),
+        );
         if self.base.config().revisions {
             let meta = RevisionMeta {
                 author: self
@@ -309,7 +440,16 @@ impl OoxmlExecutor {
             ctx = ctx.with_revisions(meta);
         }
         match ctx.execute() {
-            Ok(result) => {
+            Ok(mut result) => {
+                // W8: fold the pre-pass targets into the byte-diff report —
+                // the commit ran against the PATCHED package, so its
+                // before-hashes for the targets are the patched bytes.
+                if let Some((_, info)) = &prepass {
+                    fold_xml_patch_diffs(&mut result, &package, info);
+                    result
+                        .changed_element_ids
+                        .extend(info.element_ids.iter().cloned());
+                }
                 let byte_diffs: Vec<PartByteDiff> = result
                     .byte_diffs
                     .iter()
@@ -332,6 +472,18 @@ impl OoxmlExecutor {
                     byte_diffs.clone(),
                     "docx",
                 );
+                // W8: raw escape-hatch edits are not revision-tracked — warn
+                // when the caller asked for revisions.  Pushed on the EXEC
+                // result: `ExecuteResult::success` starts with an empty
+                // diagnostics vector (the commit's own diagnostics are not
+                // carried over by the existing flow).
+                if prepass.is_some() && self.base.config().revisions {
+                    exec_result.diagnostics.push(Diagnostic::new(
+                        "OOX-W-400",
+                        gp_core::diagnostics::Severity::Warning,
+                        "XmlPatch is a raw escape hatch — edits are not revision-tracked",
+                    ));
+                }
                 // P2-31: schema gate — validate output XML parts post-commit
                 let schema_diagnostics = validate_post_commit(&result.output);
                 if !schema_diagnostics.is_empty() {
@@ -392,8 +544,18 @@ impl OoxmlExecutor {
                 };
             }
         };
-        let mut ctx =
-            CommitContext::new(CommitFormatType::Xlsx, source_bytes, &package, ops.to_vec());
+        // W8: raw-XML escape hatch pre-pass (atomic; refusal = refusal).
+        let prepass = match self.xml_patch_prepass(&package, ops) {
+            Ok(opt) => opt,
+            Err(diags) => return refusal("xlsx", diags),
+        };
+        let package_for_commit = prepass.as_ref().map(|(p, _)| p).unwrap_or(&package);
+        let mut ctx = CommitContext::new(
+            CommitFormatType::Xlsx,
+            source_bytes,
+            package_for_commit,
+            ops.to_vec(),
+        );
         if self.base.config().revisions {
             let meta = RevisionMeta {
                 author: self
@@ -407,7 +569,16 @@ impl OoxmlExecutor {
             ctx = ctx.with_revisions(meta);
         }
         match ctx.execute() {
-            Ok(result) => {
+            Ok(mut result) => {
+                // W8: fold the pre-pass targets into the byte-diff report —
+                // the commit ran against the PATCHED package, so its
+                // before-hashes for the targets are the patched bytes.
+                if let Some((_, info)) = &prepass {
+                    fold_xml_patch_diffs(&mut result, &package, info);
+                    result
+                        .changed_element_ids
+                        .extend(info.element_ids.iter().cloned());
+                }
                 let byte_diffs: Vec<PartByteDiff> = result
                     .byte_diffs
                     .iter()
@@ -430,6 +601,18 @@ impl OoxmlExecutor {
                     byte_diffs.clone(),
                     "xlsx",
                 );
+                // W8: raw escape-hatch edits are not revision-tracked — warn
+                // when the caller asked for revisions.  Pushed on the EXEC
+                // result: `ExecuteResult::success` starts with an empty
+                // diagnostics vector (the commit's own diagnostics are not
+                // carried over by the existing flow).
+                if prepass.is_some() && self.base.config().revisions {
+                    exec_result.diagnostics.push(Diagnostic::new(
+                        "OOX-W-400",
+                        gp_core::diagnostics::Severity::Warning,
+                        "XmlPatch is a raw escape hatch — edits are not revision-tracked",
+                    ));
+                }
                 // P2-31: schema gate — validate output XML parts post-commit
                 let schema_diagnostics = validate_post_commit(&result.output);
                 if !schema_diagnostics.is_empty() {
@@ -490,8 +673,18 @@ impl OoxmlExecutor {
                 };
             }
         };
-        let mut ctx =
-            CommitContext::new(CommitFormatType::Pptx, source_bytes, &package, ops.to_vec());
+        // W8: raw-XML escape hatch pre-pass (atomic; refusal = refusal).
+        let prepass = match self.xml_patch_prepass(&package, ops) {
+            Ok(opt) => opt,
+            Err(diags) => return refusal("pptx", diags),
+        };
+        let package_for_commit = prepass.as_ref().map(|(p, _)| p).unwrap_or(&package);
+        let mut ctx = CommitContext::new(
+            CommitFormatType::Pptx,
+            source_bytes,
+            package_for_commit,
+            ops.to_vec(),
+        );
         if self.base.config().revisions {
             let meta = RevisionMeta {
                 author: self
@@ -505,7 +698,16 @@ impl OoxmlExecutor {
             ctx = ctx.with_revisions(meta);
         }
         match ctx.execute() {
-            Ok(result) => {
+            Ok(mut result) => {
+                // W8: fold the pre-pass targets into the byte-diff report —
+                // the commit ran against the PATCHED package, so its
+                // before-hashes for the targets are the patched bytes.
+                if let Some((_, info)) = &prepass {
+                    fold_xml_patch_diffs(&mut result, &package, info);
+                    result
+                        .changed_element_ids
+                        .extend(info.element_ids.iter().cloned());
+                }
                 let byte_diffs: Vec<PartByteDiff> = result
                     .byte_diffs
                     .iter()
@@ -528,6 +730,18 @@ impl OoxmlExecutor {
                     byte_diffs.clone(),
                     "pptx",
                 );
+                // W8: raw escape-hatch edits are not revision-tracked — warn
+                // when the caller asked for revisions.  Pushed on the EXEC
+                // result: `ExecuteResult::success` starts with an empty
+                // diagnostics vector (the commit's own diagnostics are not
+                // carried over by the existing flow).
+                if prepass.is_some() && self.base.config().revisions {
+                    exec_result.diagnostics.push(Diagnostic::new(
+                        "OOX-W-400",
+                        gp_core::diagnostics::Severity::Warning,
+                        "XmlPatch is a raw escape hatch — edits are not revision-tracked",
+                    ));
+                }
                 // P2-31: schema gate — validate output XML parts post-commit
                 let schema_diagnostics = validate_post_commit(&result.output);
                 if !schema_diagnostics.is_empty() {

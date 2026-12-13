@@ -45,31 +45,11 @@ pub fn extract_outline(doc: &PdfDocumentData) -> Vec<PdfOutlineItem> {
 }
 
 /// Build a mapping from page object numbers to page numbers.
+///
+/// Exact mapping from the page tree (`PdfPage.obj_num` -> `PdfPage.number`);
+/// the old MediaBox-dimension matching crossed pages of equal size.
 fn build_page_map(doc: &PdfDocumentData) -> std::collections::HashMap<u32, usize> {
-    let mut map = std::collections::HashMap::new();
-    for page in &doc.pages {
-        // Try to find the page object by matching MediaBox dimensions
-        for (num, obj) in &doc.objects {
-            if let Some(dict) = obj.as_stream_dict().or_else(|| obj.as_dict()) {
-                if let Some(PdfObject::Name(name)) = dict.get("Type") {
-                    if name == "Page" {
-                        if let Some(PdfObject::Array(mb)) = dict.get("MediaBox") {
-                            if mb.len() >= 4 {
-                                let (w, h) = (pdf_num(&mb[2]), pdf_num(&mb[3]));
-                                if (w - page.width_pt).abs() < 0.1
-                                    && (h - page.height_pt).abs() < 0.1
-                                {
-                                    map.insert(*num, page.number);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    map
+    doc.pages.iter().map(|p| (p.obj_num, p.number)).collect()
 }
 
 /// Walk a single outline node and its children/siblings.
@@ -215,14 +195,6 @@ fn dest_page_number(
     }
 }
 
-fn pdf_num(obj: &PdfObject) -> f64 {
-    match obj {
-        PdfObject::Integer(i) => *i as f64,
-        PdfObject::Real(r) => *r,
-        _ => 0.0,
-    }
-}
-
 // ====================================================================
 // Tests
 // ====================================================================
@@ -282,6 +254,7 @@ mod tests {
         doc.pages.push(gp_core::ir::PdfPage {
             id: ElementId::content_anchored("pdf_page", &["page", "1"], "test"),
             number: 1,
+            obj_num: 10,
             width_pt: 612.0,
             height_pt: 792.0,
             text_with_bbox: Vec::new(),
@@ -434,5 +407,113 @@ mod tests {
             outline2.is_empty(),
             "catalog without Outlines has no outline"
         );
+    }
+
+    /// test_outline_same_dimension_pages_exact_attribution — regression for
+    /// the MediaBox heuristic: two pages with identical dimensions, one
+    /// outline item desting each. The page map must come from the page tree
+    /// (obj_num -> number), not from dimension matching, which crosses
+    /// same-size pages.
+    #[test]
+    fn test_outline_same_dimension_pages_exact_attribution() {
+        let mut doc = make_empty_doc();
+
+        // Two same-dimension page objects (10 and 11).
+        for num in [10u32, 11u32] {
+            let mut page: BTreeMap<String, PdfObject> = BTreeMap::new();
+            page.insert("Type".to_string(), PdfObject::Name("Page".to_string()));
+            page.insert(
+                "MediaBox".to_string(),
+                PdfObject::Array(vec![
+                    PdfObject::Integer(0),
+                    PdfObject::Integer(0),
+                    PdfObject::Integer(612),
+                    PdfObject::Integer(792),
+                ]),
+            );
+            doc.objects.insert(num, PdfObject::Dict(page));
+        }
+        doc.pages = vec![
+            gp_core::ir::PdfPage {
+                id: ElementId::content_anchored("pdf_page", &["page", "1"], "test"),
+                number: 1,
+                obj_num: 10,
+                width_pt: 612.0,
+                height_pt: 792.0,
+                text_with_bbox: Vec::new(),
+            },
+            gp_core::ir::PdfPage {
+                id: ElementId::content_anchored("pdf_page", &["page", "2"], "test"),
+                number: 2,
+                obj_num: 11,
+                width_pt: 612.0,
+                height_pt: 792.0,
+                text_with_bbox: Vec::new(),
+            },
+        ];
+
+        // Catalog -> Outlines -> First(item 3) -Next-> item 4
+        let mut catalog: BTreeMap<String, PdfObject> = BTreeMap::new();
+        catalog.insert("Type".to_string(), PdfObject::Name("Catalog".to_string()));
+        catalog.insert(
+            "Outlines".to_string(),
+            PdfObject::Reference {
+                object_number: 2,
+                generation: 0,
+            },
+        );
+        doc.objects.insert(1, PdfObject::Dict(catalog));
+
+        let mut outlines: BTreeMap<String, PdfObject> = BTreeMap::new();
+        outlines.insert(
+            "First".to_string(),
+            PdfObject::Reference {
+                object_number: 3,
+                generation: 0,
+            },
+        );
+        doc.objects.insert(2, PdfObject::Dict(outlines));
+
+        let mut item3: BTreeMap<String, PdfObject> = BTreeMap::new();
+        item3.insert(
+            "Title".to_string(),
+            PdfObject::String(b"Chapter One".to_vec()),
+        );
+        item3.insert(
+            "Dest".to_string(),
+            PdfObject::Array(vec![PdfObject::Reference {
+                object_number: 10,
+                generation: 0,
+            }]),
+        );
+        item3.insert(
+            "Next".to_string(),
+            PdfObject::Reference {
+                object_number: 4,
+                generation: 0,
+            },
+        );
+        doc.objects.insert(3, PdfObject::Dict(item3));
+
+        let mut item4: BTreeMap<String, PdfObject> = BTreeMap::new();
+        item4.insert(
+            "Title".to_string(),
+            PdfObject::String(b"Chapter Two".to_vec()),
+        );
+        item4.insert(
+            "Dest".to_string(),
+            PdfObject::Array(vec![PdfObject::Reference {
+                object_number: 11,
+                generation: 0,
+            }]),
+        );
+        doc.objects.insert(4, PdfObject::Dict(item4));
+
+        let outline = extract_outline(&doc);
+        assert_eq!(outline.len(), 2, "two top-level items (sibling via /Next)");
+        assert_eq!(outline[0].title, "Chapter One");
+        assert_eq!(outline[0].page_number, 1, "dest obj 10 is page 1");
+        assert_eq!(outline[1].title, "Chapter Two");
+        assert_eq!(outline[1].page_number, 2, "dest obj 11 is page 2");
     }
 }

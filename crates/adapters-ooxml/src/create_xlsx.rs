@@ -22,8 +22,16 @@ use std::io::{Cursor, Write};
 
 /// Create a minimal xlsx from an IR Spreadsheet.
 pub fn create_minimal_xlsx(spreadsheet: &Spreadsheet) -> Result<Vec<u8>, Vec<Diagnostic>> {
+    create_minimal_xlsx_with_properties(spreadsheet, None)
+}
+
+/// Create an xlsx with optional core/extended document properties (W2.5).
+pub fn create_minimal_xlsx_with_properties(
+    spreadsheet: &Spreadsheet,
+    properties: Option<&Properties>,
+) -> Result<Vec<u8>, Vec<Diagnostic>> {
     let diags: Vec<Diagnostic> = Vec::new();
-    let parts = build_parts(spreadsheet, &mut diags.clone());
+    let parts = build_parts(spreadsheet, properties, &mut diags.clone());
     Ok(pack_opc(&parts))
 }
 
@@ -126,40 +134,128 @@ fn collect_shared_strings(spreadsheet: &Spreadsheet) -> (Vec<String>, BTreeMap<S
 // Styles collector
 // ===========================================================================
 
-/// Collect style names used across all cells and assign style indices.
-fn collect_style_indices(spreadsheet: &Spreadsheet) -> BTreeMap<String, usize> {
-    let mut name_to_index: BTreeMap<String, usize> = BTreeMap::new();
-    let mut next_idx: usize = 1;
+/// A cell formatting key: font variant + number format.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct StyleKey {
+    bold: bool,
+    italic: bool,
+    number_format: Option<String>,
+}
 
-    // Index 0 is always the default "Normal" style
-    name_to_index.insert("__default__".to_string(), 0);
+/// Built styles.xml data plus the per-cell style index map.
+struct StyleRegistry {
+    /// (font XML, numFmt id) pairs; index 0 is the default XF.
+    xfs: Vec<(usize, usize)>,
+    /// Distinct custom number formats, in insertion order.
+    num_fmts: Vec<(usize, String)>,
+    /// True when at least one cell is bold / italic (font table sizing).
+    has_bold: bool,
+    has_italic: bool,
+    /// cell ElementId -> cellXfs index.
+    cell_xf: BTreeMap<String, usize>,
+}
 
-    for sheet in &spreadsheet.sheets {
-        for row in &sheet.rows {
-            for cell in &row.cells {
-                if let Some(ref style_name) = cell.style_name {
-                    if !name_to_index.contains_key(style_name) {
-                        name_to_index.insert(style_name.clone(), next_idx);
-                        next_idx += 1;
+impl StyleRegistry {
+    fn build(spreadsheet: &Spreadsheet) -> Self {
+        let mut keys: Vec<StyleKey> = Vec::new();
+        let mut cell_keys: Vec<(String, StyleKey)> = Vec::new();
+        let mut num_fmts: Vec<(usize, String)> = Vec::new();
+        let mut next_fmt_id = 164usize;
+        let mut has_bold = false;
+        let mut has_italic = false;
+
+        for sheet in &spreadsheet.sheets {
+            for row in &sheet.rows {
+                for cell in &row.cells {
+                    let style_name = cell.style_name.as_deref().unwrap_or("");
+                    let bold = style_name.contains("bold") || style_name == "header";
+                    let italic = style_name.contains("italic");
+                    has_bold |= bold;
+                    has_italic |= italic;
+                    if let Some(fmt) = &cell.number_format {
+                        if !num_fmts.iter().any(|(_, f)| f == fmt) {
+                            num_fmts.push((next_fmt_id, fmt.clone()));
+                            next_fmt_id += 1;
+                        }
                     }
+                    let key = StyleKey {
+                        bold,
+                        italic,
+                        number_format: cell.number_format.clone(),
+                    };
+                    if !keys.contains(&key) {
+                        keys.push(key.clone());
+                    }
+                    cell_keys.push((cell.id.to_string(), key));
                 }
             }
         }
+
+        // XF 0 is the default (no custom font, General format).
+        let mut xfs: Vec<(usize, usize)> = vec![(0, 0)];
+        let mut key_to_xf: BTreeMap<StyleKey, usize> = BTreeMap::new();
+        key_to_xf.insert(
+            StyleKey {
+                bold: false,
+                italic: false,
+                number_format: None,
+            },
+            0,
+        );
+        for key in keys {
+            let font_id = match (key.bold, key.italic) {
+                (false, false) => 0,
+                (true, false) => 1,
+                (false, true) => 2,
+                (true, true) => 3,
+            };
+            let fmt_id = key
+                .number_format
+                .as_ref()
+                .and_then(|f| num_fmts.iter().find(|(_, x)| x == f).map(|(id, _)| *id))
+                .unwrap_or(0);
+            let idx = xfs.len();
+            if let std::collections::btree_map::Entry::Vacant(e) = key_to_xf.entry(key.clone()) {
+                xfs.push((font_id, fmt_id));
+                e.insert(idx);
+            }
+        }
+
+        let mut cell_xf = BTreeMap::new();
+        for (id, key) in cell_keys {
+            if let Some(idx) = key_to_xf.get(&key) {
+                cell_xf.insert(id, *idx);
+            }
+        }
+
+        Self {
+            xfs,
+            num_fmts,
+            has_bold,
+            has_italic,
+            cell_xf,
+        }
     }
 
-    name_to_index
+    fn xf_for(&self, cell: &SheetCell) -> usize {
+        self.cell_xf.get(cell.id.as_str()).copied().unwrap_or(0)
+    }
 }
 
 // ===========================================================================
 // Build all parts
 // ===========================================================================
 
-fn build_parts(spreadsheet: &Spreadsheet, _diags: &mut Vec<Diagnostic>) -> Vec<(String, Vec<u8>)> {
+fn build_parts(
+    spreadsheet: &Spreadsheet,
+    properties: Option<&Properties>,
+    _diags: &mut Vec<Diagnostic>,
+) -> Vec<(String, Vec<u8>)> {
     let mut parts: Vec<(String, Vec<u8>)> = Vec::new();
 
     // Collect shared strings and styles
     let (shared_strings, string_index_map) = collect_shared_strings(spreadsheet);
-    let style_name_to_index = collect_style_indices(spreadsheet);
+    let styles = StyleRegistry::build(spreadsheet);
 
     let num_sheets = spreadsheet.sheets.len();
     let num_shared_strings = shared_strings.len();
@@ -177,31 +273,27 @@ fn build_parts(spreadsheet: &Spreadsheet, _diags: &mut Vec<Diagnostic>) -> Vec<(
         "xl/_rels/workbook.xml.rels".to_string(),
         build_workbook_rels(num_sheets),
     ));
-    if num_shared_strings > 0 {
-        parts.push((
-            "xl/sharedStrings.xml".to_string(),
-            build_shared_strings_xml(&shared_strings),
-        ));
-    } else {
-        parts.push((
-            "xl/sharedStrings.xml".to_string(),
-            build_shared_strings_xml(&[]),
-        ));
-    }
     parts.push((
-        "xl/styles.xml".to_string(),
-        build_styles_xml(&style_name_to_index, spreadsheet),
+        "xl/sharedStrings.xml".to_string(),
+        build_shared_strings_xml(&shared_strings),
     ));
+    parts.push(("xl/styles.xml".to_string(), build_styles_xml(&styles)));
 
     for (sheet_idx, sheet) in spreadsheet.sheets.iter().enumerate() {
         parts.push((
             format!("xl/worksheets/sheet{}.xml", sheet_idx + 1),
-            build_worksheet_xml(sheet, &shared_strings, &string_index_map, _diags),
+            build_worksheet_xml(sheet, &shared_strings, &string_index_map, &styles, _diags),
         ));
     }
 
-    parts.push(("docProps/core.xml".to_string(), build_core_properties()));
-    parts.push(("docProps/app.xml".to_string(), build_app_properties()));
+    parts.push((
+        "docProps/core.xml".to_string(),
+        build_core_properties(properties),
+    ));
+    parts.push((
+        "docProps/app.xml".to_string(),
+        build_app_properties(properties),
+    ));
 
     parts
 }
@@ -325,46 +417,11 @@ fn build_shared_strings_xml(strings: &[String]) -> Vec<u8> {
 // xl/styles.xml
 // ===========================================================================
 
-fn build_styles_xml(
-    style_name_to_index: &BTreeMap<String, usize>,
-    spreadsheet: &Spreadsheet,
-) -> Vec<u8> {
-    // Collect number format strings from cells (deduplicated, in insertion order)
-    let mut seen_fmts: Vec<String> = Vec::new();
-    let mut num_fmt_to_id: BTreeMap<String, usize> = BTreeMap::new();
-    let mut next_id: usize = 164;
-
-    for sheet in &spreadsheet.sheets {
-        for row in &sheet.rows {
-            for cell in &row.cells {
-                if let Some(ref fmt) = cell.number_format {
-                    if !num_fmt_to_id.contains_key(fmt) {
-                        num_fmt_to_id.insert(fmt.clone(), next_id);
-                        seen_fmts.push(fmt.clone());
-                        next_id += 1;
-                    }
-                }
-            }
-        }
-    }
-
-    let num_num_fmts = seen_fmts.len();
-
-    // Determine which styles are used
-    let has_bold = style_name_to_index
-        .keys()
-        .any(|k| k.contains("bold") && k != "__default__");
-    let has_italic = style_name_to_index
-        .keys()
-        .any(|k| k.contains("italic") && k != "__default__");
-    let fonts_count = 1 + if has_bold { 1 } else { 0 } + if has_italic { 1 } else { 0 };
-
-    // Build numFmts section
+fn build_styles_xml(styles: &StyleRegistry) -> Vec<u8> {
     let mut num_fmts_section = String::new();
-    if num_num_fmts > 0 {
-        num_fmts_section.push_str(&format!("<numFmts count=\"{num_num_fmts}\">"));
-        for fmt in &seen_fmts {
-            let id = num_fmt_to_id.get(fmt).unwrap();
+    if !styles.num_fmts.is_empty() {
+        num_fmts_section.push_str(&format!("<numFmts count=\"{}\">", styles.num_fmts.len()));
+        for (id, fmt) in &styles.num_fmts {
             num_fmts_section.push_str(&format!(
                 "<numFmt numFmtId=\"{id}\" formatCode=\"{}\"/>",
                 escape_xml(fmt)
@@ -373,104 +430,49 @@ fn build_styles_xml(
         num_fmts_section.push_str("</numFmts>");
     }
 
-    // Build font sub-elements
-    let bold_font = if has_bold {
+    let bold_font = if styles.has_bold {
         "<font><b/><sz val=\"11\"/><name val=\"Calibri\"/></font>"
     } else {
         ""
     };
-    let italic_font = if has_italic {
+    let italic_font = if styles.has_italic {
         "<font><i/><sz val=\"11\"/><name val=\"Calibri\"/></font>"
     } else {
         ""
     };
+    let bold_italic_font = if styles.has_bold && styles.has_italic {
+        "<font><b/><i/><sz val=\"11\"/><name val=\"Calibri\"/></font>"
+    } else {
+        ""
+    };
+    let fonts_count = 1
+        + usize::from(styles.has_bold)
+        + usize::from(styles.has_italic)
+        + usize::from(styles.has_bold && styles.has_italic);
 
-    // Determine if any cell uses a number format
-    let has_num_format_cells = spreadsheet.sheets.iter().any(|sheet| {
-        sheet.rows.iter().any(|row| {
-            row.cells
-                .iter()
-                .any(|cell| cell.number_format.as_ref().is_some())
-        })
-    });
-
-    // Build cellXfs entries - start with default (index 0)
-    let mut cell_xfs_parts: Vec<String> = vec![
-        "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>".to_string(),
-    ];
-
-    // Collect unique font requirements from style names
-    let mut needs_bold = false;
-    let mut needs_italic = false;
-    for name in style_name_to_index.keys() {
-        if name == "__default__" {
-            continue;
-        }
-        if name.contains("bold") {
-            needs_bold = true;
-        }
-        if name.contains("italic") {
-            needs_italic = true;
-        }
-    }
-
-    // For each unique style name (excluding default), create a cellXF
-    for style_name in style_name_to_index.keys() {
-        if *style_name == "__default__" {
-            continue;
-        }
-        let font_id = if style_name.contains("bold") && style_name.contains("italic") {
-            if needs_italic && needs_bold {
-                fonts_count - 1
-            } else {
-                1
-            }
-        } else if style_name.contains("bold") {
-            if needs_bold {
-                1
-            } else {
-                0
-            }
-        } else if style_name.contains("italic") {
-            if needs_italic {
-                if needs_bold {
-                    2
-                } else {
-                    1
-                }
-            } else {
-                0
-            }
-        } else {
-            0
-        };
-
-        let num_fmt_id = if has_num_format_cells && num_num_fmts > 0 {
-            let first_fmt_id = *num_fmt_to_id.values().next().unwrap();
-            first_fmt_id
-        } else {
-            0
-        };
-
+    let mut cell_xfs_parts: Vec<String> = Vec::new();
+    for (font_id, num_fmt_id) in &styles.xfs {
         cell_xfs_parts.push(format!(
-            "<xf numFmtId=\"{num_fmt_id}\" fontId=\"{font_id}\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>"
+            "<xf numFmtId=\"{num_fmt_id}\" fontId=\"{font_id}\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"{}\"/>",
+            if *num_fmt_id != 0 { 1 } else { 0 }
         ));
     }
-
     let cell_xfs = cell_xfs_parts.join("\n");
 
     let xml = format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-<fonts count="{fonts_count}"><font><sz val="11"/><name val="Calibri"/></font>{bold_font}{italic_font}</fonts>
+<fonts count="{fonts_count}"><font><sz val="11"/><name val="Calibri"/></font>{bold_font}{italic_font}{bold_italic_font}</fonts>
 <fills count="1"><fill><patternFill patternType="none"/></fill></fills>
 <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
 <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>{num_fmts}<cellXfs count="{cell_xfs_count}">{cell_xfs}
 </cellXfs>
+<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
 </styleSheet>"#,
         fonts_count = fonts_count,
         bold_font = bold_font,
         italic_font = italic_font,
+        bold_italic_font = bold_italic_font,
         num_fmts = num_fmts_section,
         cell_xfs_count = cell_xfs_parts.len(),
         cell_xfs = cell_xfs,
@@ -487,6 +489,7 @@ fn build_worksheet_xml(
     sheet: &Sheet,
     shared_strings: &[String],
     string_index_map: &BTreeMap<String, usize>,
+    styles: &StyleRegistry,
     _diags: &mut Vec<Diagnostic>,
 ) -> Vec<u8> {
     let mut xml = String::from(
@@ -495,12 +498,17 @@ fn build_worksheet_xml(
          <sheetData>",
     );
 
-    for row in &sheet.rows {
-        xml.push_str(&format!("\n<row r=\"{}\">", row.id.as_str()));
+    for (row_idx, row) in sheet.rows.iter().enumerate() {
+        xml.push_str(&format!("\n<row r=\"{}\">", row_idx + 1));
 
         for cell in &row.cells {
             let ref_str = cell_ref(cell.row, cell.col);
-            xml.push_str(&build_cell_xml(cell, shared_strings, string_index_map));
+            xml.push_str(&build_cell_xml(
+                cell,
+                shared_strings,
+                string_index_map,
+                styles,
+            ));
             let _ = ref_str;
         }
 
@@ -529,13 +537,18 @@ fn build_cell_xml(
     cell: &SheetCell,
     _shared_strings: &[String],
     string_index_map: &BTreeMap<String, usize>,
+    styles: &StyleRegistry,
 ) -> String {
     let ref_str = cell_ref(cell.row, cell.col);
+    let style_attr = match styles.xf_for(cell) {
+        0 => String::new(),
+        idx => format!(" s=\"{idx}\""),
+    };
 
     match (&cell.formula, &cell.value, &cell.cached_value) {
         // Formula cell
         (Some(formula), _, _) => {
-            let mut xml = format!("<c r=\"{}\" t=\"str\">", ref_str);
+            let mut xml = format!("<c r=\"{}\"{} t=\"str\">", ref_str, style_attr);
             xml.push_str(&format!("<f>{}</f>", escape_xml(formula)));
             if let Some(ref cv) = cell.cached_value {
                 xml.push_str(&format!("<v>{}</v>", escape_xml(cv)));
@@ -548,8 +561,9 @@ fn build_cell_xml(
         // Numeric cell
         (_, Some(val), _) if is_numeric(val) => {
             format!(
-                "<c r=\"{}\" t=\"n\"><v>{}</v></c>",
+                "<c r=\"{}\"{} t=\"n\"><v>{}</v></c>",
                 ref_str,
+                style_attr,
                 escape_xml(val)
             )
         }
@@ -558,22 +572,24 @@ fn build_cell_xml(
             if val.eq_ignore_ascii_case("true") || val.eq_ignore_ascii_case("false") =>
         {
             format!(
-                "<c r=\"{}\" t=\"b\"><v>{}</v></c>",
+                "<c r=\"{}\"{} t=\"b\"><v>{}</v></c>",
                 ref_str,
+                style_attr,
                 val.to_uppercase()
             )
         }
         // Error cell
         (_, Some(val), _) if val.starts_with('#') => {
             format!(
-                "<c r=\"{}\" t=\"e\"><v>{}</v></c>",
+                "<c r=\"{}\"{} t=\"e\"><v>{}</v></c>",
                 ref_str,
+                style_attr,
                 escape_xml(val)
             )
         }
         // String cell (shared string reference)
         (_, Some(_), _) => {
-            let mut xml = format!("<c r=\"{}\" t=\"s\">", ref_str);
+            let mut xml = format!("<c r=\"{}\"{} t=\"s\">", ref_str, style_attr);
 
             // Look up the index from the pre-computed map
             let search_key = cell.id.to_string();
@@ -585,7 +601,7 @@ fn build_cell_xml(
         }
         // Empty cell
         _ => {
-            format!("<c r=\"{}\"><v></v></c>", ref_str)
+            format!("<c r=\"{}\"{}><v></v></c>", ref_str, style_attr)
         }
     }
 }
@@ -607,30 +623,85 @@ fn is_numeric(s: &str) -> bool {
 // docProps/core.xml
 // ===========================================================================
 
-fn build_core_properties() -> Vec<u8> {
-    b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-       <cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" \
-       xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
-       xmlns:dcmitype=\"http://purl.org/dc/dcmitype/\" \
-       xmlns:dcterms=\"http://purl.org/dc/terms/\" \
-       xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\
-       <dcterms:created xsi:type=\"dcterms:W3CDTF\">2026-01-01T00:00:00Z</dcterms:created>\
-       <dc:creator>stichos</dc:creator>\
-       </cp:coreProperties>"
-        .to_vec()
+fn build_core_properties(properties: Option<&Properties>) -> Vec<u8> {
+    let mut xml = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+         <cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" \
+         xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
+         xmlns:dcmitype=\"http://purl.org/dc/dcmitype/\" \
+         xmlns:dcterms=\"http://purl.org/dc/terms/\" \
+         xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">",
+    );
+    let p = properties.cloned().unwrap_or_default();
+    let created = p
+        .created
+        .clone()
+        .unwrap_or_else(|| "2026-01-01T00:00:00Z".to_string());
+    let modified = p.modified.clone().unwrap_or_else(|| created.clone());
+    let creator = p.creator.clone().unwrap_or_else(|| "stichos".to_string());
+    xml.push_str(&format!(
+        "<dcterms:created xsi:type=\"dcterms:W3CDTF\">{}</dcterms:created>\
+         <dcterms:modified xsi:type=\"dcterms:W3CDTF\">{}</dcterms:modified>\
+         <dc:creator>{}</dc:creator>",
+        escape_xml(&created),
+        escape_xml(&modified),
+        escape_xml(&creator)
+    ));
+    if let Some(v) = &p.last_modified_by {
+        xml.push_str(&format!(
+            "<cp:lastModifiedBy>{}</cp:lastModifiedBy>",
+            escape_xml(v)
+        ));
+    }
+    if let Some(v) = &p.title {
+        xml.push_str(&format!("<dc:title>{}</dc:title>", escape_xml(v)));
+    }
+    if let Some(v) = &p.subject {
+        xml.push_str(&format!("<dc:subject>{}</dc:subject>", escape_xml(v)));
+    }
+    if let Some(v) = &p.description {
+        xml.push_str(&format!(
+            "<dc:description>{}</dc:description>",
+            escape_xml(v)
+        ));
+    }
+    if let Some(v) = &p.keywords {
+        xml.push_str(&format!("<cp:keywords>{}</cp:keywords>", escape_xml(v)));
+    }
+    if let Some(v) = &p.category {
+        xml.push_str(&format!("<cp:category>{}</cp:category>", escape_xml(v)));
+    }
+    if let Some(v) = p.revision {
+        xml.push_str(&format!("<cp:revision>{v}</cp:revision>"));
+    }
+    xml.push_str("</cp:coreProperties>");
+    xml.into_bytes()
 }
 
 // ===========================================================================
 // docProps/app.xml
 // ===========================================================================
 
-fn build_app_properties() -> Vec<u8> {
-    b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-       <Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\" \
-       xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\">\
-       <Application>stichos</Application>\
-       </Properties>"
-        .to_vec()
+fn build_app_properties(properties: Option<&Properties>) -> Vec<u8> {
+    let mut xml = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+         <Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\" \
+         xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\">\
+         <Application>stichos</Application>",
+    );
+    if let Some(p) = properties {
+        if let Some(v) = &p.company {
+            xml.push_str(&format!("<Company>{}</Company>", escape_xml(v)));
+        }
+        if let Some(v) = &p.manager {
+            xml.push_str(&format!("<Manager>{}</Manager>", escape_xml(v)));
+        }
+        if let Some(v) = &p.version {
+            xml.push_str(&format!("<AppVersion>{}</AppVersion>", escape_xml(v)));
+        }
+    }
+    xml.push_str("</Properties>");
+    xml.into_bytes()
 }
 
 // ===========================================================================

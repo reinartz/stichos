@@ -547,6 +547,34 @@ impl SurgicalPatchExecutor {
                 | PatchOp::AddTable { .. }
                 | PatchOp::RemoveTable { .. } => &DeniedAction::MacroPartWrite,
                 PatchOp::InsertPicture { .. } => &DeniedAction::MacroPartWrite,
+                // W5: PPTX slide lifecycle — package-level part writes. NOT
+                // DeletePart: slide deletion cascades through the pptx writer
+                // (mapping it to DeletePart would break `finish` under the
+                // default policy).
+                PatchOp::PptxAddSlide { .. }
+                | PatchOp::PptxDeleteSlide { .. }
+                | PatchOp::PptxDuplicateSlide { .. }
+                | PatchOp::PptxMoveSlide { .. } => &DeniedAction::MacroPartWrite,
+                // W5 part 2: PPTX shape/table/text surgery — slide-part DOM
+                // writes (picture deletion also drops rels + cascades media).
+                // Same classification as the lifecycle ops: NOT DeletePart.
+                PatchOp::PptxAddShape { .. }
+                | PatchOp::PptxDeleteShape { .. }
+                | PatchOp::PptxAddTable { .. }
+                | PatchOp::PptxDeleteTable { .. }
+                | PatchOp::PptxAddTableRow { .. }
+                | PatchOp::PptxAddTableCol { .. }
+                | PatchOp::PptxSetTableCellProps { .. }
+                | PatchOp::PptxAddRunText { .. }
+                | PatchOp::PptxSetPictureCrop { .. } => &DeniedAction::MacroPartWrite,
+                // W8: xml_patch escape hatch — element-level DOM write on a
+                // single part, NOT a part deletion: same classification as the
+                // W5 slide ops (mapping it to DeletePart would break the route
+                // under the default policy, which only denies DeletePart +
+                // ExternalRelAdd). The C10 part-level gate inside
+                // adapters_ooxml::xml_patch re-checks the target part with
+                // this same action.
+                PatchOp::XmlPatch { .. } => &DeniedAction::MacroPartWrite,
                 #[allow(unreachable_patterns)]
                 _ => &DeniedAction::UnknownAction,
             })

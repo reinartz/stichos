@@ -3,6 +3,14 @@
 //!
 //! Walks a `.odt` ODF package, extracts `content.xml`/`styles.xml`/`meta.xml`,
 //! parses the XML DOM, and maps ODF elements to the gp-core intermediate representation.
+//!
+//! W6.3: `office:annotation` elements are surfaced as IR-level `Comment`
+//! entries (author from `dc:creator`, date from `dc:date`, `comment_id` from
+//! `office:name`, text as a paragraph section item), and the parsed
+//! `styles.xml` is folded into `Document.styles` / `Document.resolved_styles`
+//! (see the shared [`styles`](super::styles) module). The CLI additionally
+//! extends the tagged tree with `comment:*` feature nodes via
+//! [`comments::comment_feature_nodes`](super::comments::comment_feature_nodes).
 
 #![allow(dead_code, clippy::if_same_then_else)]
 
@@ -11,7 +19,9 @@ use gp_core::ir::*;
 use gp_core::traits::{Codec, ReadResult};
 use std::collections::BTreeMap;
 
+use super::comments::{annotation_idents, collect_annotations_from_root, OdfAnnotation};
 use super::manifest::{parse_odf, OdfPackage, OdfPart};
+use super::styles::{parse_font_size, parse_styles, style_defs, style_resolution, OdfStyle};
 use super::xml::{parse_xml, TagName, XmlNode};
 
 // ===========================================================================
@@ -29,21 +39,6 @@ pub const NS_FO: &str = "urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible
 
 fn is_local(name: &TagName, local: &str) -> bool {
     name.local_name == local
-}
-
-fn is_ns_elem(node: &XmlNode, ns: &str, local: &str) -> bool {
-    // ODF namespace URIs map to common prefixes
-    let expected_prefix = match ns {
-        NS_TEXT => "text",
-        NS_TABLE => "table",
-        NS_DRAW => "draw",
-        NS_STYLE => "style",
-        NS_OFFICE => "office",
-        NS_META => "meta",
-        NS_FO => "fo",
-        _ => return false,
-    };
-    matches!(node, XmlNode::Element { name, .. } if name.local_name == local && name.prefix.as_deref() == Some(expected_prefix))
 }
 
 fn element_text(node: &XmlNode) -> String {
@@ -71,119 +66,6 @@ fn get_ns_attr<'a>(attributes: &'a BTreeMap<TagName, String>, local: &str) -> Op
         }
     }
     None
-}
-
-// ===========================================================================
-// Style definitions
-// ===========================================================================
-
-#[derive(Debug, Clone, Default)]
-pub struct OdfStyle {
-    pub name: String,
-    pub family: String,
-    pub bold: bool,
-    pub italic: bool,
-    pub font_name: Option<String>,
-    pub font_size_pt: Option<f64>,
-    pub underline: bool,
-    pub strikethrough: bool,
-}
-
-fn parse_styles(styles_data: &[u8]) -> BTreeMap<String, OdfStyle> {
-    let mut map: BTreeMap<String, OdfStyle> = BTreeMap::new();
-    let Ok(xml_doc) = parse_xml(styles_data) else {
-        return map;
-    };
-    if let XmlNode::Element { children, .. } = &xml_doc.root {
-        for child in children {
-            walk_styles(child, &mut map);
-        }
-    }
-    map
-}
-
-fn walk_styles(node: &XmlNode, map: &mut BTreeMap<String, OdfStyle>) {
-    if let XmlNode::Element {
-        name,
-        attributes,
-        children,
-        ..
-    } = node
-    {
-        if is_local(name, "style") {
-            if let Some(style_name) = get_ns_attr(attributes, "name") {
-                let mut style = OdfStyle {
-                    name: style_name.to_string(),
-                    family: "text".to_string(),
-                    ..Default::default()
-                };
-                if let Some(family) = get_ns_attr(attributes, "family") {
-                    style.family = family.to_string();
-                }
-                for sc in children {
-                    if is_ns_elem(sc, NS_STYLE, "text-properties") {
-                        parse_text_properties(sc, &mut style);
-                    }
-                }
-                map.insert(style_name.to_string(), style);
-            }
-        }
-        if let XmlNode::Element { children: gc, .. } = node {
-            for child in gc {
-                walk_styles(child, map);
-            }
-        }
-    }
-}
-
-fn parse_text_properties(node: &XmlNode, style: &mut OdfStyle) {
-    if let XmlNode::Element {
-        attributes,
-        children,
-        ..
-    } = node
-    {
-        if let Some(val) = get_ns_attr(attributes, "font-weight") {
-            style.bold = val == "bold" || val == "700" || val == "800" || val == "900";
-        }
-        if let Some(val) = get_ns_attr(attributes, "font-style") {
-            style.italic = val == "italic" || val == "oblique";
-        }
-        if let Some(val) = get_ns_attr(attributes, "font-size") {
-            style.font_size_pt = parse_font_size(val);
-        }
-        if let Some(val) = get_ns_attr(attributes, "font-name") {
-            style.font_name = Some(val.to_string());
-        }
-        for child in children {
-            if is_ns_elem(child, NS_STYLE, "text-properties") {
-                parse_text_properties(child, style);
-            }
-        }
-    }
-}
-
-fn parse_font_size(val: &str) -> Option<f64> {
-    let val = val.trim();
-    if let Some(s) = val.strip_suffix("pt") {
-        return s.trim().parse().ok();
-    }
-    if let Some(s) = val.strip_suffix("mm") {
-        if let Ok(mm) = s.trim().parse::<f64>() {
-            return Some(mm / 25.4 * 72.0);
-        }
-    }
-    if let Some(s) = val.strip_suffix("cm") {
-        if let Ok(cm) = s.trim().parse::<f64>() {
-            return Some(cm / 2.54 * 72.0);
-        }
-    }
-    if let Some(s) = val.strip_suffix("in") {
-        if let Ok(inches) = s.trim().parse::<f64>() {
-            return Some(inches * 72.0);
-        }
-    }
-    val.parse().ok()
 }
 
 // ===========================================================================
@@ -270,21 +152,90 @@ fn build_document(
         }
     }
 
+    // W6.3: surface `office:annotation` elements as IR-level comments
+    // (odt-only; ods/odp carry comments as tagged feature nodes — see the
+    // `comments` module). The walk reuses the already-parsed content.xml.
+    let annotations = collect_annotations_from_root(&xml_doc.root);
+    let comments = build_ir_comments(&annotations);
+
+    // W6.3: fold the parsed styles.xml into the IR. `resolved_styles` is
+    // only set when at least one style resolves into a paragraph/character
+    // style — an ODF without styles.xml (or with only non-text families)
+    // keeps it `None`, so the CLI `--styles` gate stays quiet (INV-2).
+    let styles_defs = style_defs(styles);
+    let resolution = style_resolution(styles);
+    let resolved_styles = if resolution.para_styles.is_empty() && resolution.char_styles.is_empty()
+    {
+        None
+    } else {
+        Some(resolution)
+    };
+
     let document = Document {
         ir_version: IR_VERSION.to_string(),
         ir_version_migration: None,
         sections: vec![section],
         fields: vec![],
         grouped_fields: vec![],
-        comments: vec![],
+        comments,
         tracked_changes: vec![],
         revisions: vec![],
         template: None,
-        styles: BTreeMap::new(),
-        resolved_styles: None,
+        styles: styles_defs,
+        resolved_styles,
         properties: None,
     };
     Ok((document, diags))
+}
+
+/// Build IR-level [`Comment`] entries from parsed ODF annotations (W6.3).
+///
+/// `comment_id` carries the resolved identity (`office:name` when present
+/// and unique, else the document-order index) — the same string the
+/// `comment:<id>` feature-node tag uses — and `id` matches the feature
+/// node's content-anchored id (mirrors the docx read path, where tree IDs
+/// match `Document.comments[].id`). The annotation text becomes a single
+/// paragraph section item; ids use comment-scoped paths so they never
+/// collide with body paragraph/run ids.
+fn build_ir_comments(anns: &[OdfAnnotation]) -> Vec<Comment> {
+    let idents = annotation_idents(anns);
+    anns.iter()
+        .zip(idents)
+        .map(|(ann, ident)| {
+            let text = ann.text.clone();
+            let run = Run {
+                id: eid("run", &["comment-run", &ann.index.to_string()], &text),
+                text: text.clone(),
+                bold: None,
+                italic: None,
+                font_name: None,
+                font_size_pt: None,
+                underline: None,
+                strikethrough: None,
+                style_name: None,
+                drawings: Vec::new(),
+            };
+            Comment {
+                id: ann.element_id(),
+                comment_id: ident,
+                author: ann.author.clone(),
+                date: ann.date.clone(),
+                initials: None,
+                content: vec![SectionItem::Paragraph(Paragraph {
+                    id: eid(
+                        "paragraph",
+                        &["comment-paragraph", &ann.index.to_string()],
+                        &text,
+                    ),
+                    runs: if text.is_empty() { vec![] } else { vec![run] },
+                    page_number: None,
+                    style_name: None,
+                    numbering_info: None,
+                    hyperlinks: vec![],
+                })],
+            }
+        })
+        .collect()
 }
 
 fn find_body_text(node: &XmlNode) -> Option<&XmlNode> {
@@ -1174,5 +1125,191 @@ mod tests {
                 "{fixture} should have items"
             );
         }
+    }
+
+    // ------------------------------------------------------------------
+    // W6.3: office:annotation comments + styles.xml surfacing
+    // ------------------------------------------------------------------
+
+    /// Build a minimal ODT zip WITHOUT a styles.xml part (negative case for
+    /// resolved_styles).
+    fn make_test_odt_no_styles(content: &str) -> Vec<u8> {
+        let cursor = std::io::Cursor::new(Vec::new());
+        let mut writer = zip::ZipWriter::new(cursor);
+        let opts: zip::write::FileOptions<'_, ()> = zip::write::FileOptions::default();
+        writer.start_file("content.xml", opts).unwrap();
+        writer.write_all(content.as_bytes()).unwrap();
+        writer.start_file("META-INF/manifest.xml", opts).unwrap();
+        writer
+            .write_all(
+                b"<manifest:manifest xmlns:manifest=\"urn:oasis:names:tc:opendocument:xmlns:manifest:1.0\"><manifest:file-entry manifest:full-path=\"/\" manifest:media-type=\"application/vnd.oasis.opendocument.text\"/></manifest:manifest>",
+            )
+            .unwrap();
+        writer.finish().unwrap().into_inner()
+    }
+
+    /// W6.3: odt Document.comments populated from office:annotation
+    /// (author from dc:creator, date from dc:date, comment_id from
+    /// office:name, text as paragraph content).
+    #[test]
+    fn test_odt_document_comments_populated() {
+        let content = r#"<?xml version="1.0"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><office:body><office:text><text:p>Lead <office:annotation office:name="anno1"><dc:creator>bot-b</dc:creator><dc:date>2026-01-01T00:00:00</dc:date><text:p>Comment 1: note.</text:p></office:annotation> tail</text:p><text:p><office:annotation><dc:creator>bot-a</dc:creator><text:p>Anonymous note</text:p></office:annotation></text:p></office:text></office:body></office:document-content>"#;
+        let data = make_test_odt(content, None, None);
+        let pkg = parse_odf(&data).expect("should parse valid ODF");
+        let result = read_odt(&pkg).expect("should produce IR");
+        let doc: Document =
+            serde_json::from_slice(&result.ir).expect("should deserialize Document");
+        assert_eq!(doc.comments.len(), 2, "two annotations → two comments");
+        let c0 = &doc.comments[0];
+        assert_eq!(c0.comment_id, "anno1");
+        assert_eq!(c0.author, "bot-b");
+        assert_eq!(c0.date.as_deref(), Some("2026-01-01T00:00:00"));
+        assert_eq!(c0.initials, None);
+        assert_eq!(c0.content.len(), 1);
+        if let SectionItem::Paragraph(p) = &c0.content[0] {
+            let text: String = p.runs.iter().map(|r| r.text.as_str()).collect();
+            assert_eq!(text, "Comment 1: note.");
+        } else {
+            panic!("comment content should be a paragraph");
+        }
+        // Second annotation has no office:name → index identity.
+        let c1 = &doc.comments[1];
+        assert_eq!(c1.comment_id, "1");
+        assert_eq!(c1.author, "bot-a");
+        assert_eq!(c1.date, None);
+        // Comment ids are content-anchored and distinct from body ids.
+        assert!(c0.id.as_str().starts_with("id-"));
+        assert_ne!(c0.id, c1.id);
+        let comment_para_id = match &c0.content[0] {
+            SectionItem::Paragraph(p) => p.id.clone(),
+            _ => unreachable!(),
+        };
+        for section in &doc.sections {
+            for item in &section.items {
+                if let SectionItem::Paragraph(p) = item {
+                    assert_ne!(
+                        p.id, comment_para_id,
+                        "comment paragraph id must not collide with body ids"
+                    );
+                }
+            }
+        }
+    }
+
+    /// W6.3: odt resolved_styles + styles populated from a synthetic
+    /// styles.xml (paragraph + text families, bold/italic/font/size).
+    #[test]
+    fn test_odt_resolved_styles_populated() {
+        let content = r#"<?xml version="1.0"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:text><text:p>Styled body</text:p></office:text></office:body></office:document-content>"#;
+        let styles = r#"<?xml version="1.0"?><office:document-styles xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"><office:styles><style:style style:name="GP Head" style:family="paragraph"><style:text-properties fo:font-weight="bold" fo:font-size="16pt" fo:font-name="Inter"/></style:style><style:style style:name="GP Char" style:family="text"><style:text-properties fo:font-style="italic"/></style:style></office:styles></office:document-styles>"#;
+        let data = make_test_odt(content, Some(styles), None);
+        let pkg = parse_odf(&data).expect("should parse valid ODF");
+        let result = read_odt(&pkg).expect("should produce IR");
+        let doc: Document =
+            serde_json::from_slice(&result.ir).expect("should deserialize Document");
+        let resolved = doc
+            .resolved_styles
+            .as_ref()
+            .expect("resolved_styles should be set when styles resolve");
+        assert_eq!(resolved.para_styles.len(), 1);
+        assert_eq!(resolved.char_styles.len(), 1);
+        let head = &resolved.para_styles["GP Head"];
+        assert_eq!(head.bold, Some(true));
+        assert_eq!(head.italic, Some(false));
+        assert_eq!(head.font_size_pt, Some(16.0));
+        assert_eq!(head.font_family.as_deref(), Some("Inter"));
+        let ch = &resolved.char_styles["GP Char"];
+        assert_eq!(ch.italic, Some(true));
+        // Document.styles carries the StyleDef table.
+        assert!(doc.styles.contains_key("GP Head"));
+        assert!(doc.styles.contains_key("GP Char"));
+        assert_eq!(
+            doc.styles["GP Head"].style_type.as_deref(),
+            Some("paragraph")
+        );
+    }
+
+    /// W6.3 negative case: an ODT without styles.xml keeps
+    /// resolved_styles None (the CLI --styles gate then stays quiet).
+    #[test]
+    fn test_odt_no_styles_xml_resolved_styles_none() {
+        let content = r#"<?xml version="1.0"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:text><text:p>No styles</text:p></office:text></office:body></office:document-content>"#;
+        let data = make_test_odt_no_styles(content);
+        let pkg = parse_odf(&data).expect("should parse valid ODF");
+        let result = read_odt(&pkg).expect("should produce IR");
+        let doc: Document =
+            serde_json::from_slice(&result.ir).expect("should deserialize Document");
+        assert!(
+            doc.resolved_styles.is_none(),
+            "no styles.xml → resolved_styles must stay None"
+        );
+        assert!(doc.styles.is_empty());
+        assert!(doc.comments.is_empty());
+    }
+
+    /// W6.3 corpus: comments-annotations-odt-001.odt carries 4
+    /// office:annotation elements → 4 IR comments.
+    #[test]
+    fn test_corpus_odt_document_comments() {
+        let path = format!(
+            "{}/../../corpus/blobs/comments-annotations-odt-001.odt",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let Ok(data) = std::fs::read(&path) else {
+            eprintln!("SKIP: corpus fixture not found at {}", path);
+            return;
+        };
+        let pkg = parse_odf(&data).expect("corpus odt parses");
+        let result = read_odt(&pkg).expect("reader parses corpus odt");
+        let doc: Document = serde_json::from_slice(&result.ir).expect("IR deserializes");
+        assert_eq!(doc.comments.len(), 4, "corpus odt has 4 annotations");
+        assert_eq!(doc.comments[0].comment_id, "anno1");
+        assert_eq!(doc.comments[0].author, "bot-b");
+        assert_eq!(doc.comments[1].comment_id, "anno2");
+        assert_eq!(doc.comments[1].author, "bot-a");
+        let text = |c: &Comment| -> String {
+            c.content
+                .iter()
+                .filter_map(|item| {
+                    if let SectionItem::Paragraph(p) = item {
+                        Some(p.runs.iter().map(|r| r.text.as_str()).collect::<String>())
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        assert!(text(&doc.comments[0]).contains("Comment 1"));
+        assert!(text(&doc.comments[3]).contains("Comment 4"));
+    }
+
+    /// W6.3 corpus: custom-styles-odt-001.odt resolves into non-empty
+    /// paragraph styles.
+    #[test]
+    fn test_corpus_odt_custom_styles_resolved() {
+        let path = format!(
+            "{}/../../corpus/blobs/custom-styles-odt-001.odt",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let Ok(data) = std::fs::read(&path) else {
+            eprintln!("SKIP: corpus fixture not found at {}", path);
+            return;
+        };
+        let pkg = parse_odf(&data).expect("corpus odt parses");
+        let result = read_odt(&pkg).expect("reader parses corpus odt");
+        let doc: Document = serde_json::from_slice(&result.ir).expect("IR deserializes");
+        let resolved = doc
+            .resolved_styles
+            .as_ref()
+            .expect("custom-styles odt should resolve styles");
+        assert!(
+            resolved.para_styles.contains_key("GP Body")
+                && resolved.para_styles.contains_key("GP Head"),
+            "paragraph styles GP Body/GP Head should resolve, got {:?}",
+            resolved.para_styles.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(resolved.para_styles["GP Head"].bold, Some(true));
+        assert_eq!(resolved.para_styles["GP Head"].font_size_pt, Some(16.0));
+        assert!(doc.styles.contains_key("GP Head"));
     }
 }

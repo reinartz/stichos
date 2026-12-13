@@ -11,6 +11,7 @@
 //! - `outline`: outline/tree extraction from /Outlines
 //! - `metadata`: XMP metadata parsing from /Metadata stream
 //! - `form`: AcroForm (interactive form fields) and XFA detection
+//! - `form_fill`: W7 form-fill route (in-place /V Replace)
 //! - `text`: text extraction with word-level bounding boxes
 //! - `qpdf`: external `qpdf --check` integration for PDF validation
 //! - `incremental`: append-only incremental PDF writer (P3-12)
@@ -19,6 +20,7 @@
 pub mod annot;
 pub mod annot_write;
 pub mod form;
+pub mod form_fill;
 pub mod incremental;
 pub mod metadata;
 pub mod outline;

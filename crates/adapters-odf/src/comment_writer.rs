@@ -201,14 +201,31 @@ fn format_annotation_xml(comment: &Comment, _element_id: &gp_core::ir::ElementId
     let date = comment.date.as_deref().unwrap_or("");
     let text = build_annotation_text(&comment.content);
 
+    annotation_xml(None, &creator, date, &text)
+}
+
+/// Build an `<office:annotation>` element (W6.4 op 5 shares this exact shape
+/// with [`format_annotation_xml`] so the `comments::comment_feature_nodes`
+/// reader picks up whatever is written — self-consistent round-trip).
+///
+/// `name`, when present, becomes an `office:name` attribute on the
+/// annotation; `creator`, `date`, and `text` are inserted **verbatim**
+/// (callers escape — `format_annotation_xml` escapes the creator and builds
+/// the text from IR runs).  The `dc:` and `text:` prefixes are declared
+/// inline on the child elements, so the fragment is self-contained: no root
+/// namespace declaration is required (and none is injected).
+pub(crate) fn annotation_xml(name: Option<&str>, creator: &str, date: &str, text: &str) -> String {
+    let name_attr = match name {
+        Some(n) => format!(" office:name=\"{}\"", n),
+        None => String::new(),
+    };
     format!(
         r#"
-<office:annotation>
-  <dc:creator xmlns:dc="http://purl.org/dc/elements/1.1/">{}</dc:creator>
-  <dc:date xmlns:dc="http://purl.org/dc/elements/1.1/">{}</dc:date>
-  <text:p xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">{}</text:p>
-</office:annotation>"#,
-        creator, date, text
+<office:annotation{name_attr}>
+  <dc:creator xmlns:dc="http://purl.org/dc/elements/1.1/">{creator}</dc:creator>
+  <dc:date xmlns:dc="http://purl.org/dc/elements/1.1/">{date}</dc:date>
+  <text:p xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">{text}</text:p>
+</office:annotation>"#
     )
 }
 

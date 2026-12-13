@@ -1314,6 +1314,19 @@ fn test_xlsx_conditional_format_write() {
         cf_type: "cellIs".into(),
         formula: Some(XLSX_CF_MARKER.into()),
         priority: Some(1),
+        rank: None,
+        bottom: None,
+        operator: None,
+        text: None,
+        color: None,
+        min_type: None,
+        min_value: None,
+        mid_type: None,
+        mid_value: None,
+        max_type: None,
+        max_value: None,
+        icon_set: None,
+        reverse: None,
     };
     let writer = adapters_ooxml::xlsx_writer::XlsxPatchWriter::new(&pkg, vec![op]);
     let result = writer.write();
@@ -1603,6 +1616,13 @@ fn test_xlsx_data_validation_write() {
         formula2: None,
         operator: Some("between".into()),
         allow_blank: Some(true),
+        prompt: None,
+        prompt_title: None,
+        error: None,
+        error_title: None,
+        show_input_message: None,
+        show_error_message: None,
+        error_style: None,
     };
     let writer = adapters_ooxml::xlsx_writer::XlsxPatchWriter::new(&pkg, vec![op]);
     let result = writer.write();
@@ -2117,6 +2137,10 @@ fn test_docx_track_delete_write() {
 // ===========================================================================
 
 mod gap_registry {
+    // W3 structural DOCX ops (docx_add_paragraph/add_table/table edits/sections/breaks/
+    // headers-footers/notes/comments/lists/style-ext/cell-props) are not part of this
+    // legacy op×corpus sweep. Their corpus-independent evidence lives in
+    // `tests/capability_guard.rs` and `harness/pyoracle/test_write_parity.py`.
     /// `(op, file, reason)` — the declared, machine-readable coverage gaps.
     ///
     /// Reasons are stable machine-readable strings: `no-resolvable-target:*`
@@ -2307,6 +2331,415 @@ mod gap_registry {
          "input-already-has-marker: input already carries a w:del wrapper, so absent-before of the delete token cannot be proven"),
         ("track_delete", "tracked-changes-docx-003.docx",
          "input-already-has-marker: input already carries a w:del wrapper, so absent-before of the delete token cannot be proven"),
+        // W4 xlsx sweeps: sheet-level ops need >= 2 sheets; unmerge needs an
+        // existing merge; CopySheet v1 refuses internal rels (OOX-E-047).
+        ("delete_sheet", "cjk-text-xlsx-001.xlsx",
+         "no-resolvable-target: workbook has a single sheet; deleting the only sheet is refused (OOX-E-045)"),
+        ("delete_sheet", "comments-annotations-xlsx-001.xlsx",
+         "no-resolvable-target: workbook has a single sheet; deleting the only sheet is refused (OOX-E-045)"),
+        ("delete_sheet", "conditional-formatting-xlsx-001.xlsx",
+         "no-resolvable-target: workbook has a single sheet; deleting the only sheet is refused (OOX-E-045)"),
+        ("delete_sheet", "conditional-formatting-xlsx-002.xlsx",
+         "no-resolvable-target: workbook has a single sheet; deleting the only sheet is refused (OOX-E-045)"),
+        ("delete_sheet", "custom-styles-xlsx-001.xlsx",
+         "no-resolvable-target: workbook has a single sheet; deleting the only sheet is refused (OOX-E-045)"),
+        ("delete_sheet", "embedded-ole-xlsx-001.xlsx",
+         "no-resolvable-target: workbook has a single sheet; deleting the only sheet is refused (OOX-E-045)"),
+        ("delete_sheet", "formulas-cached-xlsx-001.xlsx",
+         "no-resolvable-target: workbook has a single sheet; deleting the only sheet is refused (OOX-E-045)"),
+        ("delete_sheet", "formulas-cached-xlsx-003.xlsx",
+         "no-resolvable-target: workbook has a single sheet; deleting the only sheet is refused (OOX-E-045)"),
+        ("delete_sheet", "huge-cell-text-xlsx-001.xlsx",
+         "no-resolvable-target: workbook has a single sheet; deleting the only sheet is refused (OOX-E-045)"),
+        ("delete_sheet", "huge-cell-text-xlsx-002.xlsx",
+         "no-resolvable-target: workbook has a single sheet; deleting the only sheet is refused (OOX-E-045)"),
+        ("delete_sheet", "long-tables-xlsx-001.xlsx",
+         "no-resolvable-target: workbook has a single sheet; deleting the only sheet is refused (OOX-E-045)"),
+        ("delete_sheet", "long-tables-xlsx-002.xlsx",
+         "no-resolvable-target: workbook has a single sheet; deleting the only sheet is refused (OOX-E-045)"),
+        ("delete_sheet", "merged-cells-xlsx-001.xlsx",
+         "no-resolvable-target: workbook has a single sheet; deleting the only sheet is refused (OOX-E-045)"),
+        ("delete_sheet", "merged-cells-xlsx-002.xlsx",
+         "no-resolvable-target: workbook has a single sheet; deleting the only sheet is refused (OOX-E-045)"),
+        ("delete_sheet", "protected-readonly-xlsx-001.xlsx",
+         "no-resolvable-target: workbook has a single sheet; deleting the only sheet is refused (OOX-E-045)"),
+        ("delete_sheet", "rtl-sheets-xlsx-001.xlsx",
+         "no-resolvable-target: workbook has a single sheet; deleting the only sheet is refused (OOX-E-045)"),
+        ("delete_sheet", "tracked-changes-xlsx-001.xlsx",
+         "no-resolvable-target: workbook has a single sheet; deleting the only sheet is refused (OOX-E-045)"),
+        ("delete_sheet", "unicode-edge-xlsx-001.xlsx",
+         "no-resolvable-target: workbook has a single sheet; deleting the only sheet is refused (OOX-E-045)"),
+        ("unmerge_cells", "cjk-text-xlsx-001.xlsx",
+         "no-resolvable-target: worksheet declares no mergeCell to unmerge"),
+        ("unmerge_cells", "comments-annotations-xlsx-001.xlsx",
+         "no-resolvable-target: worksheet declares no mergeCell to unmerge"),
+        ("unmerge_cells", "conditional-formatting-xlsx-001.xlsx",
+         "no-resolvable-target: worksheet declares no mergeCell to unmerge"),
+        ("unmerge_cells", "conditional-formatting-xlsx-002.xlsx",
+         "no-resolvable-target: worksheet declares no mergeCell to unmerge"),
+        ("unmerge_cells", "custom-styles-xlsx-001.xlsx",
+         "no-resolvable-target: worksheet declares no mergeCell to unmerge"),
+        ("unmerge_cells", "embedded-ole-xlsx-001.xlsx",
+         "no-resolvable-target: worksheet declares no mergeCell to unmerge"),
+        ("unmerge_cells", "formulas-cached-xlsx-001.xlsx",
+         "no-resolvable-target: worksheet declares no mergeCell to unmerge"),
+        ("unmerge_cells", "formulas-cached-xlsx-002.xlsx",
+         "no-resolvable-target: worksheet declares no mergeCell to unmerge"),
+        ("unmerge_cells", "formulas-cached-xlsx-003.xlsx",
+         "no-resolvable-target: worksheet declares no mergeCell to unmerge"),
+        ("unmerge_cells", "huge-cell-text-xlsx-001.xlsx",
+         "no-resolvable-target: worksheet declares no mergeCell to unmerge"),
+        ("unmerge_cells", "huge-cell-text-xlsx-002.xlsx",
+         "no-resolvable-target: worksheet declares no mergeCell to unmerge"),
+        ("unmerge_cells", "long-tables-xlsx-001.xlsx",
+         "no-resolvable-target: worksheet declares no mergeCell to unmerge"),
+        ("unmerge_cells", "long-tables-xlsx-002.xlsx",
+         "no-resolvable-target: worksheet declares no mergeCell to unmerge"),
+        ("unmerge_cells", "protected-readonly-xlsx-001.xlsx",
+         "no-resolvable-target: worksheet declares no mergeCell to unmerge"),
+        ("unmerge_cells", "rtl-sheets-xlsx-001.xlsx",
+         "no-resolvable-target: worksheet declares no mergeCell to unmerge"),
+        ("unmerge_cells", "rtl-sheets-xlsx-002.xlsx",
+         "no-resolvable-target: worksheet declares no mergeCell to unmerge"),
+        ("unmerge_cells", "tracked-changes-xlsx-001.xlsx",
+         "no-resolvable-target: worksheet declares no mergeCell to unmerge"),
+        ("unmerge_cells", "unicode-edge-xlsx-001.xlsx",
+         "no-resolvable-target: worksheet declares no mergeCell to unmerge"),
+        ("copy_sheet", "comments-annotations-xlsx-001.xlsx",
+         "no-resolvable-target: first sheet carries an internal relationship which v1 CopySheet refuses to clone (OOX-E-047)"),
+        // W5 pptx structural ops — empirical applicability (26-file corpus):
+        // add_slide/duplicate_slide/add_shape/delete_shape/add_table/add_run_text
+        // apply corpus-wide (0 gaps). The gaps below are files the op has no valid
+        // target for; the sweep body attempts anyway and the writer honestly
+        // refuses (OOX-E-058) or the strong check catches the no-op.
+        ("pptx_delete_slide", "cjk-text-pptx-001.pptx",
+         "no-resolvable-target: deck has a single slide; deleting the only slide is refused (OOX-E-058)"),
+        ("pptx_delete_slide", "cjk-text-pptx-002.pptx",
+         "no-resolvable-target: deck has a single slide; deleting the only slide is refused (OOX-E-058)"),
+        ("pptx_delete_slide", "comments-annotations-pptx-001.pptx",
+         "no-resolvable-target: deck has a single slide; deleting the only slide is refused (OOX-E-058)"),
+        ("pptx_delete_slide", "comments-annotations-pptx-002.pptx",
+         "no-resolvable-target: deck has a single slide; deleting the only slide is refused (OOX-E-058)"),
+        ("pptx_delete_slide", "custom-styles-pptx-001.pptx",
+         "no-resolvable-target: deck has a single slide; deleting the only slide is refused (OOX-E-058)"),
+        ("pptx_delete_slide", "custom-styles-pptx-002.pptx",
+         "no-resolvable-target: deck has a single slide; deleting the only slide is refused (OOX-E-058)"),
+        ("pptx_delete_slide", "embedded-ole-pptx-001.pptx",
+         "no-resolvable-target: deck has a single slide; deleting the only slide is refused (OOX-E-058)"),
+        ("pptx_delete_slide", "embedded-ole-pptx-002.pptx",
+         "no-resolvable-target: deck has a single slide; deleting the only slide is refused (OOX-E-058)"),
+        ("pptx_delete_slide", "image-textwrap-pptx-001.pptx",
+         "no-resolvable-target: deck has a single slide; deleting the only slide is refused (OOX-E-058)"),
+        ("pptx_delete_slide", "image-textwrap-pptx-002.pptx",
+         "no-resolvable-target: deck has a single slide; deleting the only slide is refused (OOX-E-058)"),
+        ("pptx_delete_slide", "merged-cells-pptx-001.pptx",
+         "no-resolvable-target: deck has a single slide; deleting the only slide is refused (OOX-E-058)"),
+        ("pptx_delete_slide", "merged-cells-pptx-002.pptx",
+         "no-resolvable-target: deck has a single slide; deleting the only slide is refused (OOX-E-058)"),
+        ("pptx_delete_slide", "numbering-restarts-pptx-001.pptx",
+         "no-resolvable-target: deck has a single slide; deleting the only slide is refused (OOX-E-058)"),
+        ("pptx_delete_slide", "numbering-restarts-pptx-002.pptx",
+         "no-resolvable-target: deck has a single slide; deleting the only slide is refused (OOX-E-058)"),
+        ("pptx_delete_slide", "protected-readonly-pptx-001.pptx",
+         "no-resolvable-target: deck has a single slide; deleting the only slide is refused (OOX-E-058)"),
+        ("pptx_delete_slide", "rtl-text-pptx-001.pptx",
+         "no-resolvable-target: deck has a single slide; deleting the only slide is refused (OOX-E-058)"),
+        ("pptx_delete_slide", "rtl-text-pptx-002.pptx",
+         "no-resolvable-target: deck has a single slide; deleting the only slide is refused (OOX-E-058)"),
+        ("pptx_delete_slide", "scanned-ocr-pptx-001.pptx",
+         "no-resolvable-target: deck has a single slide; deleting the only slide is refused (OOX-E-058)"),
+        ("pptx_delete_slide", "scanned-ocr-pptx-002.pptx",
+         "no-resolvable-target: deck has a single slide; deleting the only slide is refused (OOX-E-058)"),
+        ("pptx_delete_slide", "smartart-drawing-pptx-001.pptx",
+         "no-resolvable-target: deck has a single slide; deleting the only slide is refused (OOX-E-058)"),
+        ("pptx_delete_slide", "smartart-drawing-pptx-002.pptx",
+         "no-resolvable-target: deck has a single slide; deleting the only slide is refused (OOX-E-058)"),
+        ("pptx_delete_slide", "unicode-edge-pptx-001.pptx",
+         "no-resolvable-target: deck has a single slide; deleting the only slide is refused (OOX-E-058)"),
+        ("pptx_delete_slide", "unicode-edge-pptx-002.pptx",
+         "no-resolvable-target: deck has a single slide; deleting the only slide is refused (OOX-E-058)"),
+        ("pptx_move_slide", "cjk-text-pptx-001.pptx",
+         "no-resolvable-target: single-slide deck has no slide order to move (identity move stays byte-identical)"),
+        ("pptx_move_slide", "cjk-text-pptx-002.pptx",
+         "no-resolvable-target: single-slide deck has no slide order to move (identity move stays byte-identical)"),
+        ("pptx_move_slide", "comments-annotations-pptx-001.pptx",
+         "no-resolvable-target: single-slide deck has no slide order to move (identity move stays byte-identical)"),
+        ("pptx_move_slide", "comments-annotations-pptx-002.pptx",
+         "no-resolvable-target: single-slide deck has no slide order to move (identity move stays byte-identical)"),
+        ("pptx_move_slide", "custom-styles-pptx-001.pptx",
+         "no-resolvable-target: single-slide deck has no slide order to move (identity move stays byte-identical)"),
+        ("pptx_move_slide", "custom-styles-pptx-002.pptx",
+         "no-resolvable-target: single-slide deck has no slide order to move (identity move stays byte-identical)"),
+        ("pptx_move_slide", "embedded-ole-pptx-001.pptx",
+         "no-resolvable-target: single-slide deck has no slide order to move (identity move stays byte-identical)"),
+        ("pptx_move_slide", "embedded-ole-pptx-002.pptx",
+         "no-resolvable-target: single-slide deck has no slide order to move (identity move stays byte-identical)"),
+        ("pptx_move_slide", "image-textwrap-pptx-001.pptx",
+         "no-resolvable-target: single-slide deck has no slide order to move (identity move stays byte-identical)"),
+        ("pptx_move_slide", "image-textwrap-pptx-002.pptx",
+         "no-resolvable-target: single-slide deck has no slide order to move (identity move stays byte-identical)"),
+        ("pptx_move_slide", "merged-cells-pptx-001.pptx",
+         "no-resolvable-target: single-slide deck has no slide order to move (identity move stays byte-identical)"),
+        ("pptx_move_slide", "merged-cells-pptx-002.pptx",
+         "no-resolvable-target: single-slide deck has no slide order to move (identity move stays byte-identical)"),
+        ("pptx_move_slide", "numbering-restarts-pptx-001.pptx",
+         "no-resolvable-target: single-slide deck has no slide order to move (identity move stays byte-identical)"),
+        ("pptx_move_slide", "numbering-restarts-pptx-002.pptx",
+         "no-resolvable-target: single-slide deck has no slide order to move (identity move stays byte-identical)"),
+        ("pptx_move_slide", "protected-readonly-pptx-001.pptx",
+         "no-resolvable-target: single-slide deck has no slide order to move (identity move stays byte-identical)"),
+        ("pptx_move_slide", "rtl-text-pptx-001.pptx",
+         "no-resolvable-target: single-slide deck has no slide order to move (identity move stays byte-identical)"),
+        ("pptx_move_slide", "rtl-text-pptx-002.pptx",
+         "no-resolvable-target: single-slide deck has no slide order to move (identity move stays byte-identical)"),
+        ("pptx_move_slide", "scanned-ocr-pptx-001.pptx",
+         "no-resolvable-target: single-slide deck has no slide order to move (identity move stays byte-identical)"),
+        ("pptx_move_slide", "scanned-ocr-pptx-002.pptx",
+         "no-resolvable-target: single-slide deck has no slide order to move (identity move stays byte-identical)"),
+        ("pptx_move_slide", "smartart-drawing-pptx-001.pptx",
+         "no-resolvable-target: single-slide deck has no slide order to move (identity move stays byte-identical)"),
+        ("pptx_move_slide", "smartart-drawing-pptx-002.pptx",
+         "no-resolvable-target: single-slide deck has no slide order to move (identity move stays byte-identical)"),
+        ("pptx_move_slide", "unicode-edge-pptx-001.pptx",
+         "no-resolvable-target: single-slide deck has no slide order to move (identity move stays byte-identical)"),
+        ("pptx_move_slide", "unicode-edge-pptx-002.pptx",
+         "no-resolvable-target: single-slide deck has no slide order to move (identity move stays byte-identical)"),
+        ("pptx_delete_table", "cjk-text-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_delete_table", "cjk-text-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_delete_table", "comments-annotations-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_delete_table", "comments-annotations-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_delete_table", "custom-styles-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_delete_table", "custom-styles-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_delete_table", "embedded-ole-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_delete_table", "embedded-ole-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_delete_table", "image-textwrap-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_delete_table", "image-textwrap-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_delete_table", "long-deck-300-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_delete_table", "long-deck-300-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_delete_table", "numbering-restarts-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_delete_table", "numbering-restarts-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_delete_table", "protected-readonly-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_delete_table", "protected-readonly-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_delete_table", "rtl-text-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_delete_table", "rtl-text-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_delete_table", "scanned-ocr-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_delete_table", "scanned-ocr-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_delete_table", "smartart-drawing-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_delete_table", "smartart-drawing-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_delete_table", "unicode-edge-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_delete_table", "unicode-edge-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_row", "cjk-text-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_row", "cjk-text-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_row", "comments-annotations-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_row", "comments-annotations-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_row", "custom-styles-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_row", "custom-styles-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_row", "embedded-ole-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_row", "embedded-ole-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_row", "image-textwrap-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_row", "image-textwrap-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_row", "long-deck-300-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_row", "long-deck-300-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_row", "numbering-restarts-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_row", "numbering-restarts-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_row", "protected-readonly-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_row", "protected-readonly-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_row", "rtl-text-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_row", "rtl-text-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_row", "scanned-ocr-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_row", "scanned-ocr-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_row", "smartart-drawing-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_row", "smartart-drawing-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_row", "unicode-edge-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_row", "unicode-edge-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_col", "cjk-text-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_col", "cjk-text-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_col", "comments-annotations-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_col", "comments-annotations-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_col", "custom-styles-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_col", "custom-styles-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_col", "embedded-ole-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_col", "embedded-ole-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_col", "image-textwrap-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_col", "image-textwrap-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_col", "long-deck-300-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_col", "long-deck-300-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_col", "numbering-restarts-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_col", "numbering-restarts-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_col", "protected-readonly-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_col", "protected-readonly-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_col", "rtl-text-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_col", "rtl-text-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_col", "scanned-ocr-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_col", "scanned-ocr-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_col", "smartart-drawing-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_col", "smartart-drawing-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_col", "unicode-edge-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_col", "unicode-edge-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_set_table_cell_props", "cjk-text-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_set_table_cell_props", "cjk-text-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_set_table_cell_props", "comments-annotations-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_set_table_cell_props", "comments-annotations-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_set_table_cell_props", "custom-styles-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_set_table_cell_props", "custom-styles-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_set_table_cell_props", "embedded-ole-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_set_table_cell_props", "embedded-ole-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_set_table_cell_props", "image-textwrap-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_set_table_cell_props", "image-textwrap-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_set_table_cell_props", "long-deck-300-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_set_table_cell_props", "long-deck-300-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_set_table_cell_props", "numbering-restarts-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_set_table_cell_props", "numbering-restarts-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_set_table_cell_props", "protected-readonly-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_set_table_cell_props", "protected-readonly-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_set_table_cell_props", "rtl-text-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_set_table_cell_props", "rtl-text-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_set_table_cell_props", "scanned-ocr-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_set_table_cell_props", "scanned-ocr-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_set_table_cell_props", "smartart-drawing-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_set_table_cell_props", "smartart-drawing-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_set_table_cell_props", "unicode-edge-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_set_table_cell_props", "unicode-edge-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_set_picture_crop", "cjk-text-pptx-001.pptx",
+         "no-resolvable-target: deck has no picture"),
+        ("pptx_set_picture_crop", "cjk-text-pptx-002.pptx",
+         "no-resolvable-target: deck has no picture"),
+        ("pptx_set_picture_crop", "comments-annotations-pptx-001.pptx",
+         "no-resolvable-target: deck has no picture"),
+        ("pptx_set_picture_crop", "comments-annotations-pptx-002.pptx",
+         "no-resolvable-target: deck has no picture"),
+        ("pptx_set_picture_crop", "custom-styles-pptx-001.pptx",
+         "no-resolvable-target: deck has no picture"),
+        ("pptx_set_picture_crop", "custom-styles-pptx-002.pptx",
+         "no-resolvable-target: deck has no picture"),
+        ("pptx_set_picture_crop", "embedded-ole-pptx-001.pptx",
+         "no-resolvable-target: deck has no picture"),
+        ("pptx_set_picture_crop", "embedded-ole-pptx-002.pptx",
+         "no-resolvable-target: deck has no picture"),
+        ("pptx_set_picture_crop", "long-deck-300-pptx-001.pptx",
+         "no-resolvable-target: deck has no picture"),
+        ("pptx_set_picture_crop", "long-deck-300-pptx-002.pptx",
+         "no-resolvable-target: deck has no picture"),
+        ("pptx_set_picture_crop", "merged-cells-pptx-001.pptx",
+         "no-resolvable-target: deck has no picture"),
+        ("pptx_set_picture_crop", "merged-cells-pptx-002.pptx",
+         "no-resolvable-target: deck has no picture"),
+        ("pptx_set_picture_crop", "numbering-restarts-pptx-001.pptx",
+         "no-resolvable-target: deck has no picture"),
+        ("pptx_set_picture_crop", "numbering-restarts-pptx-002.pptx",
+         "no-resolvable-target: deck has no picture"),
+        ("pptx_set_picture_crop", "protected-readonly-pptx-001.pptx",
+         "no-resolvable-target: deck has no picture"),
+        ("pptx_set_picture_crop", "protected-readonly-pptx-002.pptx",
+         "no-resolvable-target: deck has no picture"),
+        ("pptx_set_picture_crop", "rtl-text-pptx-001.pptx",
+         "no-resolvable-target: deck has no picture"),
+        ("pptx_set_picture_crop", "rtl-text-pptx-002.pptx",
+         "no-resolvable-target: deck has no picture"),
+        ("pptx_set_picture_crop", "smartart-drawing-pptx-001.pptx",
+         "no-resolvable-target: deck has no picture"),
+        ("pptx_set_picture_crop", "smartart-drawing-pptx-002.pptx",
+         "no-resolvable-target: deck has no picture"),
+        ("pptx_set_picture_crop", "unicode-edge-pptx-001.pptx",
+         "no-resolvable-target: deck has no picture"),
+        ("pptx_set_picture_crop", "unicode-edge-pptx-002.pptx",
+         "no-resolvable-target: deck has no picture"),
     ];
 
     /// The declared reason for an `(op, file)` pair, if it is a declared gap.
@@ -2369,14 +2802,33 @@ const XLSX_DV_MARKER: &str = "ZZNETDVF";
 const XLSX_TABLE_MARKER: &str = "ZZNETTABLE";
 const XLSX_VALUE_MARKER: &str = "ZZNETCELLVALUE";
 const XLSX_RICH_MARKER: &str = "ZZNETRICHCELL";
+// W4 sheet-level / comment / formula / merge / shift / sort markers.
+const XLSX_SHEET_MARKER: &str = "ZZNETNEWSHEET";
+const XLSX_RENAME_MARKER: &str = "ZZNETRENAMED";
+const XLSX_COPY_MARKER: &str = "ZZNETCOPY";
+const XLSX_WBPROTECT_PASS: &str = "ZZNETWBPASS";
+const XLSX_COMMENT_MARKER: &str = "ZZNETCOMMENT";
+const XLSX_FORMULA_MARKER: &str = "ZZNETFORMULA";
+const XLSX_MERGE_RANGE: &str = "ZZ100:ZZ102";
 const PPTX_FILL_TOKEN: &str = "val=\"123456\"";
 const PPTX_PIC_MARKER: &str = "ZZNETPIC";
 const PPTX_NOTES_MARKER: &str = "ZZNETNOTES";
 const PPTX_TEXT_MARKER: &str = "ZZNETSLIDETEXT";
 const PPTX_CELL_MARKER: &str = "ZZNETCELLTEXT";
+// W5 pptx structural-op sweep markers (ZZNET-prefixed: absent corpus-wide).
+const PPTX_SHAPE_MARKER: &str = "ZZNETPPTXSHAPE";
+const PPTX_ADDTABLE_MARKER: &str = "ZZNETPXTBCELL";
+const PPTX_TBLROW_MARKER: &str = "ZZNETPXTROWCELL";
+const PPTX_RUN_MARKER: &str = "ZZNETPXRUNTEXT";
+/// `pptx_set_picture_crop` payload: 0.123 → DrawingML thousandths-of-percent
+/// `l="12300"` (verified absent corpus-wide).
+const PPTX_CROP_LEFT: f64 = 0.123;
+const PPTX_CROP_MARKER: &str = "l=\"12300\"";
 /// Slide/shape id that resolves in no deck — used when a file has no real
 /// target, so the attempt is still made (and honestly rejected).
 const UNRESOLVABLE_ID: &str = "zznet-no-such-id";
+/// W8 xml_patch escape-hatch sweep marker (ZZNET-prefixed: absent corpus-wide).
+const XML_PATCH_MARKER: &str = "ZZNETXMLPATCH";
 
 // ---------------------------------------------------------------------------
 // Extra byte-level structure helpers
@@ -2845,6 +3297,184 @@ fn pptx_table_cell(pkg: &OpcPkg) -> Option<(String, usize, usize)> {
     None
 }
 
+/// Like [`pptx_text_shape`] but also returns the slide's `sldIdLst` ordinal
+/// (IR slide order IS the `sldIdLst` order).
+fn pptx_text_shape_ord(pkg: &OpcPkg) -> Option<(String, String, usize)> {
+    let pres = ir_pres(pkg);
+    for (i, slide) in pres.slides.iter().enumerate() {
+        for el in &slide.elements {
+            if el.text.as_deref().is_some_and(|t| !t.is_empty()) {
+                return Some((slide.id.to_string(), el.id.to_string(), i));
+            }
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// W5 pptx structural helpers (byte-level, part-map based)
+// ---------------------------------------------------------------------------
+
+/// The `Target` of relationship `rid` within one `.rels` part's text.
+fn rels_target(rels: &str, rid: &str) -> Option<String> {
+    let at = rels.find(&format!("Id=\"{rid}\""))?;
+    let rest = &rels[at..];
+    let elem_end = rest.find('>')?;
+    let elem = &rest[..elem_end];
+    let tpos = elem.find("Target=\"")? + "Target=\"".len();
+    let target = elem[tpos..].split('"').next()?;
+    Some(target.to_string())
+}
+
+/// Slide part URIs in `sldIdLst` order — the deck's slide order.
+fn pptx_sld_order(parts: &BTreeMap<String, Vec<u8>>) -> Vec<String> {
+    let (Some(pres), Some(rels)) = (
+        part_text_of(parts, "ppt/presentation.xml"),
+        part_text_of(parts, "ppt/_rels/presentation.xml.rels"),
+    ) else {
+        return Vec::new();
+    };
+    let Some(start) = pres.find("<p:sldIdLst>") else {
+        return Vec::new();
+    };
+    let Some(end) = pres[start..].find("</p:sldIdLst>") else {
+        return Vec::new();
+    };
+    let lst = &pres[start..start + end];
+    let mut out = Vec::new();
+    for chunk in lst.split("<p:sldId ").skip(1) {
+        let Some(rid) = chunk
+            .split("r:id=\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+        else {
+            continue;
+        };
+        let Some(target) = rels_target(&rels, rid) else {
+            continue;
+        };
+        let uri = match target.strip_prefix('/') {
+            Some(stripped) => stripped.to_string(),
+            None => format!("ppt/{target}"),
+        };
+        out.push(uri);
+    }
+    out
+}
+
+/// Number of `<p:sldId>` entries the presentation part declares.
+fn pptx_sld_id_count(parts: &BTreeMap<String, Vec<u8>>) -> usize {
+    part_text_of(parts, "ppt/presentation.xml")
+        .map(|t| t.matches("<p:sldId ").count())
+        .unwrap_or(0)
+}
+
+/// `(sldIdLst ordinal, part URI)` of the first slide carrying an `<a:tbl>`.
+fn pptx_table_slide(parts: &BTreeMap<String, Vec<u8>>) -> Option<(usize, String)> {
+    pptx_sld_order(parts)
+        .into_iter()
+        .enumerate()
+        .find_map(|(i, uri)| {
+            let t = part_text_of(parts, &uri)?;
+            t.contains("<a:tbl>").then_some((i, uri))
+        })
+}
+
+/// `(sldIdLst ordinal, cNvPr id)` of the first `<p:pic>` in the deck.
+fn pptx_first_pic(parts: &BTreeMap<String, Vec<u8>>) -> Option<(usize, String)> {
+    for (i, uri) in pptx_sld_order(parts).iter().enumerate() {
+        let Some(text) = part_text_of(parts, uri) else {
+            continue;
+        };
+        let Some(pic_at) = text.find("<p:pic>") else {
+            continue;
+        };
+        let rest = &text[pic_at..];
+        let Some(id_at) = rest.find("cNvPr id=\"") else {
+            continue;
+        };
+        let id: String = rest[id_at + "cNvPr id=\"".len()..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if id.is_empty() {
+            continue;
+        }
+        return Some((i, id));
+    }
+    None
+}
+
+/// Count of `<name>` elements (boundary-checked: the character after the tag
+/// name must be `>`, a space or `/`, so `a:tc` never matches `a:tcPr`).
+fn count_elem(text: &str, name: &str) -> usize {
+    let open = format!("<{name}");
+    let mut n = 0;
+    let mut from = 0;
+    while let Some(rel) = text[from..].find(&open) {
+        let at = from + rel;
+        let after = &text[at + open.len()..];
+        if after.starts_with('>') || after.starts_with(' ') || after.starts_with('/') {
+            n += 1;
+        }
+        from = at + 1;
+    }
+    n
+}
+
+/// Raw text of every `<a:t>` element, in document order.
+fn extract_a_t(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(rel) = text[from..].find("<a:t>") {
+        let at = from + rel + "<a:t>".len();
+        let Some(end) = text[at..].find("</a:t>") else {
+            break;
+        };
+        out.push(text[at..at + end].to_string());
+        from = at + end;
+    }
+    out
+}
+
+/// Occurrences of `needle` as a substring across every part of the package.
+fn package_count(parts: &BTreeMap<String, Vec<u8>>, needle: &str) -> usize {
+    parts
+        .values()
+        .map(|b| String::from_utf8_lossy(b).matches(needle).count())
+        .sum()
+}
+
+/// The first non-whitespace `<a:t>` text of `slide_uri`, when it occurs
+/// EXACTLY once package-wide — a removal payload only the deleted subtree
+/// carries. Only the FIRST candidate is considered: later runs may belong to
+/// shapes the op does not touch.
+fn pptx_unique_a_t(parts: &BTreeMap<String, Vec<u8>>, slide_uri: &str) -> Option<String> {
+    let text = part_text_of(parts, slide_uri)?;
+    let cand = extract_a_t(&text)
+        .into_iter()
+        .find(|t| !t.trim().is_empty())?;
+    (package_count(parts, &cand) == 1).then_some(cand)
+}
+
+/// First package-unique non-whitespace `<a:t>` inside the first `<a:tbl>`
+/// subtree of `slide_uri` — the table-delete removal payload. Every candidate
+/// here lies inside the deleted table, so scanning onward is safe.
+fn pptx_tbl_unique_a_t(parts: &BTreeMap<String, Vec<u8>>, slide_uri: &str) -> Option<String> {
+    let text = part_text_of(parts, slide_uri)?;
+    let start = text.find("<a:tbl>")? + "<a:tbl>".len();
+    let end = start + text[start..].find("</a:tbl>")?;
+    for cand in extract_a_t(&text[start..end]) {
+        if cand.trim().is_empty() {
+            continue;
+        }
+        if package_count(parts, &cand) == 1 {
+            return Some(cand);
+        }
+    }
+    None
+}
+
 // ---------------------------------------------------------------------------
 // Sweep harness
 // ---------------------------------------------------------------------------
@@ -2930,6 +3560,49 @@ fn sweep_apply(
         removed,
     )
     .map_err(note)
+}
+
+/// W8: apply ops through the FULL executor (`OoxmlExecutor::execute`).  The
+/// legacy `apply_ops` path drives the format writers directly — they treat
+/// `PatchOp::XmlPatch` as already applied by the executor's package
+/// pre-pass, so the escape hatch can only be swept through this path.
+fn apply_ops_executor(
+    f: &SweepFile,
+    format: gp_core::executor::FormatType,
+    ops: Vec<gp_core::patch::PatchOp>,
+) -> Result<(Vec<u8>, Vec<gp_core::diagnostics::Diagnostic>), String> {
+    let result = adapters_ooxml::executor::OoxmlExecutor::default().execute(&f.data, format, &ops);
+    if result.accepted {
+        Ok((result.output, result.diagnostics))
+    } else {
+        let codes: Vec<String> = result
+            .diagnostics
+            .iter()
+            .map(|d| format!("{}({:?}): {}", d.code, d.severity, d.message))
+            .collect();
+        Err(format!("executor rejected the batch: {codes:?}"))
+    }
+}
+
+/// [`sweep_apply`] variant routing through the executor (W8 xml_patch).
+fn sweep_apply_executor(
+    f: &SweepFile,
+    format: gp_core::executor::FormatType,
+    op_name: &str,
+    ops: Vec<gp_core::patch::PatchOp>,
+    marker: Option<&str>,
+) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let (output, diagnostics) = apply_ops_executor(f, format, ops)?;
+    check_apply_strong(
+        &f.data,
+        &f.parts,
+        &output,
+        &diagnostics,
+        &format!("{op_name} × {}", f.name),
+        None,
+        marker,
+        None,
+    )
 }
 
 /// Fold a "no valid target" resolution into a fallback operand that the writer
@@ -3643,6 +4316,19 @@ fn sweep_xlsx_set_conditional_format() {
             cf_type: "cellIs".into(),
             formula: Some(XLSX_CF_MARKER.into()),
             priority: Some(1),
+            rank: None,
+            bottom: None,
+            operator: None,
+            text: None,
+            color: None,
+            min_type: None,
+            min_value: None,
+            mid_type: None,
+            mid_value: None,
+            max_type: None,
+            max_value: None,
+            icon_set: None,
+            reverse: None,
         };
         let out = sweep_apply(
             f,
@@ -3798,6 +4484,13 @@ fn sweep_xlsx_set_data_validation() {
             formula2: None,
             operator: Some("between".into()),
             allow_blank: Some(true),
+            prompt: None,
+            prompt_title: None,
+            error: None,
+            error_title: None,
+            show_input_message: None,
+            show_error_message: None,
+            error_style: None,
         };
         let out = sweep_apply(
             f,
@@ -3930,6 +4623,679 @@ fn sweep_xlsx_set_cell_rich() {
             note.as_deref(),
         )?;
         check_string_payload(&out, XLSX_RICH_MARKER, "set_cell_rich")
+    });
+}
+
+// ===========================================================================
+// W4 XLSX structural sweeps — sheet ops, comments, formulas, merges,
+// row/col shifts, sort (all corpus .xlsx files)
+// ===========================================================================
+
+/// 0-based (row, col) parsed from an A1-style reference.
+fn parse_a1_ref(r: &str) -> Option<(usize, usize)> {
+    let col_end = r.find(|c: char| c.is_ascii_digit()).unwrap_or(r.len());
+    let col_str = &r[..col_end];
+    let row_str = &r[col_end..];
+    if col_str.is_empty() || row_str.is_empty() {
+        return None;
+    }
+    let row: usize = row_str.parse().ok()?;
+    let mut col = 0usize;
+    for b in col_str.bytes() {
+        if !b.is_ascii_uppercase() {
+            return None;
+        }
+        col = col * 26 + (b - b'A' + 1) as usize;
+    }
+    if row == 0 || col == 0 {
+        return None;
+    }
+    Some((row - 1, col - 1))
+}
+
+/// The bounding box "A1:{maxcol}{maxrow}" of the first sheet's cells.
+fn w4_data_box(sheet: &Option<gp_core::ir::Spreadsheet>) -> Option<String> {
+    let sh = sheet.as_ref().and_then(|s| s.sheets.first())?;
+    let mut max_row = 0usize;
+    let mut max_col = 0usize;
+    for r in &sh.rows {
+        for c in &r.cells {
+            max_row = max_row.max(c.row);
+            max_col = max_col.max(c.col);
+        }
+    }
+    if max_row == 0 && max_col == 0 {
+        return None;
+    }
+    Some(format!("A1:{}", cell_ref_a1(max_row, max_col)))
+}
+
+/// The A1 range of the first merged range of the first sheet.
+fn w4_first_merge(sheet: &Option<gp_core::ir::Spreadsheet>) -> Option<String> {
+    let sh = sheet.as_ref().and_then(|s| s.sheets.first())?;
+    let m = sh.merged_ranges.first()?;
+    Some(format!(
+        "{}:{}",
+        cell_ref_a1(m.start_row, m.start_col),
+        cell_ref_a1(m.end_row, m.end_col)
+    ))
+}
+
+/// Count of <row> elements in a worksheet part.
+fn count_rows(xml: &str) -> usize {
+    xml.matches("<row ").count() + xml.matches("<row>").count()
+}
+
+/// The <sheet name="..."> sequence of a workbook.xml.
+fn sheet_name_order(wb: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut from = 0usize;
+    while let Some(rel) = wb[from..].find("<sheet ") {
+        let start = from + rel;
+        let rest = &wb[start..];
+        let end = match rest.find('>') {
+            Some(e) => e,
+            None => break,
+        };
+        let tag = &rest[..=end];
+        from = start + 1;
+        if let Some(name) = attr_of_tag(tag, "name") {
+            out.push(name);
+        }
+    }
+    out
+}
+
+#[test]
+fn sweep_xlsx_add_sheet() {
+    run_sweep("add_sheet", "xlsx", |f| {
+        let (sheet, note) = sweep_xlsx_sheet(f);
+        let _ = sheet; // AddSheet appends a fresh sheet; no source needed
+        let op = PatchOp::AddSheet {
+            sheet_name: XLSX_SHEET_MARKER.into(),
+            position: None,
+        };
+        let out = sweep_apply(
+            f,
+            "xlsx",
+            "add_sheet",
+            vec![op],
+            Some(XLSX_SHEET_MARKER),
+            None,
+            note.as_deref(),
+        )?;
+        let wb = part_text_of(&out, "xl/workbook.xml")
+            .ok_or_else(|| "add_sheet: workbook.xml missing from output".to_string())?;
+        check_chain(
+            &wb,
+            XLSX_SHEET_MARKER,
+            &["sheet", "sheets", "workbook"],
+            "add_sheet",
+        )
+    });
+}
+
+#[test]
+fn sweep_xlsx_rename_sheet() {
+    run_sweep("rename_sheet", "xlsx", |f| {
+        let (sheet, note) = sweep_xlsx_sheet(f);
+        let op = PatchOp::RenameSheet {
+            sheet_name: sheet.clone(),
+            new_name: XLSX_RENAME_MARKER.into(),
+        };
+        let out = sweep_apply(
+            f,
+            "xlsx",
+            "rename_sheet",
+            vec![op],
+            Some(XLSX_RENAME_MARKER),
+            None,
+            note.as_deref(),
+        )?;
+        let wb = part_text_of(&out, "xl/workbook.xml")
+            .ok_or_else(|| "rename_sheet: workbook.xml missing from output".to_string())?;
+        check_chain(
+            &wb,
+            XLSX_RENAME_MARKER,
+            &["sheet", "sheets", "workbook"],
+            "rename_sheet",
+        )
+    });
+}
+
+#[test]
+fn sweep_xlsx_copy_sheet() {
+    run_sweep("copy_sheet", "xlsx", |f| {
+        let (sheet, note) = sweep_xlsx_sheet(f);
+        // v1 CopySheet clones EXTERNAL rels only: a first sheet carrying an
+        // internal relationship (comments, drawings, oleObjects) has no valid
+        // copy source (OOX-E-047).
+        let sheet_uri = xlsx_sheet_uri(&f.data, &sheet);
+        let rels_uri = format!(
+            "xl/worksheets/_rels/{}.rels",
+            sheet_uri.rsplit('/').next().unwrap_or("")
+        );
+        let internal_rels = f
+            .parts
+            .get(&rels_uri)
+            .map(|b| {
+                let t = String::from_utf8_lossy(b);
+                t.split("<Relationship")
+                    .skip(1)
+                    .any(|r| !r.contains("TargetMode=\"External\""))
+            })
+            .unwrap_or(false);
+        let (source, note) = if internal_rels {
+            (
+                "ZZNET-NO-SUCH-SHEET".to_string(),
+                Some("no-resolvable-target: first sheet carries an internal relationship which v1 CopySheet refuses to clone (OOX-E-047)".to_string()),
+            )
+        } else {
+            (sheet.clone(), note)
+        };
+        let op = PatchOp::CopySheet {
+            sheet_name: source,
+            new_name: XLSX_COPY_MARKER.into(),
+        };
+        let out = sweep_apply(
+            f,
+            "xlsx",
+            "copy_sheet",
+            vec![op],
+            Some(XLSX_COPY_MARKER),
+            None,
+            note.as_deref(),
+        )?;
+        let wb = part_text_of(&out, "xl/workbook.xml")
+            .ok_or_else(|| "copy_sheet: workbook.xml missing from output".to_string())?;
+        check_chain(
+            &wb,
+            XLSX_COPY_MARKER,
+            &["sheet", "sheets", "workbook"],
+            "copy_sheet",
+        )
+    });
+}
+
+#[test]
+fn sweep_xlsx_delete_sheet() {
+    run_sweep("delete_sheet", "xlsx", |f| {
+        let sheet_ir = ir_sheet(&f.pkg);
+        let names = xlsx_sheet_names(&sheet_ir);
+        // Delete the LAST sheet (least likely to be referenced by formulas in
+        // other sheets). Single-sheet workbooks refuse (OOX-E-045) — a gap.
+        let (target, note) = match names.last() {
+            Some(n) if names.len() >= 2 => (n.clone(), None),
+            Some(n) => (
+                n.clone(),
+                Some("no-resolvable-target: workbook has a single sheet; deleting the only sheet is refused (OOX-E-045)".to_string()),
+            ),
+            None => (
+                "ZZNET-NO-SUCH-SHEET".to_string(),
+                Some("no-resolvable-target: spreadsheet IR exposes no sheet".to_string()),
+            ),
+        };
+        let op = PatchOp::DeleteSheet {
+            sheet_name: target.clone(),
+        };
+        sweep_apply(
+            f,
+            "xlsx",
+            "delete_sheet",
+            vec![op],
+            None,
+            Some(&target),
+            note.as_deref(),
+        )
+        .map(|_| ())
+    });
+}
+
+#[test]
+fn sweep_xlsx_reorder_sheet() {
+    run_sweep("reorder_sheet", "xlsx", |f| {
+        let sheet_ir = ir_sheet(&f.pkg);
+        let names = xlsx_sheet_names(&sheet_ir);
+        // Move the LAST sheet to the front (a real move). Single-sheet
+        // workbooks have no sheet order to reorder.
+        let (target, note) = if names.len() >= 2 {
+            (names.last().cloned().unwrap_or_default(), None)
+        } else if let Some(only) = names.first() {
+            (
+                only.clone(),
+                Some(
+                    "no-resolvable-target: single-sheet workbook has no sheet order to reorder"
+                        .to_string(),
+                ),
+            )
+        } else {
+            (
+                "ZZNET-NO-SUCH-SHEET".to_string(),
+                Some("no-resolvable-target: spreadsheet IR exposes no sheet".to_string()),
+            )
+        };
+        let op = PatchOp::ReorderSheet {
+            sheet_name: target.clone(),
+            position: 0,
+        };
+        let out = sweep_apply(
+            f,
+            "xlsx",
+            "reorder_sheet",
+            vec![op],
+            None,
+            None,
+            note.as_deref(),
+        )?;
+        if names.len() < 2 {
+            return Ok(());
+        }
+        let wb = part_text_of(&out, "xl/workbook.xml")
+            .ok_or_else(|| "reorder_sheet: workbook.xml missing from output".to_string())?;
+        let order = sheet_name_order(&wb);
+        if order.first().map(String::as_str) != Some(target.as_str()) {
+            return Err(format!(
+                "reorder_sheet: expected {target} first, got {order:?}"
+            ));
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn sweep_xlsx_set_workbook_protection() {
+    run_sweep("set_workbook_protection", "xlsx", |f| {
+        let op = PatchOp::SetWorkbookProtection {
+            password: Some(XLSX_WBPROTECT_PASS.into()),
+            protect_structure: Some(true),
+            protect_windows: None,
+        };
+        let out = sweep_apply(
+            f,
+            "xlsx",
+            "set_workbook_protection",
+            vec![op],
+            Some(XLSX_WBPROTECT_PASS),
+            None,
+            None,
+        )?;
+        let wb = part_text_of(&out, "xl/workbook.xml")
+            .ok_or_else(|| "set_workbook_protection: workbook.xml missing".to_string())?;
+        check_chain(
+            &wb,
+            XLSX_WBPROTECT_PASS,
+            &["workbookProtection", "workbook"],
+            "set_workbook_protection",
+        )
+    });
+}
+
+#[test]
+fn sweep_xlsx_set_cell_comment() {
+    run_sweep("set_cell_comment", "xlsx", |f| {
+        let (sheet, snote) = sweep_xlsx_sheet(f);
+        let (cell, cnote) = sweep_xlsx_cell(f, false);
+        let note = snote.or(cnote);
+        let op = PatchOp::SetCellComment {
+            sheet_name: sheet,
+            cell_ref: cell,
+            text: XLSX_COMMENT_MARKER.into(),
+            author: Some("ZZNETCAuthor".into()),
+        };
+        let out = sweep_apply(
+            f,
+            "xlsx",
+            "set_cell_comment",
+            vec![op],
+            Some(XLSX_COMMENT_MARKER),
+            None,
+            note.as_deref(),
+        )?;
+        // The comment text lives in the sheet's comments part.
+        let comments_uri = out
+            .keys()
+            .find(|u| u.contains("comments") && u.ends_with(".xml") && !u.contains("_rels/"))
+            .cloned()
+            .ok_or_else(|| "set_cell_comment: no comments part in output".to_string())?;
+        let xml = part_text_of(&out, &comments_uri).unwrap_or_default();
+        check_chain(
+            &xml,
+            XLSX_COMMENT_MARKER,
+            &["t", "r", "text", "comment", "commentList", "comments"],
+            "set_cell_comment",
+        )
+    });
+}
+
+#[test]
+fn sweep_xlsx_write_formula() {
+    run_sweep("write_formula", "xlsx", |f| {
+        let (cell, note) = sweep_xlsx_cell(f, false);
+        let op = PatchOp::WriteFormula {
+            cell_ref: cell,
+            formula: format!("{}+1", XLSX_FORMULA_MARKER),
+        };
+        let out = sweep_apply(
+            f,
+            "xlsx",
+            "write_formula",
+            vec![op],
+            Some(XLSX_FORMULA_MARKER),
+            None,
+            note.as_deref(),
+        )?;
+        check_string_payload(&out, XLSX_FORMULA_MARKER, "write_formula")
+    });
+}
+
+#[test]
+fn sweep_xlsx_merge_cells() {
+    run_sweep("merge_cells", "xlsx", |f| {
+        let (sheet, note) = sweep_xlsx_sheet(f);
+        let op = PatchOp::MergeCells {
+            sheet_name: sheet.clone(),
+            range: XLSX_MERGE_RANGE.into(),
+        };
+        let out = sweep_apply(
+            f,
+            "xlsx",
+            "merge_cells",
+            vec![op],
+            Some(XLSX_MERGE_RANGE),
+            None,
+            note.as_deref(),
+        )?;
+        let uri = xlsx_sheet_uri(&f.data, &sheet);
+        let xml = part_text_of(&out, &uri)
+            .ok_or_else(|| format!("merge_cells: {uri} missing from output"))?;
+        check_chain(
+            &xml,
+            XLSX_MERGE_RANGE,
+            &["mergeCell", "mergeCells", "worksheet"],
+            "merge_cells",
+        )
+    });
+}
+
+#[test]
+fn sweep_xlsx_unmerge_cells() {
+    run_sweep("unmerge_cells", "xlsx", |f| {
+        let sheet_ir = ir_sheet(&f.pkg);
+        let (range, note) = match w4_first_merge(&sheet_ir) {
+            Some(r) => (r, None),
+            None => (
+                "ZZ900:ZZ901".to_string(),
+                Some(
+                    "no-resolvable-target: worksheet declares no mergeCell to unmerge".to_string(),
+                ),
+            ),
+        };
+        let (sheet, snote) = sweep_xlsx_sheet(f);
+        let note = note.or(snote);
+        let op = PatchOp::UnmergeCells {
+            sheet_name: sheet,
+            range: range.clone(),
+        };
+        // removal op: the mergeCell entry must be present before, gone after
+        // (the full opening-tag prefix is specific to the mergeCell element).
+        let gone = format!("<mergeCell ref=\"{}\"", range);
+        sweep_apply(
+            f,
+            "xlsx",
+            "unmerge_cells",
+            vec![op],
+            None,
+            Some(&gone),
+            note.as_deref(),
+        )
+        .map(|_| ())
+    });
+}
+
+#[test]
+fn sweep_xlsx_insert_rows() {
+    run_sweep("insert_rows", "xlsx", |f| {
+        let (sheet, note) = sweep_xlsx_sheet(f);
+        let uri = xlsx_sheet_uri(&f.data, &sheet);
+        let before = part_text_of(&f.parts, &uri)
+            .map(|x| count_rows(&x))
+            .unwrap_or(0);
+        let op = PatchOp::InsertRows {
+            sheet_name: sheet,
+            at: 1,
+            count: 1,
+        };
+        let out = sweep_apply(
+            f,
+            "xlsx",
+            "insert_rows",
+            vec![op],
+            None,
+            None,
+            note.as_deref(),
+        )?;
+        let after_xml = part_text_of(&out, &uri)
+            .ok_or_else(|| format!("insert_rows: {uri} missing from output"))?;
+        let after = count_rows(&after_xml);
+        if after != before + 1 {
+            return Err(format!(
+                "insert_rows: row count {before} -> {after}, expected +1"
+            ));
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn sweep_xlsx_delete_rows() {
+    run_sweep("delete_rows", "xlsx", |f| {
+        let (sheet, note) = sweep_xlsx_sheet(f);
+        let uri = xlsx_sheet_uri(&f.data, &sheet);
+        let before = part_text_of(&f.parts, &uri)
+            .map(|x| count_rows(&x))
+            .unwrap_or(0);
+        let op = PatchOp::DeleteRows {
+            sheet_name: sheet,
+            at: 1,
+            count: 1,
+        };
+        let out = sweep_apply(
+            f,
+            "xlsx",
+            "delete_rows",
+            vec![op],
+            None,
+            None,
+            note.as_deref(),
+        )?;
+        let after_xml = part_text_of(&out, &uri)
+            .ok_or_else(|| format!("delete_rows: {uri} missing from output"))?;
+        let after = count_rows(&after_xml);
+        if after != before.saturating_sub(1) {
+            return Err(format!(
+                "delete_rows: row count {before} -> {after}, expected -1"
+            ));
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn sweep_xlsx_insert_cols() {
+    run_sweep("insert_cols", "xlsx", |f| {
+        let (sheet, note) = sweep_xlsx_sheet(f);
+        let (cell, cnote) = sweep_xlsx_cell(f, false);
+        let note = note.or(cnote);
+        let op = PatchOp::InsertCols {
+            sheet_name: sheet.clone(),
+            at: 1,
+            count: 1,
+        };
+        let out = sweep_apply(
+            f,
+            "xlsx",
+            "insert_cols",
+            vec![op],
+            None,
+            None,
+            note.as_deref(),
+        )?;
+        // The first cell shifted one column right.
+        let (row, col) =
+            parse_a1_ref(&cell).ok_or_else(|| format!("insert_cols: bad ref {cell}"))?;
+        let shifted = cell_ref_a1(row, col + 1);
+        let uri = xlsx_sheet_uri(&f.data, &sheet);
+        let xml = part_text_of(&out, &uri)
+            .ok_or_else(|| format!("insert_cols: {uri} missing from output"))?;
+        if !xml.contains(&format!("r=\"{shifted}\"")) {
+            return Err(format!(
+                "insert_cols: shifted cell {shifted} not found (orig {cell})"
+            ));
+        }
+        Ok(())
+    });
+}
+
+/// Count `<c>` elements in a worksheet part — all of them, or only those
+/// whose reference lives in column A.
+fn count_cells(xml: &str, column_a_only: bool) -> usize {
+    let mut n = 0usize;
+    let mut from = 0usize;
+    while let Some(at) = xml[from..].find("<c ") {
+        let start = from + at;
+        let rest = &xml[start..];
+        if let Some(ra) = rest.find("r=\"") {
+            let vs = &rest[ra + 3..];
+            if let Some(q) = vs.find('"') {
+                let r = &vs[..q];
+                let letters: String = r.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+                if !column_a_only || letters == "A" {
+                    n += 1;
+                }
+            }
+        }
+        from = start + 1;
+    }
+    n
+}
+
+#[test]
+fn sweep_xlsx_delete_cols() {
+    run_sweep("delete_cols", "xlsx", |f| {
+        let (sheet, note) = sweep_xlsx_sheet(f);
+        // Cells that lived in column A are deleted; cells right of A shift
+        // left into their place. Invariant: output cell count == input cell
+        // count - input column-A cell count (a single-column sheet ends up
+        // empty, which the invariant covers).
+        let op = PatchOp::DeleteCols {
+            sheet_name: sheet.clone(),
+            at: 1,
+            count: 1,
+        };
+        let out = sweep_apply(
+            f,
+            "xlsx",
+            "delete_cols",
+            vec![op],
+            None,
+            None,
+            note.as_deref(),
+        )?;
+        let uri = xlsx_sheet_uri(&f.data, &sheet);
+        let in_xml = part_text_of(&f.parts, &uri)
+            .ok_or_else(|| format!("delete_cols: {uri} missing from input"))?;
+        let out_xml = part_text_of(&out, &uri)
+            .ok_or_else(|| format!("delete_cols: {uri} missing from output"))?;
+        let in_total = count_cells(&in_xml, false);
+        let in_col_a = count_cells(&in_xml, true);
+        let out_total = count_cells(&out_xml, false);
+        if out_total != in_total - in_col_a {
+            return Err(format!(
+                "delete_cols: cell count {in_total} - colA {in_col_a} != output {out_total}"
+            ));
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn sweep_xlsx_sort_range() {
+    run_sweep("sort_range", "xlsx", |f| {
+        let sheet_ir = ir_sheet(&f.pkg);
+        let (range, note) = match w4_data_box(&sheet_ir) {
+            Some(b)
+                if sheet_ir
+                    .as_ref()
+                    .and_then(|s| s.sheets.first())
+                    .map(|sh| sh.rows.len())
+                    .unwrap_or(0)
+                    >= 2 =>
+            {
+                (b, None)
+            }
+            Some(_) => (
+                "A1:A1".to_string(),
+                Some("no-resolvable-target: sheet has a single row — nothing to sort".to_string()),
+            ),
+            None => (
+                "ZZ900:ZZ901".to_string(),
+                Some("no-resolvable-target: sheet has no cells — nothing to sort".to_string()),
+            ),
+        };
+        let (sheet, snote) = sweep_xlsx_sheet(f);
+        let note = note.or(snote);
+        let op = PatchOp::SortRange {
+            sheet_name: sheet,
+            range,
+            sort_col: Some(1),
+            descending: None,
+        };
+        let out = sweep_apply(
+            f,
+            "xlsx",
+            "sort_range",
+            vec![op],
+            None,
+            None,
+            note.as_deref(),
+        )?;
+        // Structural: the output's column-A values are non-decreasing under
+        // the writer's comparison (numeric when all parse, else case-sensitive
+        // string), with empties last.
+        let rebuilt = build_zip(&out);
+        let out_pkg = adapters_ooxml::opc::parse_opc(&rebuilt)
+            .map_err(|_| "sort_range: output is not valid OPC".to_string())?;
+        let out_sheet = ir_sheet(&out_pkg);
+        let Some(sh) = out_sheet.as_ref().and_then(|s| s.sheets.first()) else {
+            return Err("sort_range: output IR exposes no sheet".to_string());
+        };
+        // Column-A keys in row order (a cell with col == 0 is the key cell).
+        let mut keys: Vec<(usize, Option<String>)> = sh
+            .rows
+            .iter()
+            .flat_map(|r| r.cells.iter())
+            .filter(|c| c.col == 0)
+            .map(|c| (c.row, c.value.clone().filter(|v| !v.is_empty())))
+            .collect();
+        keys.sort_by_key(|(row, _)| *row);
+        let nonempty: Vec<&str> = keys.iter().filter_map(|(_, v)| v.as_deref()).collect();
+        let all_numeric = !nonempty.is_empty() && nonempty.iter().all(|v| v.parse::<f64>().is_ok());
+        for w in nonempty.windows(2) {
+            let ok = if all_numeric {
+                let a: f64 = w[0].parse().unwrap_or(f64::NAN);
+                let b: f64 = w[1].parse().unwrap_or(f64::NAN);
+                a <= b
+            } else {
+                w[0] <= w[1]
+            };
+            if !ok {
+                return Err(format!(
+                    "sort_range: column-A keys not ascending: {:?} then {:?}",
+                    w[0], w[1]
+                ));
+            }
+        }
+        Ok(())
     });
 }
 
@@ -4139,6 +5505,721 @@ fn sweep_pptx_set_table_cell_text() {
     });
 }
 
+// ---------------------------------------------------------------------------
+// W5 pptx structural ops — slide lifecycle, shapes, tables, rich text, crops
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sweep_pptx_add_slide() {
+    run_sweep("pptx_add_slide", "pptx", |f| {
+        // layout_ref "0" = the first layout part in package order; every
+        // corpus deck ships slide layouts.
+        let has_layout = f
+            .parts
+            .keys()
+            .any(|u| u.starts_with("ppt/slideLayouts/slideLayout"));
+        let (layout_ref, note) = if has_layout {
+            ("0".to_string(), None)
+        } else {
+            (
+                UNRESOLVABLE_ID.to_string(),
+                Some("no-resolvable-target: deck has no slide layout".to_string()),
+            )
+        };
+        let op = PatchOp::PptxAddSlide {
+            layout_ref,
+            position: None,
+        };
+        let before = pptx_sld_id_count(&f.parts);
+        let out = sweep_apply(
+            f,
+            "pptx",
+            "pptx_add_slide",
+            vec![op],
+            None,
+            None,
+            note.as_deref(),
+        )?;
+        let after = pptx_sld_id_count(&out);
+        if after != before + 1 {
+            return Err(format!(
+                "pptx_add_slide: sldId count {before} -> {after}, expected +1"
+            ));
+        }
+        let added = per_part_changes_maps(&f.parts, &out);
+        if !added
+            .iter()
+            .any(|u| u.starts_with("ppt/slides/slide") && !u.contains("_rels/"))
+        {
+            return Err(format!("pptx_add_slide: no new slide part in {added:?}"));
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn sweep_pptx_delete_slide() {
+    run_sweep("pptx_delete_slide", "pptx", |f| {
+        let order = pptx_sld_order(&f.parts);
+        // Delete the LAST slide (cascade: notesSlide part, orphan media, the
+        // presentation rel and the content-type override). Single-slide decks
+        // refuse (OOX-E-058) — the attempt is still made and honestly rejected.
+        let (slide, removed, note) = match order.last() {
+            Some(last) if order.len() >= 2 => (
+                (order.len() - 1).to_string(),
+                Some(format!("slides/{}", last.rsplit('/').next().unwrap_or(last))),
+                None,
+            ),
+            Some(_) => (
+                "0".to_string(),
+                None,
+                Some(
+                    "no-resolvable-target: deck has a single slide; deleting the only slide is refused (OOX-E-058)"
+                        .to_string(),
+                ),
+            ),
+            None => (
+                UNRESOLVABLE_ID.to_string(),
+                None,
+                Some("no-resolvable-target: presentation declares no slide".to_string()),
+            ),
+        };
+        let op = PatchOp::PptxDeleteSlide { slide_id: slide };
+        let before = pptx_sld_id_count(&f.parts);
+        let out = sweep_apply(
+            f,
+            "pptx",
+            "pptx_delete_slide",
+            vec![op],
+            None,
+            removed.as_deref(),
+            note.as_deref(),
+        )?;
+        let after = pptx_sld_id_count(&out);
+        if after != before - 1 {
+            return Err(format!(
+                "pptx_delete_slide: sldId count {before} -> {after}, expected -1"
+            ));
+        }
+        let out_order = pptx_sld_order(&out);
+        if out_order != order[..order.len() - 1] {
+            return Err(format!(
+                "pptx_delete_slide: expected remaining order {:#?}, got {:#?}",
+                &order[..order.len() - 1],
+                out_order
+            ));
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn sweep_pptx_duplicate_slide() {
+    run_sweep("pptx_duplicate_slide", "pptx", |f| {
+        let order = pptx_sld_order(&f.parts);
+        // Duplicate the FIRST slide (every corpus deck has at least one).
+        let (slide, note) = if order.is_empty() {
+            (
+                UNRESOLVABLE_ID.to_string(),
+                Some("no-resolvable-target: presentation declares no slide".to_string()),
+            )
+        } else {
+            ("0".to_string(), None)
+        };
+        let op = PatchOp::PptxDuplicateSlide { slide_id: slide };
+        let before = pptx_sld_id_count(&f.parts);
+        let out = sweep_apply(
+            f,
+            "pptx",
+            "pptx_duplicate_slide",
+            vec![op],
+            None,
+            None,
+            note.as_deref(),
+        )?;
+        let after = pptx_sld_id_count(&out);
+        if after != before + 1 {
+            return Err(format!(
+                "pptx_duplicate_slide: sldId count {before} -> {after}, expected +1"
+            ));
+        }
+        let added = per_part_changes_maps(&f.parts, &out);
+        let new_slide = added
+            .iter()
+            .find(|u| u.starts_with("ppt/slides/slide") && !u.contains("_rels/"))
+            .cloned()
+            .ok_or_else(|| format!("pptx_duplicate_slide: no new slide part in {added:?}"))?;
+        // The copy carries the source slide's bytes verbatim (media/layout
+        // parts are shared, never copied).
+        if out.get(&new_slide) != f.parts.get(&order[0]) {
+            return Err(
+                "pptx_duplicate_slide: new slide part bytes differ from the source slide"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn sweep_pptx_move_slide() {
+    run_sweep("pptx_move_slide", "pptx", |f| {
+        let order = pptx_sld_order(&f.parts);
+        // Move the LAST slide to position 0 (a real move). Single-slide decks
+        // have no slide order to move — the no-op attempt is made anyway.
+        let (slide, note) = if order.len() >= 2 {
+            ((order.len() - 1).to_string(), None)
+        } else if order.len() == 1 {
+            (
+                "0".to_string(),
+                Some(
+                    "no-resolvable-target: single-slide deck has no slide order to move (position 0 is already the only slot)"
+                        .to_string(),
+                ),
+            )
+        } else {
+            (
+                UNRESOLVABLE_ID.to_string(),
+                Some("no-resolvable-target: presentation declares no slide".to_string()),
+            )
+        };
+        let op = PatchOp::PptxMoveSlide {
+            slide_id: slide,
+            position: 0,
+        };
+        let out = sweep_apply(
+            f,
+            "pptx",
+            "pptx_move_slide",
+            vec![op],
+            None,
+            None,
+            note.as_deref(),
+        )?;
+        if order.len() < 2 {
+            return Ok(());
+        }
+        let out_order = pptx_sld_order(&out);
+        let mut want = vec![order[order.len() - 1].clone()];
+        want.extend_from_slice(&order[..order.len() - 1]);
+        if out_order != want {
+            return Err(format!(
+                "pptx_move_slide: expected order {want:#?}, got {out_order:#?}"
+            ));
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn sweep_pptx_add_shape() {
+    run_sweep("pptx_add_shape", "pptx", |f| {
+        let (slide, note) = target_or_fallback(
+            pptx_slide_id(&f.pkg),
+            UNRESOLVABLE_ID.to_string(),
+            "no-resolvable-target: deck has no slide",
+        );
+        let op = PatchOp::PptxAddShape {
+            slide_id: slide,
+            kind: "textbox".into(),
+            preset: None,
+            text: Some(PPTX_SHAPE_MARKER.into()),
+            runs: None,
+            name: None,
+            x_pt: None,
+            y_pt: None,
+            width_pt: None,
+            height_pt: None,
+            fill_color: None,
+            line_color: None,
+            line_width_pt: None,
+        };
+        let out = sweep_apply(
+            f,
+            "pptx",
+            "pptx_add_shape",
+            vec![op],
+            Some(PPTX_SHAPE_MARKER),
+            None,
+            note.as_deref(),
+        )?;
+        check_chain_in_any_prefix_tail(
+            &out,
+            "ppt/slides/slide",
+            PPTX_SHAPE_MARKER,
+            &["t", "r", "p", "txBody"],
+            &["sp"],
+            "pptx_add_shape",
+        )
+    });
+}
+
+#[test]
+fn sweep_pptx_delete_shape() {
+    run_sweep("pptx_delete_shape", "pptx", |f| {
+        let order = pptx_sld_order(&f.parts);
+        let found = pptx_text_shape_ord(&f.pkg);
+        let (slide, shape) = match &found {
+            Some((s, sh, _)) => (s.clone(), sh.clone()),
+            None => (UNRESOLVABLE_ID.to_string(), UNRESOLVABLE_ID.to_string()),
+        };
+        let note = found
+            .is_none()
+            .then(|| "no-resolvable-target: deck has no shape carrying text".to_string());
+        // Removal payload: the target slide's first package-unique <a:t> (it
+        // always lies inside the deleted shape — the first text shape owns the
+        // first run text in document order). When every candidate collides
+        // (300-slide decks, timestamp-like cell texts) the structural
+        // shape-count check below carries the proof alone.
+        let removed = found.as_ref().and_then(|(_, _, ord)| {
+            order
+                .get(*ord)
+                .and_then(|part| pptx_unique_a_t(&f.parts, part))
+        });
+        let cnv_before: usize = order
+            .iter()
+            .filter_map(|u| part_text_of(&f.parts, u))
+            .map(|t| count_elem(&t, "p:cNvPr"))
+            .sum();
+        let op = PatchOp::PptxDeleteShape {
+            slide_id: slide,
+            shape_id: shape,
+        };
+        let out = sweep_apply(
+            f,
+            "pptx",
+            "pptx_delete_shape",
+            vec![op],
+            None,
+            removed.as_deref(),
+            note.as_deref(),
+        )?;
+        let out_order = pptx_sld_order(&out);
+        let cnv_after: usize = out_order
+            .iter()
+            .filter_map(|u| part_text_of(&out, u))
+            .map(|t| count_elem(&t, "p:cNvPr"))
+            .sum();
+        if cnv_after != cnv_before - 1 {
+            return Err(format!(
+                "pptx_delete_shape: <p:cNvPr> count {cnv_before} -> {cnv_after}, expected -1"
+            ));
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn sweep_pptx_add_table() {
+    run_sweep("pptx_add_table", "pptx", |f| {
+        let (slide, note) = target_or_fallback(
+            pptx_slide_id(&f.pkg),
+            UNRESOLVABLE_ID.to_string(),
+            "no-resolvable-target: deck has no slide",
+        );
+        let op = PatchOp::PptxAddTable {
+            slide_id: slide,
+            rows: 2,
+            cols: 3,
+            data: Some(vec![
+                vec![PPTX_ADDTABLE_MARKER.into(), "b".into(), "c".into()],
+                vec!["d".into(), "e".into(), "f".into()],
+            ]),
+            x_pt: None,
+            y_pt: None,
+            width_pt: None,
+            height_pt: None,
+        };
+        let out = sweep_apply(
+            f,
+            "pptx",
+            "pptx_add_table",
+            vec![op],
+            Some(PPTX_ADDTABLE_MARKER),
+            None,
+            note.as_deref(),
+        )?;
+        check_chain_in_any(
+            &out,
+            "ppt/slides/slide",
+            PPTX_ADDTABLE_MARKER,
+            &["t", "r", "p", "txBody", "tc", "tr", "tbl"],
+            "pptx_add_table",
+        )
+    });
+}
+
+#[test]
+fn sweep_pptx_delete_table() {
+    run_sweep("pptx_delete_table", "pptx", |f| {
+        let found = pptx_table_slide(&f.parts);
+        let (slide, note) = match &found {
+            Some((ord, _)) => (ord.to_string(), None),
+            None => (
+                UNRESOLVABLE_ID.to_string(),
+                Some("no-resolvable-target: deck has no table shape".to_string()),
+            ),
+        };
+        // Removal payload: a package-unique cell text of the deleted table.
+        let removed = found
+            .as_ref()
+            .and_then(|(_, uri)| pptx_tbl_unique_a_t(&f.parts, uri));
+        let tbl_before: usize = pptx_sld_order(&f.parts)
+            .iter()
+            .filter_map(|u| part_text_of(&f.parts, u))
+            .map(|t| count_elem(&t, "a:tbl"))
+            .sum();
+        let op = PatchOp::PptxDeleteTable {
+            slide_id: slide,
+            shape_id: None,
+        };
+        let out = sweep_apply(
+            f,
+            "pptx",
+            "pptx_delete_table",
+            vec![op],
+            None,
+            removed.as_deref(),
+            note.as_deref(),
+        )?;
+        let tbl_after: usize = pptx_sld_order(&out)
+            .iter()
+            .filter_map(|u| part_text_of(&out, u))
+            .map(|t| count_elem(&t, "a:tbl"))
+            .sum();
+        if tbl_after != tbl_before - 1 {
+            return Err(format!(
+                "pptx_delete_table: <a:tbl> count {tbl_before} -> {tbl_after}, expected -1"
+            ));
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn sweep_pptx_add_table_row() {
+    run_sweep("pptx_add_table_row", "pptx", |f| {
+        let found = pptx_table_slide(&f.parts);
+        let (slide, note) = match &found {
+            Some((ord, _)) => (ord.to_string(), None),
+            None => (
+                UNRESOLVABLE_ID.to_string(),
+                Some("no-resolvable-target: deck has no table shape".to_string()),
+            ),
+        };
+        let part = found.as_ref().map(|(_, u)| u.clone()).unwrap_or_default();
+        let tr_before = part_text_of(&f.parts, &part)
+            .map(|t| count_elem(&t, "a:tr"))
+            .unwrap_or(0);
+        let op = PatchOp::PptxAddTableRow {
+            slide_id: slide,
+            shape_id: None,
+            position: None,
+            data: Some(vec![PPTX_TBLROW_MARKER.into()]),
+        };
+        let out = sweep_apply(
+            f,
+            "pptx",
+            "pptx_add_table_row",
+            vec![op],
+            Some(PPTX_TBLROW_MARKER),
+            None,
+            note.as_deref(),
+        )?;
+        check_chain_in_any(
+            &out,
+            "ppt/slides/slide",
+            PPTX_TBLROW_MARKER,
+            &["t", "r", "p", "txBody", "tc", "tr", "tbl"],
+            "pptx_add_table_row",
+        )?;
+        let tr_after = part_text_of(&out, &part)
+            .map(|t| count_elem(&t, "a:tr"))
+            .unwrap_or(0);
+        if tr_after != tr_before + 1 {
+            return Err(format!(
+                "pptx_add_table_row: <a:tr> count {tr_before} -> {tr_after}, expected +1"
+            ));
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn sweep_pptx_add_table_col() {
+    run_sweep("pptx_add_table_col", "pptx", |f| {
+        let found = pptx_table_slide(&f.parts);
+        let (slide, note) = match &found {
+            Some((ord, _)) => (ord.to_string(), None),
+            None => (
+                UNRESOLVABLE_ID.to_string(),
+                Some("no-resolvable-target: deck has no table shape".to_string()),
+            ),
+        };
+        let part = found.as_ref().map(|(_, u)| u.clone()).unwrap_or_default();
+        let counts = |map: &BTreeMap<String, Vec<u8>>| {
+            part_text_of(map, &part).map(|t| {
+                (
+                    count_elem(&t, "a:gridCol"),
+                    count_elem(&t, "a:tc"),
+                    count_elem(&t, "a:tr"),
+                )
+            })
+        };
+        let (gc_before, tc_before, tr_before) = counts(&f.parts).unwrap_or((0, 0, 0));
+        let op = PatchOp::PptxAddTableCol {
+            slide_id: slide,
+            shape_id: None,
+            position: None,
+            width_pt: Some(50.0),
+        };
+        let out = sweep_apply(
+            f,
+            "pptx",
+            "pptx_add_table_col",
+            vec![op],
+            None,
+            None,
+            note.as_deref(),
+        )?;
+        let (gc_after, tc_after, tr_after) = counts(&out).unwrap_or((0, 0, 0));
+        if gc_after != gc_before + 1 {
+            return Err(format!(
+                "pptx_add_table_col: <a:gridCol> count {gc_before} -> {gc_after}, expected +1"
+            ));
+        }
+        if tr_after != tr_before {
+            return Err(format!(
+                "pptx_add_table_col: row count changed {tr_before} -> {tr_after}"
+            ));
+        }
+        // One <a:tc> appended per row.
+        if tc_after != tc_before + tr_after {
+            return Err(format!(
+                "pptx_add_table_col: <a:tc> count {tc_before} -> {tc_after}, expected +{tr_after}"
+            ));
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn sweep_pptx_set_table_cell_props() {
+    run_sweep("pptx_set_table_cell_props", "pptx", |f| {
+        let found = pptx_table_slide(&f.parts);
+        let (slide, note) = match &found {
+            Some((ord, _)) => (ord.to_string(), None),
+            None => (
+                UNRESOLVABLE_ID.to_string(),
+                Some("no-resolvable-target: deck has no table shape".to_string()),
+            ),
+        };
+        let op = PatchOp::PptxSetTableCellProps {
+            slide_id: slide,
+            shape_id: None,
+            row: 0,
+            col: 0,
+            fill_color: Some("123456".into()),
+            bold: None,
+            italic: None,
+            font_size_pt: None,
+            color: None,
+            valign: Some("center".into()),
+            margin_top_pt: None,
+            margin_bottom_pt: None,
+            margin_left_pt: None,
+            margin_right_pt: None,
+        };
+        let out = sweep_apply(
+            f,
+            "pptx",
+            "pptx_set_table_cell_props",
+            vec![op],
+            Some(PPTX_FILL_TOKEN),
+            None,
+            note.as_deref(),
+        )?;
+        check_chain_in_any(
+            &out,
+            "ppt/slides/slide",
+            PPTX_FILL_TOKEN,
+            &["srgbClr", "solidFill", "tcPr", "tc", "tr", "tbl"],
+            "pptx_set_table_cell_props",
+        )
+    });
+}
+
+#[test]
+fn sweep_pptx_add_run_text() {
+    run_sweep("pptx_add_run_text", "pptx", |f| {
+        let (slide, shape, note) = match pptx_text_shape(&f.pkg) {
+            Some((s, sh)) => (s, sh, None),
+            None => (
+                UNRESOLVABLE_ID.to_string(),
+                UNRESOLVABLE_ID.to_string(),
+                Some("no-resolvable-target: deck has no shape carrying text".to_string()),
+            ),
+        };
+        let op = PatchOp::PptxAddRunText {
+            slide_id: slide,
+            shape_id: shape,
+            runs: vec![gp_core::patch::RichRun {
+                text: PPTX_RUN_MARKER.into(),
+                bold: true,
+                italic: false,
+                underline: None,
+                font_name: Some("Inter".into()),
+                font_size_pt: Some(18.0),
+                color: Some("E2483A".into()),
+            }],
+            replace: None,
+        };
+        let out = sweep_apply(
+            f,
+            "pptx",
+            "pptx_add_run_text",
+            vec![op],
+            Some(PPTX_RUN_MARKER),
+            None,
+            note.as_deref(),
+        )?;
+        check_chain_in_any_prefix_tail(
+            &out,
+            "ppt/slides/slide",
+            PPTX_RUN_MARKER,
+            &["t", "r", "p", "txBody"],
+            &["sp", "tc", "graphicFrame"],
+            "pptx_add_run_text",
+        )
+    });
+}
+
+#[test]
+fn sweep_pptx_set_picture_crop() {
+    run_sweep("pptx_set_picture_crop", "pptx", |f| {
+        let found = pptx_first_pic(&f.parts);
+        let (slide, shape, note) = match found {
+            Some((ord, pic_id)) => (ord.to_string(), pic_id, None),
+            None => (
+                UNRESOLVABLE_ID.to_string(),
+                UNRESOLVABLE_ID.to_string(),
+                Some("no-resolvable-target: deck has no picture".to_string()),
+            ),
+        };
+        let op = PatchOp::PptxSetPictureCrop {
+            slide_id: slide,
+            shape_id: shape,
+            crop_left: Some(PPTX_CROP_LEFT),
+            crop_right: None,
+            crop_top: None,
+            crop_bottom: None,
+        };
+        let out = sweep_apply(
+            f,
+            "pptx",
+            "pptx_set_picture_crop",
+            vec![op],
+            Some(PPTX_CROP_MARKER),
+            None,
+            note.as_deref(),
+        )?;
+        check_chain_in_any(
+            &out,
+            "ppt/slides/slide",
+            PPTX_CROP_MARKER,
+            &["srcRect", "blipFill", "pic"],
+            "pptx_set_picture_crop",
+        )
+    });
+}
+
+// ---------------------------------------------------------------------------
+// W8: xml_patch escape-hatch sweep — the executor pre-pass over the whole
+// corpus.  Target: the main part's first stable element (docx body /
+// workbook root / presentation root); attribute value = the ZZNET marker,
+// so "absent before, present after" is a real assertion.
+// ---------------------------------------------------------------------------
+
+fn xml_patch_set_attr_op(part: &str, xpath: &str, attr: &str) -> gp_core::patch::PatchOp {
+    let mut attrs = BTreeMap::new();
+    attrs.insert(attr.to_string(), XML_PATCH_MARKER.to_string());
+    gp_core::patch::PatchOp::XmlPatch {
+        part: part.to_string(),
+        xpath: xpath.to_string(),
+        action: gp_core::patch::XmlPatchAction::SetAttr,
+        xml: None,
+        attrs: Some(attrs),
+    }
+}
+
+#[test]
+fn sweep_docx_xml_patch() {
+    run_sweep("xml_patch", "docx", |f| {
+        let out = sweep_apply_executor(
+            f,
+            gp_core::executor::FormatType::Docx,
+            "xml_patch",
+            vec![xml_patch_set_attr_op(
+                "word/document.xml",
+                "//w:body",
+                "w:guard",
+            )],
+            Some(XML_PATCH_MARKER),
+        )?;
+        let doc = part_text_of(&out, "word/document.xml")
+            .ok_or_else(|| "word/document.xml missing from output".to_string())?;
+        assert!(
+            doc.contains(XML_PATCH_MARKER),
+            "marker not byte-visible in the output body"
+        );
+        Ok(())
+    });
+}
+
+#[test]
+fn sweep_xlsx_xml_patch() {
+    run_sweep("xml_patch", "xlsx", |f| {
+        let out = sweep_apply_executor(
+            f,
+            gp_core::executor::FormatType::Xlsx,
+            "xml_patch",
+            vec![xml_patch_set_attr_op("xl/workbook.xml", "/*", "zznetGuard")],
+            Some(XML_PATCH_MARKER),
+        )?;
+        let wb = part_text_of(&out, "xl/workbook.xml")
+            .ok_or_else(|| "xl/workbook.xml missing from output".to_string())?;
+        assert!(
+            wb.contains(XML_PATCH_MARKER),
+            "marker not byte-visible in the output workbook"
+        );
+        Ok(())
+    });
+}
+
+#[test]
+fn sweep_pptx_xml_patch() {
+    run_sweep("xml_patch", "pptx", |f| {
+        let out = sweep_apply_executor(
+            f,
+            gp_core::executor::FormatType::Pptx,
+            "xml_patch",
+            vec![xml_patch_set_attr_op(
+                "ppt/presentation.xml",
+                "/*",
+                "zznetGuard",
+            )],
+            Some(XML_PATCH_MARKER),
+        )?;
+        let pres = part_text_of(&out, "ppt/presentation.xml")
+            .ok_or_else(|| "ppt/presentation.xml missing from output".to_string())?;
+        assert!(
+            pres.contains(XML_PATCH_MARKER),
+            "marker not byte-visible in the output presentation"
+        );
+        Ok(())
+    });
+}
+
 /// Registry hygiene: every declared gap must name a real sweep op, a corpus
 /// file, and a machine-readable reason; no duplicate `(op, file)` rows.
 #[test]
@@ -4172,6 +6253,39 @@ fn gap_registry_is_consistent() {
         "insert_picture",
         "set_slide_notes",
         "set_table_cell_text",
+        // W4 xlsx structural ops
+        "add_sheet",
+        "rename_sheet",
+        "copy_sheet",
+        "delete_sheet",
+        "reorder_sheet",
+        "set_workbook_protection",
+        "set_cell_comment",
+        "write_formula",
+        "merge_cells",
+        "unmerge_cells",
+        "insert_rows",
+        "delete_rows",
+        "insert_cols",
+        "delete_cols",
+        "sort_range",
+        // W5 pptx structural ops
+        "pptx_add_slide",
+        "pptx_delete_slide",
+        "pptx_duplicate_slide",
+        "pptx_move_slide",
+        "pptx_add_shape",
+        "pptx_delete_shape",
+        "pptx_add_table",
+        "pptx_delete_table",
+        "pptx_add_table_row",
+        "pptx_add_table_col",
+        "pptx_set_table_cell_props",
+        "pptx_add_run_text",
+        "pptx_set_picture_crop",
+        // W8 xml_patch escape hatch (executor-routed sweep; gaps would be
+        // declared here if a corpus file ever refuses the route).
+        "xml_patch",
     ];
     let mut seen: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
     let corpus: Vec<String> = ["docx", "xlsx", "pptx"]
@@ -4205,6 +6319,215 @@ fn gap_registry_is_consistent() {
         "[gap registry] ops={} entries={}",
         gap_registry::ops().len(),
         seen.len()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Op coverage — every new (W3–W8) OOXML write op has at least one acceptance source
+// ---------------------------------------------------------------------------
+
+/// W9 enforcement net: every NEW (W3–W8) OOXML write op dispatched by the
+/// patch executors must be covered by at least one of:
+/// (a) a corpus sweep in THIS file (the op runs over the whole corpus),
+/// (b) a synthetic probe in `tests/capability_guard.rs` (source-checked for
+///     the real `PatchOp::` construction), or
+/// (c) a test in `harness/pyoracle/test_write_parity.py` (source-checked for
+///     the snake_case op name used in the ops JSON).
+///
+/// The W3 docx ops are deliberately OUTSIDE the corpus sweeps (see the
+/// `gap_registry` module header); their corpus-independent evidence lives in
+/// the guard and the pyoracle, and this test is what enforces that.
+///
+/// MAINTENANCE: a NEW write op must be added to `OP_ROUTES` below, or the
+/// forward check will never see it; the variant-existence check pins both
+/// lists to the `PatchOp` enum in `gp-core/src/patch.rs`.
+#[test]
+fn ooxml_op_coverage() {
+    // (wire name, Rust variant, format note)
+    const OP_ROUTES: &[(&str, &str, &str)] = &[
+        // W3 docx structural ops — enforced via guard/pyoracle, NOT sweeps.
+        ("docx_add_paragraph", "DocxAddParagraph", "docx"),
+        ("docx_add_table", "DocxAddTable", "docx"),
+        ("docx_set_table_cell", "DocxSetTableCell", "docx"),
+        ("docx_merge_cells", "DocxMergeCells", "docx"),
+        ("docx_split_cell", "DocxSplitCell", "docx"),
+        ("docx_add_row", "DocxAddRow", "docx"),
+        ("docx_add_col", "DocxAddCol", "docx"),
+        ("docx_set_section_props", "DocxSetSectionProps", "docx"),
+        ("docx_insert_break", "DocxInsertBreak", "docx"),
+        ("docx_set_header_footer", "DocxSetHeaderFooter", "docx"),
+        ("docx_add_note", "DocxAddNote", "docx"),
+        ("docx_reply_comment", "DocxReplyComment", "docx"),
+        ("docx_resolve_comment", "DocxResolveComment", "docx"),
+        ("docx_set_list_props", "DocxSetListProps", "docx"),
+        ("docx_set_style_ext", "DocxSetStyleExt", "docx"),
+        ("docx_set_cell_props", "DocxSetCellProps", "docx"),
+        // W4 xlsx structural ops.
+        ("add_sheet", "AddSheet", "xlsx"),
+        ("delete_sheet", "DeleteSheet", "xlsx"),
+        ("rename_sheet", "RenameSheet", "xlsx"),
+        ("reorder_sheet", "ReorderSheet", "xlsx"),
+        ("copy_sheet", "CopySheet", "xlsx"),
+        ("set_workbook_protection", "SetWorkbookProtection", "xlsx"),
+        ("set_cell_comment", "SetCellComment", "xlsx"),
+        ("write_formula", "WriteFormula", "xlsx"),
+        ("merge_cells", "MergeCells", "xlsx"),
+        ("unmerge_cells", "UnmergeCells", "xlsx"),
+        ("insert_rows", "InsertRows", "xlsx"),
+        ("delete_rows", "DeleteRows", "xlsx"),
+        ("insert_cols", "InsertCols", "xlsx"),
+        ("delete_cols", "DeleteCols", "xlsx"),
+        ("sort_range", "SortRange", "xlsx"),
+        (
+            "set_conditional_format",
+            "SetConditionalFormat",
+            "xlsx (W4-extended)",
+        ),
+        (
+            "set_data_validation",
+            "SetDataValidation",
+            "xlsx (W4-extended)",
+        ),
+        // W5 pptx structural ops.
+        ("pptx_add_slide", "PptxAddSlide", "pptx"),
+        ("pptx_delete_slide", "PptxDeleteSlide", "pptx"),
+        ("pptx_duplicate_slide", "PptxDuplicateSlide", "pptx"),
+        ("pptx_move_slide", "PptxMoveSlide", "pptx"),
+        ("pptx_add_shape", "PptxAddShape", "pptx"),
+        ("pptx_delete_shape", "PptxDeleteShape", "pptx"),
+        ("pptx_add_table", "PptxAddTable", "pptx"),
+        ("pptx_delete_table", "PptxDeleteTable", "pptx"),
+        ("pptx_add_table_row", "PptxAddTableRow", "pptx"),
+        ("pptx_add_table_col", "PptxAddTableCol", "pptx"),
+        ("pptx_set_table_cell_props", "PptxSetTableCellProps", "pptx"),
+        ("pptx_add_run_text", "PptxAddRunText", "pptx"),
+        ("pptx_set_picture_crop", "PptxSetPictureCrop", "pptx"),
+        // W8 escape hatch.
+        ("xml_patch", "XmlPatch", "docx+xlsx+pptx"),
+    ];
+    // (wire name, Rust variant) — legacy routes the pyoracle ODF section also
+    // exercises; known wires for the reverse check, not new-op routes.
+    const LEGACY_WIRES: &[(&str, &str)] = &[
+        ("replace_text", "ReplaceText"),
+        ("delete", "Delete"),
+        ("set_style", "SetStyle"),
+        ("assign_style", "AssignStyle"),
+        ("set_run_props", "SetRunProps"),
+        ("set_cell_value", "SetCellValue"),
+        ("set_shape_props", "SetShapeProps"),
+        ("set_slide_text", "SetSlideText"),
+    ];
+
+    let sweep_src = include_str!("real_corpus_apply.rs");
+    let guard_src = include_str!("capability_guard.rs");
+    let py_src = include_str!("../../../harness/pyoracle/test_write_parity.py");
+    let patch_src = include_str!("../../gp-core/src/patch.rs");
+
+    // Hand-rolled extraction of the ops-JSON wire names from the pyoracle
+    // source: at every `"op"` byte pattern, skip whitespace, expect `:`, skip
+    // whitespace, expect `"`, read until the next `"`.  Deliberately NOT
+    // substring matching: "merge_cells" is a substring of "docx_merge_cells"
+    // and "pptx_add_table" of "pptx_add_table_row", so a `contains` on the
+    // wire name would produce false positives.
+    let bytes = py_src.as_bytes();
+    let mut py_ops: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        if bytes[i..i + 4] != *b"\"op\"" {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 4;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j >= bytes.len() || bytes[j] != b':' {
+            i += 1;
+            continue;
+        }
+        j += 1;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j >= bytes.len() || bytes[j] != b'"' {
+            i += 1;
+            continue;
+        }
+        j += 1;
+        let start = j;
+        while j < bytes.len() && bytes[j] != b'"' {
+            j += 1;
+        }
+        if j >= bytes.len() {
+            break; // unterminated string literal — nothing more to extract
+        }
+        py_ops.insert(py_src[start..j].to_string());
+        i = j + 1;
+    }
+    assert!(
+        py_ops.len() >= 50,
+        "pyoracle op-name extraction found only {} names — the scanner is broken",
+        py_ops.len()
+    );
+
+    // FORWARD: every new route has at least one acceptance source.
+    let mut uncovered: Vec<String> = Vec::new();
+    for (wire, variant, _format) in OP_ROUTES {
+        // (a) corpus sweep: the op is the body of a run_sweep call here.
+        let in_sweep = sweep_src.contains(&format!("run_sweep(\"{wire}\""));
+        // (b) synthetic guard probe: the real PatchOp construction appears.
+        let in_guard = guard_src.contains(&format!("PatchOp::{variant}"));
+        // (c) pyoracle: the snake_case op name appears in the ops JSON.
+        let in_pyoracle = py_ops.contains(*wire);
+        if !in_sweep && !in_guard && !in_pyoracle {
+            uncovered.push(format!("{wire} ({variant})"));
+        }
+    }
+    assert!(
+        uncovered.is_empty(),
+        "OOXML write routes with NO acceptance coverage (sweep, guard probe, \
+         or pyoracle test): {}",
+        uncovered.join(", ")
+    );
+
+    // REVERSE: no pyoracle op name outside the known wire lists (typo/dead-name
+    // net), and every listed variant exists in the PatchOp enum so the lists
+    // cannot drift from gp-core.
+    let mut known_wires: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for (wire, _, _) in OP_ROUTES {
+        known_wires.insert(wire);
+    }
+    for (wire, _) in LEGACY_WIRES {
+        known_wires.insert(wire);
+    }
+    let mut unknown: Vec<&str> = py_ops
+        .iter()
+        .map(String::as_str)
+        .filter(|wire| !known_wires.contains(wire))
+        .collect();
+    unknown.sort();
+    assert!(
+        unknown.is_empty(),
+        "pyoracle ops-JSON uses op names absent from OP_ROUTES/LEGACY_WIRES \
+         (typos or dead names): {}",
+        unknown.join(", ")
+    );
+    let mut pairs: Vec<(&str, &str)> = Vec::new();
+    pairs.extend(OP_ROUTES.iter().map(|(wire, variant, _)| (*wire, *variant)));
+    pairs.extend(LEGACY_WIRES.iter().map(|(wire, variant)| (*wire, *variant)));
+    for (wire, variant) in &pairs {
+        assert!(
+            patch_src.contains(*variant),
+            "coverage-list drift: variant {variant} (wire {wire}) is not a \
+             PatchOp enum member in gp-core/src/patch.rs"
+        );
+    }
+
+    println!(
+        "[op-coverage] {} new OOXML routes all covered (sweep/guard/pyoracle); \
+         {} pyoracle op names, all known",
+        OP_ROUTES.len(),
+        py_ops.len()
     );
 }
 

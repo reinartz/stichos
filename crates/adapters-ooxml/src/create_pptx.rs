@@ -29,8 +29,16 @@ const NS_R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relati
 
 /// Create a minimal pptx from an IR Presentation.
 pub fn create_minimal_pptx(presentation: &Presentation) -> Result<Vec<u8>, Vec<Diagnostic>> {
+    create_minimal_pptx_with_properties(presentation, None)
+}
+
+/// Create a pptx with optional core/extended document properties (W2.5).
+pub fn create_minimal_pptx_with_properties(
+    presentation: &Presentation,
+    properties: Option<&Properties>,
+) -> Result<Vec<u8>, Vec<Diagnostic>> {
     let diags: Vec<Diagnostic> = Vec::new();
-    let parts = build_parts(presentation, &mut diags.clone());
+    let parts = build_parts(presentation, properties, &mut diags.clone());
     Ok(pack_opc(&parts))
 }
 
@@ -80,6 +88,7 @@ fn element_position(element: &SlideElement) -> (f64, f64, f64, f64) {
 
 fn build_parts(
     presentation: &Presentation,
+    properties: Option<&Properties>,
     _diags: &mut Vec<Diagnostic>,
 ) -> Vec<(String, Vec<u8>)> {
     let mut parts: Vec<(String, Vec<u8>)> = Vec::new();
@@ -92,8 +101,14 @@ fn build_parts(
         build_content_types(num_slides, num_layouts, num_masters),
     ));
     parts.push(("_rels/.rels".to_string(), build_package_rels()));
-    parts.push(("docProps/core.xml".to_string(), build_core_properties()));
-    parts.push(("docProps/app.xml".to_string(), build_app_properties()));
+    parts.push((
+        "docProps/core.xml".to_string(),
+        build_core_properties(properties),
+    ));
+    parts.push((
+        "docProps/app.xml".to_string(),
+        build_app_properties(properties),
+    ));
     parts.push((
         "ppt/presentation.xml".to_string(),
         build_presentation_xml(presentation),
@@ -216,30 +231,85 @@ fn build_package_rels() -> Vec<u8> {
 // docProps/core.xml
 // ===========================================================================
 
-fn build_core_properties() -> Vec<u8> {
-    b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-       <cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" \
-       xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
-       xmlns:dcmitype=\"http://purl.org/dc/dcmitype/\" \
-       xmlns:dcterms=\"http://purl.org/dc/terms/\" \
-       xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\
-       <dcterms:created xsi:type=\"dcterms:W3CDTF\">2026-01-01T00:00:00Z</dcterms:created>\
-       <dc:creator>stichos</dc:creator>\
-       </cp:coreProperties>"
-        .to_vec()
+fn build_core_properties(properties: Option<&Properties>) -> Vec<u8> {
+    let mut xml = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+         <cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" \
+         xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
+         xmlns:dcmitype=\"http://purl.org/dc/dcmitype/\" \
+         xmlns:dcterms=\"http://purl.org/dc/terms/\" \
+         xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">",
+    );
+    let p = properties.cloned().unwrap_or_default();
+    let created = p
+        .created
+        .clone()
+        .unwrap_or_else(|| "2026-01-01T00:00:00Z".to_string());
+    let modified = p.modified.clone().unwrap_or_else(|| created.clone());
+    let creator = p.creator.clone().unwrap_or_else(|| "stichos".to_string());
+    xml.push_str(&format!(
+        "<dcterms:created xsi:type=\"dcterms:W3CDTF\">{}</dcterms:created>\
+         <dcterms:modified xsi:type=\"dcterms:W3CDTF\">{}</dcterms:modified>\
+         <dc:creator>{}</dc:creator>",
+        escape_xml(&created),
+        escape_xml(&modified),
+        escape_xml(&creator)
+    ));
+    if let Some(v) = &p.last_modified_by {
+        xml.push_str(&format!(
+            "<cp:lastModifiedBy>{}</cp:lastModifiedBy>",
+            escape_xml(v)
+        ));
+    }
+    if let Some(v) = &p.title {
+        xml.push_str(&format!("<dc:title>{}</dc:title>", escape_xml(v)));
+    }
+    if let Some(v) = &p.subject {
+        xml.push_str(&format!("<dc:subject>{}</dc:subject>", escape_xml(v)));
+    }
+    if let Some(v) = &p.description {
+        xml.push_str(&format!(
+            "<dc:description>{}</dc:description>",
+            escape_xml(v)
+        ));
+    }
+    if let Some(v) = &p.keywords {
+        xml.push_str(&format!("<cp:keywords>{}</cp:keywords>", escape_xml(v)));
+    }
+    if let Some(v) = &p.category {
+        xml.push_str(&format!("<cp:category>{}</cp:category>", escape_xml(v)));
+    }
+    if let Some(v) = p.revision {
+        xml.push_str(&format!("<cp:revision>{v}</cp:revision>"));
+    }
+    xml.push_str("</cp:coreProperties>");
+    xml.into_bytes()
 }
 
 // ===========================================================================
 // docProps/app.xml
 // ===========================================================================
 
-fn build_app_properties() -> Vec<u8> {
-    b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-       <Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\" \
-       xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\">\
-       <Application>stichos</Application>\
-       </Properties>"
-        .to_vec()
+fn build_app_properties(properties: Option<&Properties>) -> Vec<u8> {
+    let mut xml = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+         <Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\" \
+         xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\">\
+         <Application>stichos</Application>",
+    );
+    if let Some(p) = properties {
+        if let Some(v) = &p.company {
+            xml.push_str(&format!("<Company>{}</Company>", escape_xml(v)));
+        }
+        if let Some(v) = &p.manager {
+            xml.push_str(&format!("<Manager>{}</Manager>", escape_xml(v)));
+        }
+        if let Some(v) = &p.version {
+            xml.push_str(&format!("<AppVersion>{}</AppVersion>", escape_xml(v)));
+        }
+    }
+    xml.push_str("</Properties>");
+    xml.into_bytes()
 }
 
 // ===========================================================================
@@ -786,6 +856,7 @@ mod tests {
             slides: vec![],
             layouts: vec![],
             masters: vec![],
+            ..Default::default()
         }
     }
 
@@ -815,6 +886,7 @@ mod tests {
                             preset: None,
                             fill_color: None,
                             line_color: None,
+                            ..Default::default()
                         },
                         SlideElement {
                             id: make_id("elem", &["elem:1"], "body"),
@@ -834,8 +906,10 @@ mod tests {
                             preset: Some("rect".to_string()),
                             fill_color: Some("#4472C4".to_string()),
                             line_color: Some("#333333".to_string()),
+                            ..Default::default()
                         },
                     ],
+                    ..Default::default()
                 },
                 Slide {
                     id: make_id("slide", &["slide:1"], "Slide 2"),
@@ -857,11 +931,14 @@ mod tests {
                         preset: None,
                         fill_color: None,
                         line_color: None,
+                        ..Default::default()
                     }],
+                    ..Default::default()
                 },
             ],
             layouts: vec![],
             masters: vec![],
+            ..Default::default()
         }
     }
 
@@ -890,6 +967,7 @@ mod tests {
                         preset: None,
                         fill_color: None,
                         line_color: None,
+                        ..Default::default()
                     },
                     SlideElement {
                         id: make_id("elem", &["elem:1"], "Content"),
@@ -909,11 +987,14 @@ mod tests {
                         preset: None,
                         fill_color: None,
                         line_color: None,
+                        ..Default::default()
                     },
                 ],
+                ..Default::default()
             }],
             layouts: vec![],
             masters: vec![],
+            ..Default::default()
         }
     }
 
@@ -941,7 +1022,9 @@ mod tests {
                     preset: None,
                     fill_color: None,
                     line_color: None,
+                    ..Default::default()
                 }],
+                ..Default::default()
             }],
             layouts: vec![
                 Layout {
@@ -962,6 +1045,7 @@ mod tests {
                 name: "Office Theme".to_string(),
                 background_color: None,
             }],
+            ..Default::default()
         }
     }
 
@@ -1170,6 +1254,7 @@ mod tests {
                         preset: Some("rect".to_string()),
                         fill_color: Some("#4472C4".to_string()),
                         line_color: Some("#333333".to_string()),
+                        ..Default::default()
                     },
                     SlideElement {
                         id: make_id("elem", &["elem:1"], "circle"),
@@ -1189,11 +1274,14 @@ mod tests {
                         preset: Some("ellipse".to_string()),
                         fill_color: Some("#E25840".to_string()),
                         line_color: Some("#666666".to_string()),
+                        ..Default::default()
                     },
                 ],
+                ..Default::default()
             }],
             layouts: vec![],
             masters: vec![],
+            ..Default::default()
         };
         let result = create_minimal_pptx(&presentation);
         assert!(result.is_ok(), "Should create pptx with shapes");
@@ -1244,6 +1332,7 @@ mod tests {
                         preset: None,
                         fill_color: None,
                         line_color: None,
+                        ..Default::default()
                     },
                     SlideElement {
                         id: make_id("elem", &["elem:1"], "photo"),
@@ -1263,11 +1352,14 @@ mod tests {
                         preset: None,
                         fill_color: None,
                         line_color: None,
+                        ..Default::default()
                     },
                 ],
+                ..Default::default()
             }],
             layouts: vec![],
             masters: vec![],
+            ..Default::default()
         };
         let result = create_minimal_pptx(&presentation);
         assert!(result.is_ok(), "Should create pptx with images");
@@ -1311,10 +1403,13 @@ mod tests {
                     preset: None,
                     fill_color: None,
                     line_color: None,
+                    ..Default::default()
                 }],
+                ..Default::default()
             }],
             layouts: vec![],
             masters: vec![],
+            ..Default::default()
         };
         let result = create_minimal_pptx(&presentation);
         assert!(result.is_ok(), "Should create pptx with table");
@@ -1502,7 +1597,9 @@ mod tests {
                     preset: None,
                     fill_color: None,
                     line_color: None,
+                    ..Default::default()
                 }],
+                ..Default::default()
             }],
             layouts: vec![Layout {
                 id: make_id("layout", &["layout:0"], "default"),
@@ -1515,6 +1612,7 @@ mod tests {
                 name: "Default".to_string(),
                 background_color: None,
             }],
+            ..Default::default()
         }
     }
 
@@ -1543,7 +1641,9 @@ mod tests {
                     preset: None,
                     fill_color: None,
                     line_color: None,
+                    ..Default::default()
                 }],
+                ..Default::default()
             }],
             layouts: vec![Layout {
                 id: make_id("layout", &["layout:0"], "default"),
@@ -1556,6 +1656,7 @@ mod tests {
                 name: "Default".to_string(),
                 background_color: None,
             }],
+            ..Default::default()
         }
     }
 
@@ -1583,7 +1684,9 @@ mod tests {
                     preset: None,
                     fill_color: None,
                     line_color: None,
+                    ..Default::default()
                 }],
+                ..Default::default()
             }],
             layouts: vec![Layout {
                 id: make_id("layout", &["layout:0"], "default"),
@@ -1596,6 +1699,7 @@ mod tests {
                 name: "Default".to_string(),
                 background_color: None,
             }],
+            ..Default::default()
         }
     }
 
@@ -1624,6 +1728,7 @@ mod tests {
                         preset: Some("rect".to_string()),
                         fill_color: Some("#4472C4".to_string()),
                         line_color: Some("#333333".to_string()),
+                        ..Default::default()
                     },
                     SlideElement {
                         id: make_id("elem", &["elem:1"], "ellipse0"),
@@ -1643,8 +1748,10 @@ mod tests {
                         preset: Some("ellipse".to_string()),
                         fill_color: Some("#E25840".to_string()),
                         line_color: None,
+                        ..Default::default()
                     },
                 ],
+                ..Default::default()
             }],
             layouts: vec![Layout {
                 id: make_id("layout", &["layout:0"], "default"),
@@ -1657,6 +1764,7 @@ mod tests {
                 name: "Default".to_string(),
                 background_color: None,
             }],
+            ..Default::default()
         }
     }
 }

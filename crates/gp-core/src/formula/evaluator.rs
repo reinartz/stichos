@@ -339,6 +339,7 @@ fn eval_call(ctx: &dyn FormulaContext, name: &str, args: &[FormulaNode]) -> Opti
         // Statistical functions
         "COUNTA" => eval_counta(ctx, args),
         "COUNTBLANK" => eval_countblank(ctx, args),
+        "COUNTIF" => eval_countif(ctx, args),
         "STDEV" | "STDEV_S" => eval_sample_stddev_fn(ctx, args),
         "STDEVP" | "STDEV_P" => eval_pop_stddev_fn(ctx, args),
         "VAR" | "VAR_S" => eval_sample_variance_fn(ctx, args),
@@ -362,6 +363,8 @@ fn eval_call(ctx: &dyn FormulaContext, name: &str, args: &[FormulaNode]) -> Opti
         "FV" => eval_fv(ctx, args),
         "RATE" => eval_rate(ctx, args),
         "NPER" => eval_nper(ctx, args),
+        "XIRR" => eval_xirr(ctx, args),
+        "XNPV" => eval_xnpv(ctx, args),
         // Advanced date/time functions (F2)
         "WORKDAY" => eval_workday(ctx, args),
         "NETWORKDAYS" => eval_networkdays(ctx, args),
@@ -1898,6 +1901,362 @@ fn eval_nper_fn(rate: f64, pmt: f64, pv: f64, fv: f64, type_flag: f64) -> Option
     }
     let n = -((1.0 + r * pv / (fv + pmt * (1.0 + r * type_flag))).ln() / (1.0 + r).ln());
     Some(EvalResult::Number(n))
+}
+
+// ===========================================================================
+// W4 formula-eval tranche: COUNTIF, XNPV, XIRR
+// ===========================================================================
+
+/// Comparison operator parsed from a COUNTIF criteria string.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum CriteriaOp {
+    Eq,
+    Ne,
+    Gt,
+    Ge,
+    Lt,
+    Le,
+}
+
+/// A parsed COUNTIF criteria: operator + operand.
+#[derive(Debug, Clone)]
+enum CountIfCriteria {
+    /// Numeric operand — matches numeric cells only; text cells never match.
+    Numeric(CriteriaOp, f64),
+    /// Text operand — matches text cells only (case-insensitive); numeric
+    /// cells never match. `*`/`?` wildcards apply to Eq/Ne operands.
+    Text(CriteriaOp, String),
+    /// Boolean operand — matches boolean cells and "TRUE"/"FALSE" text.
+    Bool(bool),
+}
+
+/// Parse a COUNTIF criteria value into operator + operand.
+/// Excel semantics: a bare number is numeric equality; a string may carry a
+/// comparison operator prefix (`>=`, `<=`, `<>`, `>`, `<`, `=`); a numeric-
+/// looking operand becomes a numeric criterion, otherwise text.
+fn parse_countif_criteria(value: &EvalResult) -> Result<CountIfCriteria, String> {
+    match value {
+        EvalResult::Number(n) => Ok(CountIfCriteria::Numeric(CriteriaOp::Eq, *n)),
+        EvalResult::Bool(b) => Ok(CountIfCriteria::Bool(*b)),
+        EvalResult::Text(s) => {
+            let s = s.trim();
+            let (op, operand) = if let Some(rest) = s.strip_prefix(">=") {
+                (CriteriaOp::Ge, rest)
+            } else if let Some(rest) = s.strip_prefix("<=") {
+                (CriteriaOp::Le, rest)
+            } else if let Some(rest) = s.strip_prefix("<>") {
+                (CriteriaOp::Ne, rest)
+            } else if let Some(rest) = s.strip_prefix('>') {
+                (CriteriaOp::Gt, rest)
+            } else if let Some(rest) = s.strip_prefix('<') {
+                (CriteriaOp::Lt, rest)
+            } else if let Some(rest) = s.strip_prefix('=') {
+                (CriteriaOp::Eq, rest)
+            } else {
+                (CriteriaOp::Eq, s)
+            };
+            let operand = operand.trim();
+            if operand.is_empty() {
+                return Err("COUNTIF: invalid criteria".to_string());
+            }
+            if let Ok(n) = operand.parse::<f64>() {
+                Ok(CountIfCriteria::Numeric(op, n))
+            } else {
+                Ok(CountIfCriteria::Text(op, operand.to_string()))
+            }
+        }
+        EvalResult::Error(e) => Err(format!("COUNTIF: {}", e)),
+    }
+}
+
+/// Case-insensitive wildcard match: `*` matches any sequence, `?` matches
+/// exactly one character. No regex — small backtracking matcher.
+fn wildcard_match_ci(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let mut pi = 0usize;
+    let mut ti = 0usize;
+    let mut star: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi].to_lowercase().eq(t[ti].to_lowercase())) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Case-insensitive ordinal string comparison (Excel text-criteria semantics).
+fn text_cmp_ci(a: &str, b: &str) -> std::cmp::Ordering {
+    a.to_lowercase().cmp(&b.to_lowercase())
+}
+
+/// Does a single cached cell satisfy the COUNTIF criteria?
+/// Numeric criteria match numeric cells only; text criteria match text cells
+/// only (Excel type-separation semantics).
+fn countif_cell_matches(cell: &CachedCellValue, criteria: &CountIfCriteria) -> bool {
+    match criteria {
+        CountIfCriteria::Numeric(op, n) => match cell.numeric {
+            Some(v) => match op {
+                CriteriaOp::Eq => v == *n,
+                CriteriaOp::Ne => v != *n,
+                CriteriaOp::Gt => v > *n,
+                CriteriaOp::Ge => v >= *n,
+                CriteriaOp::Lt => v < *n,
+                CriteriaOp::Le => v <= *n,
+            },
+            None => false,
+        },
+        CountIfCriteria::Text(op, pattern) => match &cell.text {
+            Some(t) => match op {
+                CriteriaOp::Eq => wildcard_match_ci(pattern, t),
+                CriteriaOp::Ne => !wildcard_match_ci(pattern, t),
+                CriteriaOp::Gt => text_cmp_ci(t, pattern) == std::cmp::Ordering::Greater,
+                CriteriaOp::Ge => text_cmp_ci(t, pattern) != std::cmp::Ordering::Less,
+                CriteriaOp::Lt => text_cmp_ci(t, pattern) == std::cmp::Ordering::Less,
+                CriteriaOp::Le => text_cmp_ci(t, pattern) != std::cmp::Ordering::Greater,
+            },
+            None => false,
+        },
+        CountIfCriteria::Bool(b) => {
+            if let Some(cb) = cell.bool {
+                cb == *b
+            } else if let Some(t) = &cell.text {
+                t.eq_ignore_ascii_case(if *b { "TRUE" } else { "FALSE" })
+            } else {
+                false
+            }
+        }
+    }
+}
+
+fn eval_countif(ctx: &dyn FormulaContext, args: &[FormulaNode]) -> Option<EvalResult> {
+    if args.len() != 2 {
+        return Some(EvalResult::Error("COUNTIF requires 2 args".to_string()));
+    }
+    // Unresolvable range → None (caller falls back to the cached value).
+    let cells = collect_range_values(ctx, &args[0])?;
+    let criteria_val = eval_node(ctx, &args[1])?;
+    let criteria = match parse_countif_criteria(&criteria_val) {
+        Ok(c) => c,
+        Err(e) => return Some(EvalResult::Error(e)),
+    };
+    let count = cells
+        .iter()
+        .filter(|c| countif_cell_matches(c, &criteria))
+        .count();
+    Some(EvalResult::Number(count as f64))
+}
+
+/// Extract a numeric series from resolved cells (numbers, or text that parses
+/// as a number). Returns None when any cell is non-numeric — the caller turns
+/// that into an honest error.
+fn numeric_series(cells: &[CachedCellValue]) -> Option<Vec<f64>> {
+    let mut values = Vec::with_capacity(cells.len());
+    for cell in cells {
+        if let Some(n) = cell.numeric {
+            values.push(n);
+        } else if let Some(t) = &cell.text {
+            match t.trim().parse::<f64>() {
+                Ok(n) => values.push(n),
+                Err(_) => return None,
+            }
+        } else {
+            return None;
+        }
+    }
+    Some(values)
+}
+
+/// XNPV core: sum of values_i / (1 + rate)^((dates_i - dates_0) / 365).
+/// Dates are Excel serial numbers (the engine's date convention); each is
+/// validated with serial_to_ymd, and day offsets are raw serial differences.
+fn xnpv_from_series(rate: f64, values: &[f64], dates: &[f64]) -> Option<EvalResult> {
+    if values.is_empty() || dates.is_empty() {
+        return Some(EvalResult::Error("XNPV: empty values or dates".to_string()));
+    }
+    if values.len() != dates.len() {
+        return Some(EvalResult::Error(
+            "XNPV: values and dates must have equal length".to_string(),
+        ));
+    }
+    for d in dates {
+        if serial_to_ymd(*d).is_none() {
+            return Some(EvalResult::Error("XNPV: invalid date serial".to_string()));
+        }
+    }
+    let d0 = dates[0];
+    let mut sum = 0.0;
+    for (i, v) in values.iter().enumerate() {
+        let years = (dates[i] - d0) / 365.0;
+        sum += v / (1.0 + rate).powf(years);
+    }
+    Some(EvalResult::Number(sum))
+}
+
+fn eval_xnpv(ctx: &dyn FormulaContext, args: &[FormulaNode]) -> Option<EvalResult> {
+    if args.len() != 3 {
+        return Some(EvalResult::Error("XNPV requires 3 args".to_string()));
+    }
+    let rate = match eval_node(ctx, &args[0])? {
+        EvalResult::Number(n) => n,
+        EvalResult::Text(t) => match t.trim().parse::<f64>() {
+            Ok(n) => n,
+            Err(_) => return Some(EvalResult::Error("XNPV: rate must be numeric".to_string())),
+        },
+        _ => return Some(EvalResult::Error("XNPV: rate must be numeric".to_string())),
+    };
+    if 1.0 + rate <= 0.0 {
+        return Some(EvalResult::Error(
+            "XNPV: rate must be greater than -1".to_string(),
+        ));
+    }
+    // Unresolvable range → None (caller falls back to the cached value).
+    let value_cells = collect_range_values(ctx, &args[1])?;
+    let date_cells = collect_range_values(ctx, &args[2])?;
+    let values = match numeric_series(&value_cells) {
+        Some(v) => v,
+        None => {
+            return Some(EvalResult::Error(
+                "XNPV: non-numeric value in values".to_string(),
+            ))
+        }
+    };
+    let dates = match numeric_series(&date_cells) {
+        Some(v) => v,
+        None => {
+            return Some(EvalResult::Error(
+                "XNPV: non-numeric value in dates".to_string(),
+            ))
+        }
+    };
+    xnpv_from_series(rate, &values, &dates)
+}
+
+/// XNPV at a given rate, used as the XIRR residual. Year offsets are
+/// precomputed (dates serial difference / 365).
+fn xnpv_at(values: &[f64], offsets: &[f64], rate: f64) -> f64 {
+    let base = 1.0 + rate;
+    let mut sum = 0.0;
+    for (i, &v) in values.iter().enumerate() {
+        sum += v / base.powf(offsets[i]);
+    }
+    sum
+}
+
+/// Newton–Raphson root-find on the XNPV equation f(r) = 0.
+/// Bounded iterations with a convergence tolerance; returns None on
+/// non-convergence (Excel's #NUM! analogue) — never loops forever, never
+/// panics.
+fn newton_xirr(values: &[f64], offsets: &[f64], guess: f64) -> Option<f64> {
+    const MAX_ITER: usize = 100;
+    const STEP_TOL: f64 = 1e-9;
+    let scale = values.iter().map(|v| v.abs()).sum::<f64>().max(1.0);
+    let mut rate = guess;
+    for _ in 0..MAX_ITER {
+        if !rate.is_finite() || 1.0 + rate <= 0.0 {
+            return None;
+        }
+        let f = xnpv_at(values, offsets, rate);
+        if !f.is_finite() {
+            return None;
+        }
+        if f.abs() < STEP_TOL * scale {
+            return Some(rate);
+        }
+        // f'(r) = sum of -t_i * v_i / (1+r)^(t_i+1)
+        let base = 1.0 + rate;
+        let mut df = 0.0;
+        for (i, &v) in values.iter().enumerate() {
+            df -= offsets[i] * v / (base.powf(offsets[i]) * base);
+        }
+        if !df.is_finite() || df.abs() < 1e-15 {
+            return None;
+        }
+        let next = rate - f / df;
+        if !next.is_finite() || 1.0 + next <= 0.0 {
+            return None;
+        }
+        if (next - rate).abs() < STEP_TOL {
+            let residual = xnpv_at(values, offsets, next);
+            if residual.is_finite() && residual.abs() < STEP_TOL * scale {
+                return Some(next);
+            }
+            return None;
+        }
+        rate = next;
+    }
+    None
+}
+
+fn eval_xirr(ctx: &dyn FormulaContext, args: &[FormulaNode]) -> Option<EvalResult> {
+    if args.len() < 2 || args.len() > 3 {
+        return Some(EvalResult::Error("XIRR requires 2 or 3 args".to_string()));
+    }
+    // Unresolvable range → None (caller falls back to the cached value).
+    let value_cells = collect_range_values(ctx, &args[0])?;
+    let date_cells = collect_range_values(ctx, &args[1])?;
+    let values = match numeric_series(&value_cells) {
+        Some(v) => v,
+        None => {
+            return Some(EvalResult::Error(
+                "XIRR: non-numeric value in values".to_string(),
+            ))
+        }
+    };
+    let dates = match numeric_series(&date_cells) {
+        Some(v) => v,
+        None => {
+            return Some(EvalResult::Error(
+                "XIRR: non-numeric value in dates".to_string(),
+            ))
+        }
+    };
+    if values.len() != dates.len() {
+        return Some(EvalResult::Error(
+            "XIRR: values and dates must have equal length".to_string(),
+        ));
+    }
+    for d in &dates {
+        if serial_to_ymd(*d).is_none() {
+            return Some(EvalResult::Error("XIRR: invalid date serial".to_string()));
+        }
+    }
+    let guess = if args.len() == 3 {
+        match eval_node(ctx, &args[2])? {
+            EvalResult::Number(n) => n,
+            _ => return Some(EvalResult::Error("XIRR: guess must be numeric".to_string())),
+        }
+    } else {
+        0.1
+    };
+    if guess <= -1.0 {
+        return Some(EvalResult::Error(
+            "XIRR: guess must be greater than -1".to_string(),
+        ));
+    }
+    let d0 = dates[0];
+    let offsets: Vec<f64> = dates.iter().map(|d| (d - d0) / 365.0).collect();
+    match newton_xirr(&values, &offsets, guess) {
+        Some(rate) => Some(EvalResult::Number(rate)),
+        None => Some(EvalResult::Error(
+            "XIRR: did not converge (#NUM!)".to_string(),
+        )),
+    }
 }
 
 // ===========================================================================
@@ -4630,5 +4989,472 @@ mod tests {
         let node = parse_formula("[Revenue]").unwrap();
         let result = evaluate(&node, &ctx);
         assert!(matches!(result, Some(EvalResult::Error(ref e)) if e.contains("GP-F-023")));
+    }
+
+    // ========================================================================
+    // W4 formula-eval tranche: COUNTIF, XNPV, XIRR, $-anchored ranges,
+    // corpus CF formula, 3-D ref honest behavior
+    // ========================================================================
+
+    #[derive(Default)]
+    struct TrancheContext {
+        cells: std::collections::HashMap<String, CachedCellValue>,
+        ranges: std::collections::HashMap<String, Vec<CachedCellValue>>,
+    }
+
+    #[allow(dead_code)]
+    impl TrancheContext {
+        fn with_value(mut self, ref_name: &str, value: f64) -> Self {
+            self.cells.insert(
+                ref_name.to_string(),
+                CachedCellValue {
+                    numeric: Some(value),
+                    text: None,
+                    bool: None,
+                },
+            );
+            self
+        }
+
+        fn with_numeric_range(mut self, range: &str, values: &[f64]) -> Self {
+            let cells = values
+                .iter()
+                .map(|v| CachedCellValue {
+                    numeric: Some(*v),
+                    text: None,
+                    bool: None,
+                })
+                .collect();
+            self.ranges.insert(range.to_string(), cells);
+            self
+        }
+
+        fn with_text_range(mut self, range: &str, values: &[&str]) -> Self {
+            let cells = values
+                .iter()
+                .map(|t| CachedCellValue {
+                    numeric: None,
+                    text: Some(t.to_string()),
+                    bool: None,
+                })
+                .collect();
+            self.ranges.insert(range.to_string(), cells);
+            self
+        }
+
+        fn with_mixed_range(mut self, range: &str, values: Vec<CachedCellValue>) -> Self {
+            self.ranges.insert(range.to_string(), values);
+            self
+        }
+    }
+
+    impl FormulaContext for TrancheContext {
+        fn get_cell(&self, ref_name: &str) -> Option<CachedCellValue> {
+            self.cells.get(ref_name).cloned()
+        }
+
+        fn get_range(&self, range: &str) -> Option<Vec<CachedCellValue>> {
+            self.ranges.get(range).cloned()
+        }
+    }
+
+    fn evaluate_tranche(formula: &str, ctx: &TrancheContext) -> Option<EvalResult> {
+        let node = parse_formula(formula).ok()?;
+        evaluate(&node, ctx)
+    }
+
+    // COUNTIF
+
+    #[test]
+    fn test_countif_numeric_equality() {
+        let ctx =
+            TrancheContext::default().with_numeric_range("A1:A5", &[10.0, 20.0, 30.0, 20.0, 20.0]);
+        assert_eq!(
+            evaluate_tranche("COUNTIF(A1:A5,20)", &ctx),
+            Some(EvalResult::Number(3.0))
+        );
+        assert_eq!(
+            evaluate_tranche("COUNTIF(A1:A5,99)", &ctx),
+            Some(EvalResult::Number(0.0))
+        );
+    }
+
+    #[test]
+    fn test_countif_comparison_strings() {
+        let ctx =
+            TrancheContext::default().with_numeric_range("A1:A4", &[50.0, 100.0, 150.0, 200.0]);
+        assert_eq!(
+            evaluate_tranche(r#"COUNTIF(A1:A4,">100")"#, &ctx),
+            Some(EvalResult::Number(2.0))
+        );
+        assert_eq!(
+            evaluate_tranche(r#"COUNTIF(A1:A4,">=100")"#, &ctx),
+            Some(EvalResult::Number(3.0))
+        );
+        assert_eq!(
+            evaluate_tranche(r#"COUNTIF(A1:A4,"<100")"#, &ctx),
+            Some(EvalResult::Number(1.0))
+        );
+        assert_eq!(
+            evaluate_tranche(r#"COUNTIF(A1:A4,"<=100")"#, &ctx),
+            Some(EvalResult::Number(2.0))
+        );
+    }
+
+    #[test]
+    fn test_countif_not_equal() {
+        let ctx = TrancheContext::default().with_text_range("A1:A4", &["abc", "def", "ABC", "xyz"]);
+        // "<>abc" is case-insensitive: "abc" and "ABC" are excluded
+        assert_eq!(
+            evaluate_tranche(r#"COUNTIF(A1:A4,"<>abc")"#, &ctx),
+            Some(EvalResult::Number(2.0))
+        );
+        let num_ctx = TrancheContext::default().with_numeric_range("A1:A3", &[100.0, 200.0, 300.0]);
+        // "<>100": numeric cells not equal to 100
+        assert_eq!(
+            evaluate_tranche(r#"COUNTIF(A1:A3,"<>100")"#, &num_ctx),
+            Some(EvalResult::Number(2.0))
+        );
+    }
+
+    #[test]
+    fn test_countif_text_case_insensitive() {
+        let ctx = TrancheContext::default().with_text_range("A1:A3", &["apple", "Banana", "APPLE"]);
+        assert_eq!(
+            evaluate_tranche(r#"COUNTIF(A1:A3,"apple")"#, &ctx),
+            Some(EvalResult::Number(2.0))
+        );
+        assert_eq!(
+            evaluate_tranche(r#"COUNTIF(A1:A3,"APPLE")"#, &ctx),
+            Some(EvalResult::Number(2.0))
+        );
+        assert_eq!(
+            evaluate_tranche(r#"COUNTIF(A1:A3,"banana")"#, &ctx),
+            Some(EvalResult::Number(1.0))
+        );
+    }
+
+    #[test]
+    fn test_countif_wildcards() {
+        let ctx = TrancheContext::default().with_text_range(
+            "A1:A5",
+            &["apple", "apricot", "banana", "grape", "pineapple"],
+        );
+        assert_eq!(
+            evaluate_tranche(r#"COUNTIF(A1:A5,"*")"#, &ctx),
+            Some(EvalResult::Number(5.0))
+        );
+        // a*e: starts with 'a', ends with 'e' → apple only (apricot ends 't')
+        assert_eq!(
+            evaluate_tranche(r#"COUNTIF(A1:A5,"a*e")"#, &ctx),
+            Some(EvalResult::Number(1.0))
+        );
+        // *ap*: contains "ap" → apple, apricot, grape, pineapple
+        assert_eq!(
+            evaluate_tranche(r#"COUNTIF(A1:A5,"*ap*")"#, &ctx),
+            Some(EvalResult::Number(4.0))
+        );
+        // *e: ends with 'e' → apple, grape, pineapple
+        assert_eq!(
+            evaluate_tranche(r#"COUNTIF(A1:A5,"*e")"#, &ctx),
+            Some(EvalResult::Number(3.0))
+        );
+        // b?nana: ? matches exactly one char → banana
+        assert_eq!(
+            evaluate_tranche(r#"COUNTIF(A1:A5,"b?nana")"#, &ctx),
+            Some(EvalResult::Number(1.0))
+        );
+        // b?nanx: no match
+        assert_eq!(
+            evaluate_tranche(r#"COUNTIF(A1:A5,"b?nanx")"#, &ctx),
+            Some(EvalResult::Number(0.0))
+        );
+    }
+
+    #[test]
+    fn test_countif_dollar_anchored_range() {
+        // corpus pattern: $A$1:$A$10 resolves to range "A1:A10"
+        let ctx = TrancheContext::default().with_numeric_range(
+            "A1:A10",
+            &[1.0, 2.0, 3.0, 4.0, 5.0, 5.0, 5.0, 8.0, 9.0, 10.0],
+        );
+        assert_eq!(
+            evaluate_tranche("COUNTIF($A$1:$A$10,5)", &ctx),
+            Some(EvalResult::Number(3.0))
+        );
+        assert_eq!(
+            evaluate_tranche(r#"COUNTIF($A$1:$A$10,">=5")"#, &ctx),
+            Some(EvalResult::Number(6.0))
+        );
+    }
+
+    #[test]
+    fn test_countif_empty_range() {
+        let ctx = TrancheContext::default().with_numeric_range("A1:A1", &[]);
+        assert_eq!(
+            evaluate_tranche("COUNTIF(A1:A1,1)", &ctx),
+            Some(EvalResult::Number(0.0))
+        );
+    }
+
+    #[test]
+    fn test_countif_mixed_text_numeric() {
+        // numeric criteria never match text cells; text criteria never match
+        // numeric cells (Excel type-separation semantics)
+        let ctx = TrancheContext::default().with_mixed_range(
+            "A1:A4",
+            vec![
+                CachedCellValue {
+                    numeric: Some(100.0),
+                    text: None,
+                    bool: None,
+                },
+                CachedCellValue {
+                    numeric: None,
+                    text: Some("100".to_string()),
+                    bool: None,
+                },
+                CachedCellValue {
+                    numeric: None,
+                    text: Some("abc".to_string()),
+                    bool: None,
+                },
+                CachedCellValue {
+                    numeric: Some(200.0),
+                    text: None,
+                    bool: None,
+                },
+            ],
+        );
+        assert_eq!(
+            evaluate_tranche("COUNTIF(A1:A4,100)", &ctx),
+            Some(EvalResult::Number(1.0))
+        );
+        assert_eq!(
+            evaluate_tranche(r#"COUNTIF(A1:A4,"abc")"#, &ctx),
+            Some(EvalResult::Number(1.0))
+        );
+        assert_eq!(
+            evaluate_tranche(r#"COUNTIF(A1:A4,">100")"#, &ctx),
+            Some(EvalResult::Number(1.0))
+        );
+    }
+
+    #[test]
+    fn test_countif_criteria_from_cell() {
+        // criteria resolved from a cell reference (corpus CF pattern)
+        let ctx = TrancheContext::default()
+            .with_value("B1", 5.0)
+            .with_numeric_range("A1:A5", &[1.0, 5.0, 5.0, 7.0, 9.0]);
+        assert_eq!(
+            evaluate_tranche("COUNTIF(A1:A5,B1)", &ctx),
+            Some(EvalResult::Number(2.0))
+        );
+    }
+
+    #[test]
+    fn test_countif_invalid_criteria() {
+        let ctx = TrancheContext::default().with_numeric_range("A1:A3", &[1.0, 2.0, 3.0]);
+        // operator with empty operand → honest error, never a panic
+        let result = evaluate_tranche(r#"COUNTIF(A1:A3,">")"#, &ctx);
+        assert!(matches!(result, Some(EvalResult::Error(ref e)) if e.contains("COUNTIF")));
+        // wrong arg count
+        let result = evaluate_tranche("COUNTIF(A1:A3)", &ctx);
+        assert!(matches!(result, Some(EvalResult::Error(_))));
+    }
+
+    #[test]
+    fn test_corpus_cf_formula_countif() {
+        // exact corpus formula from conditional-formatting-xlsx-002:
+        // COUNTIF($A$1:$A$10,A1)>1 — previously refused; must now evaluate.
+        let ctx = TrancheContext::default()
+            .with_value("A1", 5.0)
+            .with_numeric_range(
+                "A1:A10",
+                &[5.0, 5.0, 5.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0],
+            );
+        // COUNTIF counts three 5s → 3 > 1 → TRUE
+        assert_eq!(
+            evaluate_tranche("COUNTIF($A$1:$A$10,A1)>1", &ctx),
+            Some(EvalResult::Bool(true))
+        );
+        // the comparison works: unique values → count 1 → 1 > 1 → FALSE
+        let ctx2 = TrancheContext::default()
+            .with_value("A1", 5.0)
+            .with_numeric_range(
+                "A1:A10",
+                &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0],
+            );
+        assert_eq!(
+            evaluate_tranche("COUNTIF($A$1:$A$10,A1)>1", &ctx2),
+            Some(EvalResult::Bool(false))
+        );
+    }
+
+    // XNPV
+
+    #[test]
+    fn test_xnpv_two_cashflows() {
+        // rate 0.1, values [-1000, 1100], dates 365 days apart (serials
+        // 45672 → 46037): XNPV = -1000 + 1100/1.1 = 0 within float tolerance
+        let ctx = TrancheContext::default()
+            .with_numeric_range("A1:A2", &[-1000.0, 1100.0])
+            .with_numeric_range("B1:B2", &[45672.0, 46037.0]);
+        let result = evaluate_tranche("XNPV(0.1,A1:A2,B1:B2)", &ctx);
+        match result {
+            Some(EvalResult::Number(n)) => assert!(n.abs() < 1e-9, "expected ~0, got {}", n),
+            _ => panic!("expected number, got {:?}", result),
+        }
+    }
+
+    #[test]
+    fn test_xnpv_three_cashflows() {
+        // rate 0.1, values [-1000, 600, 600], dates 1 and 2 years out:
+        // XNPV = -1000 + 600/1.1 + 600/1.21 = 41.32231404958662
+        // (expected value derived independently)
+        let ctx = TrancheContext::default()
+            .with_numeric_range("A1:A3", &[-1000.0, 600.0, 600.0])
+            .with_numeric_range("B1:B3", &[45672.0, 46037.0, 46402.0]);
+        let result = evaluate_tranche("XNPV(0.1,A1:A3,B1:B3)", &ctx);
+        match result {
+            Some(EvalResult::Number(n)) => assert!((n - 41.32231404958662).abs() < 1e-9),
+            _ => panic!("expected number, got {:?}", result),
+        }
+    }
+
+    #[test]
+    fn test_xnpv_errors() {
+        let ctx = TrancheContext::default()
+            .with_numeric_range("A1:A2", &[-1000.0, 1100.0])
+            .with_numeric_range("B1:B2", &[45672.0, 46037.0])
+            .with_numeric_range("C1:C1", &[45672.0])
+            .with_mixed_range(
+                "D1:D2",
+                vec![
+                    CachedCellValue {
+                        numeric: Some(1.0),
+                        text: None,
+                        bool: None,
+                    },
+                    CachedCellValue {
+                        numeric: None,
+                        text: Some("not-a-number".to_string()),
+                        bool: None,
+                    },
+                ],
+            );
+        // rate <= -1
+        assert!(matches!(
+            evaluate_tranche("XNPV(-1,A1:A2,B1:B2)", &ctx),
+            Some(EvalResult::Error(ref e)) if e.contains("rate")
+        ));
+        // values/dates length mismatch
+        assert!(matches!(
+            evaluate_tranche("XNPV(0.1,A1:A2,C1:C1)", &ctx),
+            Some(EvalResult::Error(ref e)) if e.contains("equal length")
+        ));
+        // non-numeric value cell → honest error
+        assert!(matches!(
+            evaluate_tranche("XNPV(0.1,D1:D2,B1:B2)", &ctx),
+            Some(EvalResult::Error(ref e)) if e.contains("non-numeric")
+        ));
+        // invalid date serial (negative) → honest error
+        let bad_dates = TrancheContext::default()
+            .with_numeric_range("A1:A2", &[-1000.0, 1100.0])
+            .with_numeric_range("B1:B2", &[-5.0, 360.0]);
+        assert!(matches!(
+            evaluate_tranche("XNPV(0.1,A1:A2,B1:B2)", &bad_dates),
+            Some(EvalResult::Error(ref e)) if e.contains("invalid date serial")
+        ));
+    }
+
+    // XIRR
+
+    #[test]
+    fn test_xirr_two_cashflows() {
+        // -1000 at d0, +1100 at d0+365 → XIRR = 0.1 exactly
+        let ctx = TrancheContext::default()
+            .with_numeric_range("A1:A2", &[-1000.0, 1100.0])
+            .with_numeric_range("B1:B2", &[45672.0, 46037.0]);
+        // default guess path
+        let result = evaluate_tranche("XIRR(A1:A2,B1:B2)", &ctx);
+        match result {
+            Some(EvalResult::Number(r)) => {
+                assert!((r - 0.1).abs() < 1e-6, "expected ~0.1, got {}", r)
+            }
+            _ => panic!("expected number, got {:?}", result),
+        }
+        // explicit guess path
+        let result = evaluate_tranche("XIRR(A1:A2,B1:B2,0.05)", &ctx);
+        match result {
+            Some(EvalResult::Number(r)) => assert!((r - 0.1).abs() < 1e-6),
+            _ => panic!("expected number, got {:?}", result),
+        }
+    }
+
+    #[test]
+    fn test_xirr_three_cashflows() {
+        // -1000, +600, +600 at 0/1/2 years → XIRR ≈ 0.13066238629180738
+        // (expected value derived independently)
+        let ctx = TrancheContext::default()
+            .with_numeric_range("A1:A3", &[-1000.0, 600.0, 600.0])
+            .with_numeric_range("B1:B3", &[45672.0, 46037.0, 46402.0]);
+        let result = evaluate_tranche("XIRR(A1:A3,B1:B3)", &ctx);
+        match result {
+            Some(EvalResult::Number(r)) => assert!((r - 0.13066238629180738).abs() < 1e-6),
+            _ => panic!("expected number, got {:?}", result),
+        }
+    }
+
+    #[test]
+    fn test_xirr_non_convergence() {
+        // all-positive values: the XNPV equation has no root → honest error
+        // (Excel's #NUM! analogue), never an infinite loop or panic
+        let ctx = TrancheContext::default()
+            .with_numeric_range("A1:A2", &[1000.0, 2000.0])
+            .with_numeric_range("B1:B2", &[45672.0, 46037.0]);
+        let result = evaluate_tranche("XIRR(A1:A2,B1:B2)", &ctx);
+        assert!(matches!(result, Some(EvalResult::Error(ref e)) if e.contains("XIRR")));
+        // guess <= -1 rejected
+        assert!(matches!(
+            evaluate_tranche("XIRR(A1:A2,B1:B2,-2)", &ctx),
+            Some(EvalResult::Error(ref e)) if e.contains("guess")
+        ));
+        // non-numeric guess rejected
+        assert!(matches!(
+            evaluate_tranche(r#"XIRR(A1:A2,B1:B2,"x")"#, &ctx),
+            Some(EvalResult::Error(_))
+        ));
+    }
+
+    // $-anchored range evaluation + 3-D ref honest behavior
+
+    #[test]
+    fn test_evaluate_sum_dollar_anchored_range() {
+        // W4 tranche: $-anchored ranges evaluate through the standard context
+        // (TestContext resolves A1:A3 = 1+2+3 and A1:A10 = 1..10)
+        let ctx = TestContext::default();
+        let node = parse_formula("SUM($A$1:$A$3)").unwrap();
+        assert_eq!(evaluate(&node, &ctx), Some(EvalResult::Number(6.0)));
+        let node = parse_formula("COUNT($A$1:$A$10)").unwrap();
+        assert_eq!(evaluate(&node, &ctx), Some(EvalResult::Number(10.0)));
+        let node = parse_formula("SUM($A$1:$A$3)*2").unwrap();
+        assert_eq!(evaluate(&node, &ctx), Some(EvalResult::Number(12.0)));
+    }
+
+    #[test]
+    fn test_3d_ref_dollar_cell_unsupported_returns_error() {
+        // W4 tranche: $-anchored 3-D cell ref. Contexts without a
+        // get_cell_at_3d implementation must yield the honest GP-F-022
+        // refusal — never a panic or a silent wrong value. Cross-sheet 3-D
+        // evaluation is out of scope (tracked limit in C15 §9).
+        let node = parse_formula("Sheet1:Sheet3!$A$1").unwrap();
+        let default_ctx = TestContext::default();
+        let result = evaluate(&node, &default_ctx);
+        assert!(matches!(result, Some(EvalResult::Error(ref e)) if e.contains("GP-F-022")));
+        // A context that only resolves plain (non-$) cells also refuses
+        let three_d_ctx = ThreeDContext::default();
+        let result = evaluate(&node, &three_d_ctx);
+        assert!(matches!(result, Some(EvalResult::Error(ref e)) if e.contains("GP-F-022")));
     }
 }

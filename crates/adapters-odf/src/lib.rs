@@ -7,14 +7,23 @@
 //! - Encryption detection via `detect_encryption()` (flag only, no decryption)
 //! - ODF census (feature counting) via `census` module
 //! - RelaxNG validation gate via `rng_validate` module
+//! - `office:annotation` (comment) feature nodes for odt/ods/odp via `comments` (W6.3)
+//! - Shared `styles.xml` parsing and style resolution via `styles` (W6.3)
 //!
 //! Diagnostic codes:
 //! - ODF-E-001: ODF package error
 //! - ODF-E-002: Manifest parse error
 //! - ODF-E-003: Encryption detected
+//! - ODF-E-010: ODF IR serialization error
+//! - ODF-E-020: patch op not supported for the target ODF format (INV-2 honest rejection)
+//! - ODF-E-021: patch element target not resolvable in content.xml
+//! - ODF-E-022: patch op operand not applicable to the target format/element
+//! - ODF-E-023: patch batch conflict (overlapping mutation targets)
 
 pub mod census;
 pub mod comment_writer;
+pub mod comments;
+pub mod create;
 pub mod formula;
 pub mod lossless_suite;
 pub mod manifest;
@@ -28,5 +37,6 @@ pub mod revision_executor;
 pub mod revision_reader;
 pub mod revision_writer;
 pub mod rng_validate;
+pub mod styles;
 pub mod writer;
 pub mod xml;

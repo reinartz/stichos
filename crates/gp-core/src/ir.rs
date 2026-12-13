@@ -4,6 +4,7 @@
 //! The IR is a format-agnostic representation of documents, spreadsheets,
 //! presentations, and PDFs. Each document family has its own top-level type.
 
+use crate::diagnostics::Diagnostic;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -45,6 +46,17 @@ pub enum CreateSource {
         /// Raw JSON bytes of a Presentation IR document.
         content: Vec<u8>,
     },
+    /// Comma-separated values input (W2.1). Parsed into a `Spreadsheet` IR
+    /// with a header row and inferred per-column types/number formats.
+    Csv {
+        /// Raw CSV bytes (UTF-8).
+        content: Vec<u8>,
+    },
+    /// Markdown pipe-table input (W2.1). Parsed into a `Spreadsheet` IR.
+    MarkdownTable {
+        /// Raw markdown bytes containing one or more pipe tables.
+        content: Vec<u8>,
+    },
 }
 
 impl CreateSource {
@@ -56,6 +68,8 @@ impl CreateSource {
             CreateSource::Typst { .. } => "typ",
             CreateSource::Spreadsheet { .. } => "spreadsheet",
             CreateSource::Presentation { .. } => "presentation",
+            CreateSource::Csv { .. } => "csv",
+            CreateSource::MarkdownTable { .. } => "markdown-table",
         }
     }
 
@@ -67,6 +81,8 @@ impl CreateSource {
             CreateSource::Typst { content } => content,
             CreateSource::Spreadsheet { content } => content,
             CreateSource::Presentation { content } => content,
+            CreateSource::Csv { content } => content,
+            CreateSource::MarkdownTable { content } => content,
         }
     }
 
@@ -99,6 +115,10 @@ pub enum CreateTarget {
     Xlsx,
     /// Microsoft PowerPoint presentation (.pptx).
     Pptx,
+    /// OpenDocument Spreadsheet (.ods).
+    Ods,
+    /// OpenDocument Presentation (.odp).
+    Odp,
 }
 
 impl CreateTarget {
@@ -110,6 +130,8 @@ impl CreateTarget {
             CreateTarget::Pdf => "pdf",
             CreateTarget::Xlsx => "xlsx",
             CreateTarget::Pptx => "pptx",
+            CreateTarget::Ods => "ods",
+            CreateTarget::Odp => "odp",
         }
     }
 }
@@ -1435,10 +1457,11 @@ impl Visit for MergedRange {
 // ====================================================================
 
 /// The kind of element in a PowerPoint slide.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SlideElementKind {
     /// A text element (title, body text, notes).
+    #[default]
     Text,
     /// A shape element (rect, ellipse, etc.).
     Shape,
@@ -1450,6 +1473,8 @@ pub enum SlideElementKind {
     Drawing,
     /// A generic graphic element.
     Graphic,
+    /// A connector element (shape-to-shape line).
+    Connector,
     /// Other/unrecognized element kind preserving the original string.
     Other(String),
 }
@@ -1463,6 +1488,7 @@ impl SlideElementKind {
             SlideElementKind::Table => "table",
             SlideElementKind::Drawing => "drawing",
             SlideElementKind::Graphic => "graphic",
+            SlideElementKind::Connector => "connector",
             SlideElementKind::Other(_) => "other",
         }
     }
@@ -1515,8 +1541,44 @@ pub struct Placeholder {
     pub h: f64,
 }
 
-/// A presentation (PowerPoint-like).
+/// A chart series extracted from a PPTX chart part.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChartSeries {
+    /// Series display name.
+    pub name: String,
+    /// Category labels (x-axis).
+    pub categories: Vec<String>,
+    /// Numeric values (y-axis).
+    pub values: Vec<String>,
+}
+
+/// Font information extracted from a PPTX theme's font scheme.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThemeFont {
+    /// Font scale (e.g., "100%").
+    pub scale: String,
+    /// Font panel (latin, cs, eastAsia, hAni, ani).
+    pub panel: String,
+    /// Font type name (major or minor).
+    pub type_name: String,
+    /// Major (or minor) font name.
+    pub major_font: String,
+    /// Minor font name.
+    pub minor_font: String,
+}
+
+/// Chart data extracted from a PPTX chart part.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Chart {
+    pub id: ElementId,
+    /// Chart display name.
+    pub name: String,
+    /// Chart series data.
+    pub series: Vec<ChartSeries>,
+}
+
+/// A presentation (PowerPoint-like).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Presentation {
     pub ir_version: String,
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -1526,17 +1588,35 @@ pub struct Presentation {
     pub layouts: Vec<Layout>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub masters: Vec<Master>,
+    /// Chart data extracted from `ppt/charts/chartN.xml` parts.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub charts: Vec<Chart>,
+    /// Slide width in points (parsed from `<p:sldSz>` in presentation.xml).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub width_pt: Option<f64>,
+    /// Slide height in points (parsed from `<p:sldSz>` in presentation.xml).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub height_pt: Option<f64>,
+    /// Theme font scheme extracted from `ppt/theme/theme1.xml`.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub theme_fonts: Vec<ThemeFont>,
+    /// Accent colors extracted from theme (accent1–accent6).
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub accent_colors: Vec<String>,
 }
 
 /// A single slide in a presentation.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Slide {
     pub id: ElementId,
     pub elements: Vec<SlideElement>,
+    /// Speaker notes text (from embedded `<p:notes>` or `ppt/notesSlides/` parts).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub notes: Option<String>,
 }
 
 /// A single element on a slide.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct SlideElement {
     pub id: ElementId,
     pub kind: SlideElementKind,
@@ -1585,6 +1665,9 @@ pub struct SlideElement {
     /// Line/border color.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line_color: Option<String>,
+    /// Parent element ID (for grouped shapes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<ElementId>,
 }
 
 impl SlideElement {
@@ -1598,6 +1681,7 @@ impl SlideElement {
             SlideElementKind::Table => "table",
             SlideElementKind::Drawing => "drawing",
             SlideElementKind::Graphic => "graphic",
+            SlideElementKind::Connector => "connector",
             SlideElementKind::Other(s) => s.as_str(),
         }
     }
@@ -1640,6 +1724,11 @@ pub struct PdfDocument {
     pub outlines: Vec<PdfOutlineItem>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub form_fields: Vec<PdfFormField>,
+    /// Diagnostics produced while parsing the AcroForm (W7): today only the
+    /// PDF-W-004 XFA warning.  Surfaced as "diagnostic" nodes in the inspect
+    /// IR tree so an unsupported XFA form never vanishes silently.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub form_diagnostics: Vec<Diagnostic>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub tagged_structure: Vec<TaggedNode>,
     /// Signature information detected during parsing (C13 — P5-11).
@@ -1687,6 +1776,11 @@ pub struct PdfMetadata {
 pub struct PdfPage {
     pub id: ElementId,
     pub number: usize,
+    /// PDF object number of this page's `/Page` dictionary (the indirect
+    /// object the page tree references). 0 when unknown (e.g. deserialized
+    /// from IR produced before this field existed).
+    #[serde(default)]
+    pub obj_num: u32,
     pub width_pt: f64,
     pub height_pt: f64,
     pub text_with_bbox: Vec<TextWithBbox>,
@@ -1840,6 +1934,13 @@ pub struct PdfFormField {
     pub flags: Option<PdfFormFieldFlags>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub rect: Option<[f64; 4]>,
+    /// PDF object number of the field's dictionary — the indirect object the
+    /// /Fields (or /Kids) array references.  Field dicts inside /Kids
+    /// subtrees carry THEIR OWN object number, not the parent's.  0 when
+    /// unknown (e.g. deserialized from IR produced before this field
+    /// existed).
+    #[serde(default)]
+    pub obj_num: u32,
 }
 
 // ====================================================================

@@ -12,7 +12,7 @@
 use gp_core::diagnostics::Diagnostic;
 use gp_core::diagnostics::Severity;
 use gp_core::fidelity::RendererInfo;
-use gp_core::ir::{CreateSource, CreateTarget, CreationMetadata, CreationResponse};
+use gp_core::ir::{CreateSource, CreateTarget, CreationMetadata, CreationResponse, Properties};
 use gp_core::traits::Engine;
 
 // Minimal base64 encoder (no external dependency needed)
@@ -82,6 +82,7 @@ fn create_document_engine(
     source: &CreateSource,
     target: &CreateTarget,
     reference_doc: Option<&[u8]>,
+    properties: Option<&Properties>,
     store: Option<&mut ContentStore>,
 ) -> Result<CreationResult, Vec<Diagnostic>> {
     match (source, target) {
@@ -99,8 +100,24 @@ fn create_document_engine(
         (CreateSource::Typst { .. }, CreateTarget::Pdf) => {
             create_via_typst(source, reference_doc, store)
         }
-        (CreateSource::Spreadsheet { .. }, CreateTarget::Xlsx) => create_via_xlsx(source, store),
-        (CreateSource::Presentation { .. }, CreateTarget::Pptx) => create_via_pptx(source, store),
+        (CreateSource::Csv { .. } | CreateSource::MarkdownTable { .. }, CreateTarget::Xlsx) => {
+            create_via_xlsx(source, reference_doc, properties, store)
+        }
+        (CreateSource::Spreadsheet { .. }, CreateTarget::Xlsx) => {
+            create_via_xlsx(source, reference_doc, properties, store)
+        }
+        (CreateSource::Csv { .. } | CreateSource::MarkdownTable { .. }, CreateTarget::Ods) => {
+            create_via_ods(source, properties, store)
+        }
+        (CreateSource::Spreadsheet { .. }, CreateTarget::Ods) => {
+            create_via_ods(source, properties, store)
+        }
+        (CreateSource::Presentation { .. }, CreateTarget::Pptx) => {
+            create_via_pptx(source, reference_doc, properties, store)
+        }
+        (CreateSource::Presentation { .. }, CreateTarget::Odp) => {
+            create_via_odp(source, properties, store)
+        }
         _ => Err(vec![Diagnostic::new(
             "ENG-E-001",
             Severity::Error,
@@ -395,36 +412,30 @@ fn create_via_chromium(
 /// adapters-ooxml xlsx creation writer.
 fn create_via_xlsx(
     source: &CreateSource,
+    template: Option<&[u8]>,
+    properties: Option<&Properties>,
     store: Option<&mut ContentStore>,
 ) -> Result<CreationResult, Vec<Diagnostic>> {
-    let CreateSource::Spreadsheet { content } = source else {
-        return Err(vec![Diagnostic::new(
-            "ENG-E-002",
-            Severity::Error,
-            "create_via_xlsx requires CreateSource::Spreadsheet".to_string(),
-        )]);
-    };
-
-    // Deserialize JSON to Spreadsheet IR
-    let spreadsheet: gp_core::ir::Spreadsheet = serde_json::from_slice(content).map_err(|e| {
-        vec![Diagnostic::new(
-            "ENG-E-003",
-            Severity::Error,
-            format!("invalid spreadsheet IR JSON: {e}"),
-        )]
-    })?;
+    let spreadsheet = spreadsheet_from_source(source)?;
 
     // Create xlsx from IR
-    let bytes =
-        adapters_ooxml::create_xlsx::create_minimal_xlsx(&spreadsheet).map_err(|diags| {
-            let mut result = vec![Diagnostic::new(
-                "ENG-E-004",
-                Severity::Error,
-                "xlsx creation failed".to_string(),
-            )];
-            result.extend(diags);
-            result
-        })?;
+    let mut bytes =
+        adapters_ooxml::create_xlsx::create_minimal_xlsx_with_properties(&spreadsheet, properties)
+            .map_err(|diags| {
+                let mut result = vec![Diagnostic::new(
+                    "ENG-E-004",
+                    Severity::Error,
+                    "xlsx creation failed".to_string(),
+                )];
+                result.extend(diags);
+                result
+            })?;
+
+    // W2.2: preserve template theme/styles (and package metadata) for parity
+    // with docx reference-document creation.
+    if let Some(tpl) = template {
+        bytes = apply_template_parts(&bytes, tpl, "xlsx")?;
+    }
 
     // Store in content-addressed store (skip when dry_run)
     let blob_key = match store {
@@ -469,6 +480,8 @@ fn create_via_xlsx(
 /// adapters-ooxml pptx creation writer.
 fn create_via_pptx(
     source: &CreateSource,
+    template: Option<&[u8]>,
+    properties: Option<&Properties>,
     store: Option<&mut ContentStore>,
 ) -> Result<CreationResult, Vec<Diagnostic>> {
     let CreateSource::Presentation { content } = source else {
@@ -489,16 +502,22 @@ fn create_via_pptx(
     })?;
 
     // Create pptx from IR
-    let bytes =
-        adapters_ooxml::create_pptx::create_minimal_pptx(&presentation).map_err(|diags| {
-            let mut result = vec![Diagnostic::new(
-                "ENG-E-006",
-                Severity::Error,
-                "pptx creation failed".to_string(),
-            )];
-            result.extend(diags);
-            result
-        })?;
+    let mut bytes =
+        adapters_ooxml::create_pptx::create_minimal_pptx_with_properties(&presentation, properties)
+            .map_err(|diags| {
+                let mut result = vec![Diagnostic::new(
+                    "ENG-E-006",
+                    Severity::Error,
+                    "pptx creation failed".to_string(),
+                )];
+                result.extend(diags);
+                result
+            })?;
+
+    // W2.2: preserve template theme/master/layout parts.
+    if let Some(tpl) = template {
+        bytes = apply_template_parts(&bytes, tpl, "pptx")?;
+    }
 
     // Store in content-addressed store (skip when dry_run)
     let blob_key = match store {
@@ -531,6 +550,273 @@ fn create_via_pptx(
         response,
         diagnostics: vec![],
     })
+}
+
+// ===========================================================================
+// W2.1/W2.4: tabular + ODF creation
+// ===========================================================================
+
+/// Build a `Spreadsheet` from a CSV/markdown-table/spreadsheet source.
+fn spreadsheet_from_source(
+    source: &CreateSource,
+) -> Result<gp_core::ir::Spreadsheet, Vec<Diagnostic>> {
+    match source {
+        CreateSource::Spreadsheet { content } => serde_json::from_slice(content).map_err(|e| {
+            vec![Diagnostic::new(
+                "ENG-E-003",
+                Severity::Error,
+                format!("invalid spreadsheet IR JSON: {e}"),
+            )]
+        }),
+        CreateSource::Csv { content } => crate::table_import::parse_csv(content),
+        CreateSource::MarkdownTable { content } => {
+            crate::table_import::parse_markdown_table(content)
+        }
+        _ => Err(vec![Diagnostic::new(
+            "ENG-E-002",
+            Severity::Error,
+            "xlsx/ods creation requires a spreadsheet, csv, or markdown-table source".to_string(),
+        )]),
+    }
+}
+
+/// Create an ODS spreadsheet from a Spreadsheet IR (W2.4).
+fn create_via_ods(
+    source: &CreateSource,
+    properties: Option<&Properties>,
+    store: Option<&mut ContentStore>,
+) -> Result<CreationResult, Vec<Diagnostic>> {
+    let spreadsheet = spreadsheet_from_source(source)?;
+    let bytes = adapters_odf::create::create_minimal_ods_with_properties(&spreadsheet, properties)
+        .map_err(|diags| {
+            let mut result = vec![Diagnostic::new(
+                "ENG-E-007",
+                Severity::Error,
+                "ods creation failed".to_string(),
+            )];
+            result.extend(diags);
+            result
+        })?;
+
+    let blob_key = match store {
+        Some(s) => s
+            .store(&bytes, "application/vnd.oasis.opendocument.spreadsheet")
+            .unwrap_or_else(|_| gp_core::store::ContentStore::key(&bytes)),
+        None => gp_core::store::ContentStore::key(&bytes),
+    };
+    let rendered_by = RendererInfo {
+        engine_id: "odf-ods".into(),
+        version: Some("1.0.0".into()),
+        fontset_hash: None,
+    };
+    let document_id = format!("doc-{}", &blob_key[..12.min(blob_key.len())]);
+    Ok(CreationResult {
+        response: CreationResponse {
+            document_id,
+            bytes,
+            format: "ods".to_string(),
+            rendered_by,
+            source: source.clone(),
+        },
+        diagnostics: vec![],
+    })
+}
+
+/// Create an ODP presentation from a Presentation IR (W2.4).
+fn create_via_odp(
+    source: &CreateSource,
+    properties: Option<&Properties>,
+    store: Option<&mut ContentStore>,
+) -> Result<CreationResult, Vec<Diagnostic>> {
+    let CreateSource::Presentation { content } = source else {
+        return Err(vec![Diagnostic::new(
+            "ENG-E-002",
+            Severity::Error,
+            "odp creation requires a presentation source".to_string(),
+        )]);
+    };
+    let presentation: gp_core::ir::Presentation = serde_json::from_slice(content).map_err(|e| {
+        vec![Diagnostic::new(
+            "ENG-E-005",
+            Severity::Error,
+            format!("invalid presentation IR JSON: {e}"),
+        )]
+    })?;
+    let bytes = adapters_odf::create::create_minimal_odp_with_properties(&presentation, properties)
+        .map_err(|diags| {
+            let mut result = vec![Diagnostic::new(
+                "ENG-E-008",
+                Severity::Error,
+                "odp creation failed".to_string(),
+            )];
+            result.extend(diags);
+            result
+        })?;
+
+    let blob_key = match store {
+        Some(s) => s
+            .store(&bytes, "application/vnd.oasis.opendocument.presentation")
+            .unwrap_or_else(|_| gp_core::store::ContentStore::key(&bytes)),
+        None => gp_core::store::ContentStore::key(&bytes),
+    };
+    let rendered_by = RendererInfo {
+        engine_id: "odf-odp".into(),
+        version: Some("1.0.0".into()),
+        fontset_hash: None,
+    };
+    let document_id = format!("doc-{}", &blob_key[..12.min(blob_key.len())]);
+    Ok(CreationResult {
+        response: CreationResponse {
+            document_id,
+            bytes,
+            format: "odp".to_string(),
+            rendered_by,
+            source: source.clone(),
+        },
+        diagnostics: vec![],
+    })
+}
+
+/// Replace generated theme (and, for pptx, master/layout) parts with the
+/// template's byte-identical parts (W2.2).
+fn apply_template_parts(
+    output: &[u8],
+    template: &[u8],
+    kind: &str,
+) -> Result<Vec<u8>, Vec<Diagnostic>> {
+    use std::io::{Cursor, Read, Write};
+
+    let preserve: &[&str] = match kind {
+        "xlsx" => &["xl/theme/theme1.xml"],
+        "pptx" => &[
+            "ppt/theme/theme1.xml",
+            "ppt/slideMasters/slideMaster1.xml",
+            "ppt/slideLayouts/slideLayout1.xml",
+        ],
+        _ => &[],
+    };
+
+    let mut tpl_archive = zip::ZipArchive::new(Cursor::new(template)).map_err(|e| {
+        vec![Diagnostic::new(
+            "ENG-E-009",
+            Severity::Error,
+            format!("template is not a valid ZIP/OPC package: {e}"),
+        )]
+    })?;
+    let mut tpl_parts: std::collections::BTreeMap<String, Vec<u8>> =
+        std::collections::BTreeMap::new();
+    for i in 0..tpl_archive.len() {
+        let mut entry = tpl_archive.by_index(i).map_err(|e| {
+            vec![Diagnostic::new(
+                "ENG-E-009",
+                Severity::Error,
+                format!("template ZIP entry error: {e}"),
+            )]
+        })?;
+        let name = entry.name().to_string();
+        if preserve.contains(&name.as_str()) {
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).map_err(|e| {
+                vec![Diagnostic::new(
+                    "ENG-E-009",
+                    Severity::Error,
+                    format!("template part read error: {e}"),
+                )]
+            })?;
+            tpl_parts.insert(name, data);
+        }
+    }
+
+    if tpl_parts.is_empty() {
+        return Ok(output.to_vec());
+    }
+
+    let mut out_archive = zip::ZipArchive::new(Cursor::new(output)).map_err(|e| {
+        vec![Diagnostic::new(
+            "ENG-E-009",
+            Severity::Error,
+            format!("created package is not a valid ZIP/OPC package: {e}"),
+        )]
+    })?;
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    for i in 0..out_archive.len() {
+        let mut entry = out_archive.by_index(i).map_err(|e| {
+            vec![Diagnostic::new(
+                "ENG-E-009",
+                Severity::Error,
+                format!("created package ZIP entry error: {e}"),
+            )]
+        })?;
+        let name = entry.name().to_string();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).map_err(|e| {
+            vec![Diagnostic::new(
+                "ENG-E-009",
+                Severity::Error,
+                format!("created package part read error: {e}"),
+            )]
+        })?;
+        if let Some(replacement) = tpl_parts.get(&name) {
+            data = replacement.clone();
+        }
+        entries.push((name, data));
+    }
+
+    // Add preserved template parts that the generated package does not emit.
+    for (name, data) in &tpl_parts {
+        if !entries.iter().any(|(n, _)| n == name) {
+            entries.push((name.clone(), data.clone()));
+            if kind == "xlsx" && name == "xl/theme/theme1.xml" {
+                // Register the theme in content types and workbook relationships.
+                for (entry_name, entry_data) in entries.iter_mut() {
+                    if entry_name == "[Content_Types].xml" {
+                        let mut xml = String::from_utf8_lossy(entry_data).to_string();
+                        if !xml.contains("theme1.xml") {
+                            let insert = "<Override PartName=\"/xl/theme/theme1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.theme+xml\"/>";
+                            xml = xml.replace("</Types>", &format!("{insert}</Types>"));
+                        }
+                        *entry_data = xml.into_bytes();
+                    } else if entry_name == "xl/_rels/workbook.xml.rels" {
+                        let mut xml = String::from_utf8_lossy(entry_data).to_string();
+                        if !xml.contains("theme1.xml") {
+                            let insert = "<Relationship Id=\"rIdTheme\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme\" Target=\"theme/theme1.xml\"/>";
+                            xml = xml
+                                .replace("</Relationships>", &format!("{insert}</Relationships>"));
+                        }
+                        *entry_data = xml.into_bytes();
+                    }
+                }
+            }
+        }
+    }
+
+    let mut zip_writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let opts: zip::write::FileOptions<'static, ()> =
+        zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    for (name, data) in entries {
+        zip_writer.start_file(name, opts).map_err(|e| {
+            vec![Diagnostic::new(
+                "ENG-E-009",
+                Severity::Error,
+                format!("template merge write error: {e}"),
+            )]
+        })?;
+        zip_writer.write_all(&data).map_err(|e| {
+            vec![Diagnostic::new(
+                "ENG-E-009",
+                Severity::Error,
+                format!("template merge write error: {e}"),
+            )]
+        })?;
+    }
+    let cursor = zip_writer.finish().map_err(|e| {
+        vec![Diagnostic::new(
+            "ENG-E-009",
+            Severity::Error,
+            format!("template merge finish error: {e}"),
+        )]
+    })?;
+    Ok(cursor.into_inner())
 }
 
 // ===========================================================================
@@ -583,10 +869,18 @@ pub fn create_as_revisions(
 // ===========================================================================
 
 /// Valid source types and their corresponding CreateSource variants.
-const VALID_SOURCE_TYPES: &[&str] = &["markdown", "html", "typ", "spreadsheet", "presentation"];
+const VALID_SOURCE_TYPES: &[&str] = &[
+    "markdown",
+    "html",
+    "typ",
+    "spreadsheet",
+    "presentation",
+    "csv",
+    "markdown-table",
+];
 
 /// Valid target formats and their corresponding CreateTarget variants.
-const VALID_TARGET_FORMATS: &[&str] = &["docx", "odt", "pdf", "xlsx", "pptx"];
+const VALID_TARGET_FORMATS: &[&str] = &["docx", "odt", "pdf", "xlsx", "pptx", "ods", "odp"];
 
 /// Supported combinations: (source_type, target_format).
 const VALID_COMBINATIONS: &[(&str, &str)] = &[
@@ -599,6 +893,12 @@ const VALID_COMBINATIONS: &[(&str, &str)] = &[
     ("typ", "pdf"),
     ("spreadsheet", "xlsx"),
     ("presentation", "pptx"),
+    ("csv", "xlsx"),
+    ("csv", "ods"),
+    ("markdown-table", "xlsx"),
+    ("markdown-table", "ods"),
+    ("spreadsheet", "ods"),
+    ("presentation", "odp"),
 ];
 
 /// Validate source_type and target_format, returning diagnostics for bad input.
@@ -634,7 +934,7 @@ fn validate_args(source_type: &str, target_format: &str) -> Result<(), Vec<Diagn
             "CLI-E-001",
             Severity::Error,
             format!(
-                "unsupported combination: {} → {}; valid: markdown/html→docx|odt|pdf, typ→pdf, spreadsheet→xlsx, presentation→pptx",
+                "unsupported combination: {} → {}; valid: markdown/html→docx|odt|pdf, typ→pdf, spreadsheet→xlsx|ods, presentation→pptx|odp, csv/markdown-table→xlsx|ods",
                 source_type, target_format
             ),
         ));
@@ -664,6 +964,12 @@ fn parse_source(source_type: &str, content: &[u8]) -> CreateSource {
         "presentation" => CreateSource::Presentation {
             content: content.to_vec(),
         },
+        "csv" => CreateSource::Csv {
+            content: content.to_vec(),
+        },
+        "markdown-table" => CreateSource::MarkdownTable {
+            content: content.to_vec(),
+        },
         _ => CreateSource::Markdown {
             content: content.to_vec(),
         },
@@ -678,6 +984,8 @@ fn parse_target(target_format: &str) -> CreateTarget {
         "pdf" => CreateTarget::Pdf,
         "xlsx" => CreateTarget::Xlsx,
         "pptx" => CreateTarget::Pptx,
+        "ods" => CreateTarget::Ods,
+        "odp" => CreateTarget::Odp,
         _ => CreateTarget::Pdf,
     }
 }
@@ -726,6 +1034,32 @@ pub fn create_document(
     author: &str,
     direct: bool,
 ) -> Result<serde_json::Value, Vec<Diagnostic>> {
+    create_document_with_properties(
+        input,
+        source_type,
+        target_format,
+        template,
+        dry_run,
+        target_path,
+        author,
+        direct,
+        None,
+    )
+}
+
+/// Create a document with optional core/extended document properties (W2.5).
+#[allow(clippy::too_many_arguments)]
+pub fn create_document_with_properties(
+    input: &[u8],
+    source_type: &str,
+    target_format: &str,
+    template: Option<&[u8]>,
+    dry_run: bool,
+    target_path: Option<&str>,
+    author: &str,
+    direct: bool,
+    properties: Option<&Properties>,
+) -> Result<serde_json::Value, Vec<Diagnostic>> {
     // Validate input arguments
     validate_args(source_type, target_format)?;
 
@@ -760,6 +1094,7 @@ pub fn create_document(
         &source,
         &target,
         template,
+        properties,
         if dry_run { None } else { Some(&mut store) },
     );
 
@@ -1121,7 +1456,7 @@ mod tests {
         };
         let target = CreateTarget::Docx;
 
-        let result = create_document_engine(&source, &target, None, Some(&mut store));
+        let result = create_document_engine(&source, &target, None, None, Some(&mut store));
         assert!(
             result.is_ok(),
             "create_document should succeed: {:?}",
@@ -1151,7 +1486,7 @@ mod tests {
         };
         let target = CreateTarget::Odt;
 
-        let result = create_document_engine(&source, &target, None, Some(&mut store));
+        let result = create_document_engine(&source, &target, None, None, Some(&mut store));
         assert!(
             result.is_ok(),
             "create_document markdown→odt should succeed: {:?}",
@@ -1175,7 +1510,7 @@ mod tests {
         };
         let target = CreateTarget::Docx;
 
-        let result = create_document_engine(&source, &target, None, Some(&mut store));
+        let result = create_document_engine(&source, &target, None, None, Some(&mut store));
         assert!(result.is_err(), "typst→docx should fail");
         let diags = result.unwrap_err();
         assert_eq!(diags[0].code, "ENG-E-001");
@@ -1226,7 +1561,7 @@ mod tests {
         };
         let target = CreateTarget::Pdf;
 
-        let result = create_document_engine(&source, &target, None, Some(&mut store));
+        let result = create_document_engine(&source, &target, None, None, Some(&mut store));
         assert!(
             result.is_err(),
             "html→pdf should fail when chromium is absent"
@@ -1250,7 +1585,7 @@ mod tests {
         };
         let target = CreateTarget::Pdf;
 
-        let result = create_document_engine(&source, &target, None, Some(&mut store));
+        let result = create_document_engine(&source, &target, None, None, Some(&mut store));
         assert!(result.is_ok(), "html→pdf should succeed: {:?}", result);
 
         let creation = result.unwrap();
@@ -1285,7 +1620,7 @@ mod tests {
         };
         let target = CreateTarget::Pdf;
 
-        let result = create_document_engine(&source, &target, None, Some(&mut store));
+        let result = create_document_engine(&source, &target, None, None, Some(&mut store));
         assert!(result.is_ok(), "typst→pdf should succeed: {:?}", result);
 
         let creation = result.unwrap();
@@ -1317,7 +1652,7 @@ mod tests {
         };
         let target = CreateTarget::Pdf;
 
-        let result = create_document_engine(&source, &target, None, Some(&mut store));
+        let result = create_document_engine(&source, &target, None, None, Some(&mut store));
 
         if let Ok(creation) = result {
             // Typst is available — verify the engine path
@@ -1353,7 +1688,7 @@ mod tests {
         };
         let target = CreateTarget::Pdf;
 
-        let result = create_document_engine(&source, &target, None, Some(&mut store));
+        let result = create_document_engine(&source, &target, None, None, Some(&mut store));
         assert!(
             result.is_err(),
             "invalid typst should return error, not panic"
@@ -1378,7 +1713,8 @@ mod tests {
         let target = CreateTarget::Pdf;
         let template = b"# Minimal template\n#set page(margin: (top: 2cm, bottom: 2cm, left: 2cm, right: 2cm))\n";
 
-        let result = create_document_engine(&source, &target, Some(template), Some(&mut store));
+        let result =
+            create_document_engine(&source, &target, Some(template), None, Some(&mut store));
         // Template may or may not be used by typst depending on content;
         // the key check is that routing works and doesn't panic
         match result {
@@ -1403,7 +1739,7 @@ mod tests {
         };
         let target = CreateTarget::Docx;
 
-        let result = create_document_engine(&source, &target, None, Some(&mut store));
+        let result = create_document_engine(&source, &target, None, None, Some(&mut store));
         assert!(result.is_err(), "typst→docx should fail");
         let diags = result.unwrap_err();
         assert_eq!(diags[0].code, "ENG-E-001");
@@ -1566,7 +1902,7 @@ mod tests {
             content: serde_json::to_vec(&spreadsheet_json).unwrap(),
         };
         let target = CreateTarget::Xlsx;
-        let result = create_document_engine(&source, &target, None, Some(&mut store));
+        let result = create_document_engine(&source, &target, None, None, Some(&mut store));
         assert!(
             result.is_ok(),
             "spreadsheet->xlsx should succeed: {:?}",
@@ -1617,7 +1953,7 @@ mod tests {
             content: serde_json::to_vec(&presentation_json).unwrap(),
         };
         let target = CreateTarget::Pptx;
-        let result = create_document_engine(&source, &target, None, Some(&mut store));
+        let result = create_document_engine(&source, &target, None, None, Some(&mut store));
         assert!(
             result.is_ok(),
             "presentation->pptx should succeed: {:?}",
@@ -1935,7 +2271,7 @@ mod tests {
             };
             let target = CreateTarget::Pdf;
 
-            let result = create_document_engine(&source, &target, None, Some(&mut store));
+            let result = create_document_engine(&source, &target, None, None, Some(&mut store));
             assert!(
                 result.is_ok(),
                 "markdown→pdf should succeed with LaTeX: {:?}",

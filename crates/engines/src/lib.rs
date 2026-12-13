@@ -25,6 +25,7 @@ pub mod probe;
 pub mod raster;
 #[cfg(feature = "pdfium")]
 pub mod raster_pdfium;
+pub mod table_import;
 pub mod typst;
 
 /// Engine identifiers.

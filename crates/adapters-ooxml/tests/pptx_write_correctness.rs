@@ -630,10 +630,14 @@ fn reader_sees_written_text_notes_and_picture() {
     let table_text = table.text.clone().expect("table cell text in IR");
     assert!(table_text.contains("ROUND_CELL"), "{}", table_text);
     assert!(table_text.contains("A1"), "{}", table_text);
+    // Notes are surfaced on Slide.notes, not as a slide element text.
     assert!(
-        texts.contains(&"ROUND_NOTES"),
-        "notes not visible in IR: {:?}",
-        texts
+        slide
+            .notes
+            .as_deref()
+            .is_some_and(|n| n.contains("ROUND_NOTES")),
+        "notes not visible in IR slide.notes: {:?}",
+        slide.notes
     );
     assert!(
         slide

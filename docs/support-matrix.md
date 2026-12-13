@@ -34,7 +34,120 @@
 - **pdf.js:** Vendored 3.11.174 under `assets/vendor/pdfjs/` (text layer only, opt-in per session,
   D24); raster overlay remains the default medium.
 
-## Phase-5 Surface (current)
+## Capability matrix (product truth — measured 2026-12-11, W9 doc-sync)
+
+Generated from `gp_core::capability::CAPABILITIES` (`crates/gp-core/src/capability.rs`) — a
+projection of the guarded constant, **never hand-edited**.  Every claimed direction is
+enforced in both directions by the three capability guards
+(`crates/adapters-ooxml/tests/capability_guard.rs`,
+`crates/adapters-odf/tests/capability_guard.rs`,
+`crates/adapters-pdf/tests/capability_guard.rs`), and per-op acceptance coverage by
+`ooxml_op_coverage` (adapters-ooxml `real_corpus_apply.rs`) + `odf_op_coverage`
+(adapters-odf `real_corpus_apply.rs`).  If this table ever drifts from the constant, the
+guards fail first; regenerate the table from `CAPABILITIES` to resync.
+
+Legend: `ReadWrite` = read + write both guarded · `Read` = read-only · `Write` =
+write-only · `None` = honest-absent (no route/surface; refusals carry registry codes).
+Per-row rationale lives in the `capability.rs` comments (notable: pptx `theme`/`slide_size`
+are parsed and dropped by the reader; ods `merges` is write-only — the LO-native merge
+encoding has no read-side alignment yet; odt `comments` is read-only — the write path is the
+`annotate`-verb sugar, not a PatchOp route; pdf `encryption` is surfaced but never acted on —
+no decryption exists; `raw_xml` is the W8 escape hatch, OOXML-scoped, ODF refuses ODF-E-020).
+
+| Format | Feature | State |
+|--------|---------|-------|
+| DOCX | `styles` | ReadWrite |
+| DOCX | `hyperlinks` | ReadWrite |
+| DOCX | `drawings_media` | ReadWrite |
+| DOCX | `complex_fields` | Read |
+| DOCX | `images` | ReadWrite |
+| DOCX | `paragraphs` | Write |
+| DOCX | `tables` | Write |
+| DOCX | `sections` | Write |
+| DOCX | `lists` | Write |
+| DOCX | `breaks` | Write |
+| DOCX | `headers_footers` | Write |
+| DOCX | `footnotes_endnotes` | Write |
+| DOCX | `comments` | Write |
+| DOCX | `cell_props` | Write |
+| DOCX | `style_ext` | Write |
+| DOCX | `raw_xml` | Write |
+| XLSX | `cell_styles` | Write |
+| XLSX | `freeze_panes` | ReadWrite |
+| XLSX | `autofilter` | ReadWrite |
+| XLSX | `defined_names` | ReadWrite |
+| XLSX | `conditional_formatting` | ReadWrite |
+| XLSX | `data_validation` | ReadWrite |
+| XLSX | `tables` | ReadWrite |
+| XLSX | `protection` | ReadWrite |
+| XLSX | `page_setup` | ReadWrite |
+| XLSX | `hyperlinks` | ReadWrite |
+| XLSX | `number_formats` | Write |
+| XLSX | `sheets` | ReadWrite |
+| XLSX | `merges` | ReadWrite |
+| XLSX | `formulas` | ReadWrite |
+| XLSX | `cell_comments` | Write |
+| XLSX | `row_col_shift` | Write |
+| XLSX | `sort` | Write |
+| XLSX | `workbook_protection` | Write |
+| XLSX | `raw_xml` | Write |
+| PPTX | `shape_tree` | ReadWrite |
+| PPTX | `placeholders` | ReadWrite |
+| PPTX | `table_cells` | ReadWrite |
+| PPTX | `theme` | None |
+| PPTX | `notes` | ReadWrite |
+| PPTX | `slide_size` | None |
+| PPTX | `charts` | Read |
+| PPTX | `slide_ops` | Write |
+| PPTX | `shape_ops` | Write |
+| PPTX | `tables` | Write |
+| PPTX | `rich_text` | Write |
+| PPTX | `picture_crop` | Write |
+| PPTX | `raw_xml` | Write |
+| ODT | `paragraphs` | ReadWrite |
+| ODT | `styles` | ReadWrite |
+| ODT | `tables` | ReadWrite |
+| ODT | `rich_text` | ReadWrite |
+| ODT | `comments` | Read |
+| ODT | `raw_xml` | None |
+| ODS | `sheets` | ReadWrite |
+| ODS | `cell_values` | ReadWrite |
+| ODS | `merges` | Write |
+| ODS | `formulas` | ReadWrite |
+| ODS | `cell_comments` | ReadWrite |
+| ODS | `row_col_shift` | None |
+| ODS | `sort` | None |
+| ODS | `conditional_formatting` | None |
+| ODS | `data_validation` | None |
+| ODS | `raw_xml` | None |
+| ODP | `slides` | Read |
+| ODP | `shape_ops` | Write |
+| ODP | `text` | Write |
+| ODP | `slide_ops` | None |
+| ODP | `raw_xml` | None |
+| PDF | `text` | Read |
+| PDF | `annotations` | Read |
+| PDF | `outlines` | Read |
+| PDF | `form_fields` | ReadWrite |
+| PDF | `redaction` | Write |
+| PDF | `encryption` | None |
+| CROSS | `capability_matrix` | Read |
+| CROSS | `inspect_flags` | Read |
+| CROSS | `csv_export` | Read |
+
+## Current surface (measured 2026-12-11)
+
+- **27 MCP tools** (`crates/mcp/src/spec.rs` asserts `TOOLS.len() == 27`); highest tool
+  `schema_version` **1.8.0** (additive-only since v1.0.0)
+- **25 CLI verbs** (`enum Command` in `crates/cli/src/main.rs`): inspect, region, render,
+  diff, doctor, serve, schema, apply, edit, annotate, revert, journal, perf, create, script,
+  update, revisions, annots, form, review, open, sign, validate, verify, finish
+- Version **0.3.0** (bumped in-tree 2026-12-13; tag/publish pending owner action per
+  `docs/release-playbook.md`); the lib-parity track (W1–W10) has landed — the release
+  gate is `tools/parity_gate.sh` (W10, `docs/lib-parity-plan.md` §4; green 9/9 on
+  2026-12-13)
+
+## Phase-5 Surface (historical)
 
 - **23 MCP tools** (measured 2026-09-23: `mcp/spec.rs` asserts `TOOLS.len() == 23`): Added
   `list_annotations`, `resolve_annotations`, `sign_document`
@@ -84,63 +197,30 @@
 - **MCP `inspect_document`** parses `detail` and `features` params; `detail="feature"` enables
   all feature blocks (styles, media, annots, ids, coords, bboxes) via the same budget-enveloped
   pipeline as the CLI `inspect` command
-- **Feature parity** (honest state from `CAPABILITIES` constant, measured 2026-11-22):
+- **Feature parity**: the hand-copied table that lived here was **retracted 2026-11-27**
+  (re-verified in `docs/t1-advanced-plan.md` §26: the 7 PPTX `read` rows were false, the
+  `csv_export none` row was false in the other direction, and `--styles/--media/--annots`
+  returned no feature blocks). The product truth is the guard-enforced
+  **Capability matrix (product truth)** section above — generated from `CAPABILITIES`,
+  with both-direction guards and per-op coverage nets in place since W1.2/W4/W6.
 
-| Format | Feature | State | Notes |
-|--------|---------|-------|-------|
-| DOCX | complex_fields | 📖 read | Only read-capable DOCX feature |
-| DOCX | styles | ❌ none | |
-| DOCX | hyperlinks | ❌ none | |
-| DOCX | drawings_media | ❌ none | |
-| DOCX | images | ❌ none | |
-| XLSX | cell_styles | ❌ none | |
-| XLSX | freeze_panes | ❌ none | |
-| XLSX | autofilter | ❌ none | |
-| XLSX | defined_names | ❌ none | |
-| XLSX | conditional_formatting | ❌ none | |
-| XLSX | data_validation | ❌ none | |
-| XLSX | tables | ❌ none | |
-| XLSX | protection | ❌ none | |
-| XLSX | page_setup | ❌ none | |
-| XLSX | hyperlinks | ❌ none | |
-| XLSX | number_formats | ❌ none | |
-| PPTX | shape_tree | 📖 read | re-landed W5; xform/rot/prstGeom/fill/ln |
-| PPTX | placeholders | 📖 read | |
-| PPTX | table_cells | 📖 read | |
-| PPTX | theme | 📖 read | |
-| PPTX | notes | 📖 read | |
-| PPTX | slide_size | 📖 read | |
-| PPTX | charts | 📖 read | |
-| Cross | capability_matrix | 📖 read | `stichos schema` + `--json` |
-| Cross | inspect_flags | 📖 read | `--styles --media --annots --ids --coords --bboxes` |
-| Cross | csv_export | ❌ none | |
-
-Legend: 📖 = read-only implemented, ❌ = not yet surfaced in capability matrix
-
-> **⚠ Re-verified 2026-11-27 (fourth pass, `docs/t1-advanced-plan.md` §26):** the 7 PPTX `📖 read`
-> rows above are **false** — none of shape_tree/placeholders/table_cells/theme/notes/slide_size/charts
-> is read or surfaced in the product (inspect shows only `{slide_count, layout_count}`). The
-> `csv_export ❌ none` row is **also wrong in the other direction** — CSV/TSV export genuinely works
-> (exact openpyxl `values_only` match). `--styles/--media/--annots` are wired and default-off but
-> return no feature blocks for any format. Treat this table as the `capability.rs` mirror, not as
-> product truth, until W1.2/R2.4-style guards exist.
-
-## Test Counts (measured 2026-11-27)
+## Test Counts (measured 2026-12-11, post-W9)
 
 | Suite | Command | Count |
 |-------|---------|-------|
-| Workspace lib | `cargo test --workspace --lib` | 838 pass / 1 fail (pre-existing fixture count mismatch) |
+| Workspace lib | `cargo test --workspace --lib --no-fail-fast` | 2 784 pass / 0 fail / 2 ignored |
+| Workspace all-targets | `cargo test --workspace --all-targets --no-fail-fast` | 3 314 pass / 0 fail / 3 ignored |
 | MCP protocol | `cargo test -p stichos-mcp --lib` | 93 pass / 0 fail |
 | OOXML fuzz | `cargo test -p adapters-ooxfuzz` | 226 pass / 0 fail |
-| Corpus apply | `cargo test -p adapters-ooxml --test real_corpus_apply` | 37 pass / 0 fail |
+| Corpus apply (ooxml) | `cargo test -p adapters-ooxml --test real_corpus_apply` | 100 pass / 0 fail |
 | Property tests | `cargo test -p adapters-ooxml --test property_tests` | 23 pass / 0 fail |
-| Pyoracle | `python3 -m pytest harness/pyoracle -q` | 61 pass / 0 fail |
+| Pyoracle | `STICHOS_BIN=target/debug/stichos python3 -m pytest harness/pyoracle -q` | 115 pass / 0 fail |
+| Goldens | `bash goldens/parity/run_goldens.sh --check` | 12 / 12 match |
 
-> **⚠ 2026-11-27 correction (additive):** `cargo test --workspace --lib` without `--no-fail-fast`
-> stops at the first failing crate — the honest whole-workspace figure with `--no-fail-fast` is
-> **2 388 pass / 2 fail / 2 ignored** (failures: `docx::tests::test_full_corpus_read` fixture-count
-> mismatch, pre-existing; `ir_convert::tests::test_presentation_with_slide_shapes`, broken by the
-> uncommitted R9.2 diff). All other row counts above re-confirmed 2026-11-27.
+> Use `--no-fail-fast` — without it cargo stops at the first failing crate and undercounts.
+> The authoritative per-crate breakdown lives in `AGENTS.md` (re-measured each track session);
+> the 2026-11-27 figures (838/1, 2 388/2) and the 2026-12-05 superseding figures are
+> historical and superseded by the table above.
 
 ## Phase-4 Surface (historical)
 

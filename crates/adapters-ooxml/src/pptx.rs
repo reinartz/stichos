@@ -35,6 +35,8 @@ use super::xml::{parse_xml, TagName, XmlNode};
 pub const NS_PPT: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
 /// Drawing ML namespace URI.
 pub const NS_DRAWING: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+/// Chart ML namespace URI.
+pub const NS_CHART: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
 /// Relationships namespace URI.
 pub const NS_RELS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
 /// Relationship type for slides.
@@ -58,8 +60,11 @@ pub const REL_NOTES: &str =
 pub fn read_pptx(package: &OpcPackage) -> Result<ReadResult, Vec<Diagnostic>> {
     let mut diags: Vec<Diagnostic> = Vec::new();
 
-    // 1. Parse presentation.xml → slides list, layout refs, master refs
+    // 1. Parse presentation.xml → slides list, layout refs, master refs, slide size
     let presentation = parse_presentation(package)?;
+
+    // 1.5. Parse theme → theme_fonts, accent_colors
+    let (theme_fonts, accent_colors) = parse_theme(package).unwrap_or_default();
 
     // 2. Parse slide layouts
     let layouts = parse_slide_layouts(package, &mut diags);
@@ -79,6 +84,11 @@ pub fn read_pptx(package: &OpcPackage) -> Result<ReadResult, Vec<Diagnostic>> {
         slides,
         layouts,
         masters,
+        charts: Vec::new(),
+        width_pt: presentation.width_pt,
+        height_pt: presentation.height_pt,
+        theme_fonts,
+        accent_colors,
     };
 
     let ir_bytes = serde_json::to_vec(&presentation_ir).map_err(|e| {
@@ -117,6 +127,8 @@ struct PresentationMeta {
     slide_ids: Vec<SlideId>,
     layout_ids: Vec<LayoutIdRef>,
     master_ids: Vec<MasterIdRef>,
+    width_pt: Option<f64>,
+    height_pt: Option<f64>,
 }
 
 /// A slide ID reference from sldId element.
@@ -148,6 +160,8 @@ fn parse_presentation(package: &OpcPackage) -> Result<PresentationMeta, Vec<Diag
     let mut slide_ids = Vec::new();
     let mut layout_ids = Vec::new();
     let mut master_ids = Vec::new();
+    let mut width_pt: Option<f64> = None;
+    let mut height_pt: Option<f64> = None;
 
     if let XmlNode::Element { children, .. } = &xml_doc.root {
         for child in children {
@@ -208,6 +222,25 @@ fn parse_presentation(package: &OpcPackage) -> Result<PresentationMeta, Vec<Diag
                         }
                     }
                 }
+                // sldSz → slide size (cx, cy in EMU → points)
+                if is_pptx_elem(name, "sldSz") {
+                    if let XmlNode::Element {
+                        attributes: sld_attrs,
+                        ..
+                    } = child
+                    {
+                        if let (Some(cx_str), Some(cy_str)) = (
+                            get_pptx_attr(sld_attrs, "cx"),
+                            get_pptx_attr(sld_attrs, "cy"),
+                        ) {
+                            if let (Ok(cx), Ok(cy)) = (cx_str.parse::<f64>(), cy_str.parse::<f64>())
+                            {
+                                width_pt = Some(cx / 914400.0);
+                                height_pt = Some(cy / 914400.0);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -216,6 +249,8 @@ fn parse_presentation(package: &OpcPackage) -> Result<PresentationMeta, Vec<Diag
         slide_ids,
         layout_ids,
         master_ids,
+        width_pt,
+        height_pt,
     })
 }
 
@@ -509,7 +544,7 @@ fn parse_single_slide(
     let xml_doc = parse_xml(&slide_part.data)?;
 
     let mut elements = Vec::new();
-    let mut _notes_text = String::new();
+    let mut notes_text = String::new();
 
     if let XmlNode::Element { children, .. } = &xml_doc.root {
         for child in children {
@@ -534,31 +569,106 @@ fn parse_single_slide(
                         }
                     }
                 }
-                // notesSlide contains speaker notes
+                // <p:notes> — embedded speaker notes (extract txBody text)
                 if is_pptx_elem(name, "notes") {
                     for gc in grandchildren {
-                        parse_notes_elements(gc, &mut _notes_text, &mut elements, &mut diags);
+                        if let XmlNode::Element {
+                            name: nt_name,
+                            children: nt_gc,
+                            ..
+                        } = gc
+                        {
+                            if is_pptx_elem(nt_name, "txBody") {
+                                if let Some(text) = extract_text_from_txbody(nt_gc) {
+                                    if !notes_text.is_empty() {
+                                        notes_text.push('\n');
+                                    }
+                                    notes_text.push_str(&text);
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
-    // Speaker notes live in ppt/notesSlides/notesSlideN.xml referenced from
-    // the slide part's rels. Append the notes body placeholder as the LAST
-    // element so the slide's own shape ordinals stay stable.
-    let notes_doc = find_notes_part(package, slide_uri)
-        .and_then(|u| find_part(package, &u).ok())
-        .and_then(|part| parse_xml(&part.data).ok());
-    if let Some(doc) = &notes_doc {
-        if let Some(XmlNode::Element {
-            children: sp_children,
-            ..
-        }) = find_notes_body_sp(&doc.root)
-        {
-            if let Some(elem) = parse_sp_element(sp_children, &Default::default()) {
-                if elem.text.is_some() {
-                    elements.push(elem);
+    // Speaker notes from ppt/notesSlides/notesSlideN.xml referenced from the slide part's rels.
+    if let Some(notes_part) =
+        find_notes_part(package, slide_uri).and_then(|u| find_part(package, &u).ok())
+    {
+        eprintln!(
+            "DEBUG parse_single_slide: found notes_part={}",
+            notes_part.uri
+        );
+        if let Ok(notes_xml) = parse_xml(&notes_part.data) {
+            eprintln!("DEBUG parse_single_slide: parsed notes_xml, root is Element");
+            if let XmlNode::Element {
+                children: notes_root,
+                ..
+            } = &notes_xml.root
+            {
+                for notes_child in notes_root {
+                    if let XmlNode::Element {
+                        name: nc_name,
+                        children: nc_gc,
+                        ..
+                    } = notes_child
+                    {
+                        // notesSlide root contains <p:cSld> which wraps <p:spTree>
+                        if is_pptx_elem(nc_name, "cSld") {
+                            for c_sld_child in nc_gc {
+                                if let XmlNode::Element {
+                                    name: tree_name,
+                                    children: tree_children,
+                                    ..
+                                } = c_sld_child
+                                {
+                                    if is_pptx_elem(tree_name, "spTree") {
+                                        for sp_node in tree_children {
+                                            if let XmlNode::Element {
+                                                name: sp_name,
+                                                children: sp_gc,
+                                                ..
+                                            } = sp_node
+                                            {
+                                                if is_pptx_elem(sp_name, "sp") {
+                                                    for sp_child in sp_gc {
+                                                        if let XmlNode::Element {
+                                                            name: spc_name,
+                                                            children: spc_gc,
+                                                            ..
+                                                        } = sp_child
+                                                        {
+                                                            if is_pptx_elem(spc_name, "txBody") {
+                                                                if let Some(text) =
+                                                                    extract_text_from_txbody(spc_gc)
+                                                                {
+                                                                    if !notes_text.is_empty() {
+                                                                        notes_text.push('\n');
+                                                                    }
+                                                                    notes_text.push_str(&text);
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        // Also handle bare <p:txBody> at notesSlide root (fallback)
+                        if is_pptx_elem(nc_name, "txBody") {
+                            if let Some(text) = extract_text_from_txbody(nc_gc) {
+                                if !notes_text.is_empty() {
+                                    notes_text.push('\n');
+                                }
+                                notes_text.push_str(&text);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -566,7 +676,15 @@ fn parse_single_slide(
 
     let id = ElementId::derive("slide", &["slide", slide_uri], &slide_uri);
 
-    Ok(Slide { id, elements })
+    Ok(Slide {
+        id,
+        elements,
+        notes: if notes_text.is_empty() {
+            None
+        } else {
+            Some(notes_text)
+        },
+    })
 }
 
 /// Resolve a relationship target against the source part's directory.
@@ -604,6 +722,7 @@ fn find_notes_part(package: &OpcPackage, slide_uri: &str) -> Option<String> {
 }
 
 /// The notes body placeholder `p:sp` (nvPr/ph @type="body") in a notes part.
+#[allow(dead_code)]
 fn find_notes_body_sp(node: &XmlNode) -> Option<&XmlNode> {
     if let XmlNode::Element { name, children, .. } = node {
         if name.local_name == "sp" {
@@ -725,6 +844,7 @@ fn parse_pic_element(children: &[XmlNode]) -> Option<SlideElement> {
         preset: None,
         fill_color: None,
         line_color: None,
+        parent_id: None,
     })
 }
 
@@ -750,7 +870,7 @@ fn parse_sp_tree_elements(
             }
             // <p:grpSp> — group of shapes
             else if is_pptx_elem(name, "grpSp") {
-                parse_group_sp(el_children, elements, diags);
+                parse_group_sp(el_children, el_attrs, elements, diags);
             }
             // <p:graphicFrame> — graphic/frame element (tables, charts, etc.)
             else if is_pptx_elem(name, "graphicFrame") {
@@ -776,6 +896,12 @@ fn parse_sp_tree_elements(
                     elements.push(elem);
                 }
             }
+            // <p:cxnSp> — connector element
+            else if is_pptx_elem(name, "cxnSp") {
+                if let Some(elem) = parse_connector_element(el_children) {
+                    elements.push(elem);
+                }
+            }
             // <p:nvGrpSpPr> — group shape properties (skip)
             // <p:grpSpPr> — group shape properties (skip)
         }
@@ -785,16 +911,69 @@ fn parse_sp_tree_elements(
 /// Parse a group shape element.
 fn parse_group_sp(
     children: &[XmlNode],
+    _attrs: &BTreeMap<TagName, String>,
     elements: &mut Vec<SlideElement>,
     _diags: &mut Vec<Diagnostic>,
 ) {
+    // Extract the group's grpSpId from nvGrpSpPr/xfrm/grpSpId as parent_id for children
+    let parent_id: Option<ElementId> = children.iter().find_map(|child| {
+        if let XmlNode::Element {
+            name: el_name,
+            children: gc,
+            ..
+        } = child
+        {
+            if is_pptx_elem(el_name, "nvGrpSpPr") {
+                // Look for xfrm directly under nvGrpSpPr (contains grpSpId)
+                for gc_child in gc {
+                    if let XmlNode::Element {
+                        name: gc_name,
+                        children: gcgc,
+                        ..
+                    } = gc_child
+                    {
+                        if is_drawing_elem(gc_name, "xfrm") {
+                            for xfrm_child in gcgc {
+                                if let XmlNode::Element {
+                                    name: child_name,
+                                    children: child_gc,
+                                    ..
+                                } = xfrm_child
+                                {
+                                    if child_name.local_name == "grpSpId" {
+                                        if let Some(t) = child_gc.iter().find_map(|c| {
+                                            if let XmlNode::Text { text, .. } = c {
+                                                let s = text.trim();
+                                                if !s.is_empty() {
+                                                    Some(s.to_string())
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        }) {
+                                            return Some(ElementId::from_str(&t));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    });
+
     for child in children {
         if let XmlNode::Element {
             name, children: gc, ..
         } = child
         {
             if is_pptx_elem(name, "sp") {
-                if let Some(elem) = parse_sp_element(gc, &Default::default()) {
+                if let Some(mut elem) = parse_sp_element(gc, &Default::default()) {
+                    elem.parent_id = parent_id.clone();
                     elements.push(elem);
                 }
             }
@@ -802,7 +981,7 @@ fn parse_group_sp(
                 // Skip group properties
             }
             // Recurse for nested groups
-            parse_group_sp(gc, elements, _diags);
+            parse_group_sp(gc, &Default::default(), elements, _diags);
         }
     }
 }
@@ -816,6 +995,7 @@ fn parse_sp_element(
     let mut is_placeholder = false;
     let mut text_content = String::new();
     let mut element_kind = "shape".to_string();
+    let mut xfrm = (None, None, None, None);
 
     for child in children {
         if let XmlNode::Element {
@@ -868,6 +1048,21 @@ fn parse_sp_element(
                     }
                 }
             }
+            // spPr → xfrm for position/size
+            if is_pptx_elem(name, "spPr") {
+                for spc in gc {
+                    if let XmlNode::Element {
+                        name: spc_name,
+                        children: spc_gc,
+                        ..
+                    } = spc
+                    {
+                        if is_drawing_elem(spc_name, "xfrm") {
+                            xfrm = parse_xfrm_from_children(spc_gc);
+                        }
+                    }
+                }
+            }
             // txBody → text body
             if is_pptx_elem(name, "txBody") {
                 if let Some(text) = extract_text_from_txbody(gc) {
@@ -909,15 +1104,16 @@ fn parse_sp_element(
         font_name: None,
         font_size_pt: None,
         alignment: None,
-        x_pt: None,
-        y_pt: None,
-        width_pt: None,
-        height_pt: None,
+        x_pt: xfrm.0,
+        y_pt: xfrm.1,
+        width_pt: xfrm.2,
+        height_pt: xfrm.3,
         data: None,
         mime_type: None,
         preset: None,
         fill_color: None,
         line_color: None,
+        parent_id: None,
     })
 }
 
@@ -1000,6 +1196,7 @@ fn parse_graphic_frame(_children: &[XmlNode]) -> Option<SlideElement> {
         preset: None,
         fill_color: None,
         line_color: None,
+        parent_id: None,
     })
 }
 
@@ -1116,10 +1313,12 @@ fn parse_table_element(children: &[XmlNode]) -> Option<SlideElement> {
         preset: None,
         fill_color: None,
         line_color: None,
+        parent_id: None,
     })
 }
 
 /// Parse notes elements from a slide.
+#[allow(dead_code)]
 fn parse_notes_elements(
     node: &XmlNode,
     _notes_text: &mut String,
@@ -1263,6 +1462,293 @@ fn find_part<'a>(pkg: &'a OpcPackage, uri: &str) -> Result<&'a Part, Vec<Diagnos
             Severity::Error,
             format!("Part '{}' not found in package", uri),
         )]
+    })
+}
+
+// ===========================================================================
+// Theme parsing
+// ===========================================================================
+
+/// Parse `ppt/theme/theme1.xml` to extract theme fonts and accent colors.
+fn parse_theme(package: &OpcPackage) -> Option<(Vec<ThemeFont>, Vec<String>)> {
+    let theme_part = find_part(package, "ppt/theme/theme1.xml").ok()?;
+    let xml_doc = parse_xml(&theme_part.data).ok()?;
+
+    let mut theme_fonts: Vec<ThemeFont> = Vec::new();
+    let mut accent_colors: Vec<String> = Vec::new();
+
+    if let XmlNode::Element { children, .. } = &xml_doc.root {
+        for child in children {
+            if let XmlNode::Element {
+                name: el_name,
+                children: gc,
+                ..
+            } = child
+            {
+                if el_name.local_name == "themeElements" {
+                    for theme_child in gc {
+                        if let XmlNode::Element {
+                            name: fs_name,
+                            children: fs_gc,
+                            ..
+                        } = theme_child
+                        {
+                            if fs_name.local_name == "fontScheme" {
+                                for font_child in fs_gc {
+                                    if let XmlNode::Element {
+                                        name: ft_name,
+                                        children: ft_gc,
+                                        ..
+                                    } = font_child
+                                    {
+                                        let type_name = if ft_name.local_name == "majorFont" {
+                                            "major"
+                                        } else if ft_name.local_name == "minorFont" {
+                                            "minor"
+                                        } else {
+                                            continue;
+                                        };
+                                        for font_panel in ft_gc {
+                                            if let XmlNode::Element {
+                                                name: panel_name,
+                                                attributes: panel_attrs,
+                                                ..
+                                            } = font_panel
+                                            {
+                                                let panel = match panel_name.local_name.as_str() {
+                                                    "latin" => "latin",
+                                                    "cs" => "cs",
+                                                    "eastAsia" => "eastAsia",
+                                                    "hAni" => "hAni",
+                                                    "ani" => "ani",
+                                                    _ => continue,
+                                                };
+                                                if let Some(typeface) =
+                                                    get_pptx_attr(panel_attrs, "typeface")
+                                                {
+                                                    theme_fonts.push(ThemeFont {
+                                                        scale: String::new(),
+                                                        panel: panel.to_string(),
+                                                        type_name: type_name.to_string(),
+                                                        major_font: String::new(),
+                                                        minor_font: typeface,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let XmlNode::Element {
+                            name: cs_name,
+                            children: cs_gc,
+                            ..
+                        } = theme_child
+                        {
+                            if cs_name.local_name == "clrScheme" {
+                                for clr_child in cs_gc {
+                                    if let XmlNode::Element {
+                                        name: clr_name,
+                                        children: clr_gc,
+                                        ..
+                                    } = clr_child
+                                    {
+                                        let is_accent = matches!(
+                                            clr_name.local_name.as_str(),
+                                            "accent1"
+                                                | "accent2"
+                                                | "accent3"
+                                                | "accent4"
+                                                | "accent5"
+                                                | "accent6"
+                                        );
+                                        if is_accent {
+                                            for color_el in clr_gc {
+                                                if let XmlNode::Element {
+                                                    name: color_el_name,
+                                                    attributes: color_attrs,
+                                                    ..
+                                                } = color_el
+                                                {
+                                                    if color_el_name.local_name == "srgbClr" {
+                                                        if let Some(val) =
+                                                            get_pptx_attr(color_attrs, "val")
+                                                        {
+                                                            if !val.is_empty() {
+                                                                accent_colors
+                                                                    .push(format!("#{}", val));
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if theme_fonts.is_empty() && accent_colors.is_empty() {
+        return None;
+    }
+
+    Some((theme_fonts, accent_colors))
+}
+
+// ===========================================================================
+// XML helpers for xfrm parsing
+// ===========================================================================
+
+/// Parse an xfrm element tree to extract position (off) and size (ext) in EMU,
+/// returning `(x_pt, y_pt, width_pt, height_pt)` in points.
+/// Parse the children of an <a:xfrm> element to extract position (off) and size (ext) in EMU,
+/// returning `(x_pt, y_pt, width_pt, height_pt)` in points.
+fn parse_xfrm_from_children(
+    children: &[XmlNode],
+) -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
+    let mut x_pt: Option<f64> = None;
+    let mut y_pt: Option<f64> = None;
+    let mut width_pt: Option<f64> = None;
+    let mut height_pt: Option<f64> = None;
+
+    for child in children {
+        if let XmlNode::Element {
+            name,
+            attributes: inner_attrs,
+            children: inner_gc,
+            ..
+        } = child
+        {
+            // Direct children of <a:xfrm>: <a:off> and <a:ext>
+            if is_drawing_elem(name, "off") {
+                if let (Some(x_str), Some(y_str)) =
+                    (get_attr(inner_attrs, "x"), get_attr(inner_attrs, "y"))
+                {
+                    if let (Ok(x), Ok(y)) = (x_str.parse::<f64>(), y_str.parse::<f64>()) {
+                        x_pt = Some(x / 914400.0);
+                        y_pt = Some(y / 914400.0);
+                    }
+                }
+            }
+            if is_drawing_elem(name, "ext") {
+                if let (Some(cx_str), Some(cy_str)) =
+                    (get_attr(inner_attrs, "cx"), get_attr(inner_attrs, "cy"))
+                {
+                    if let (Ok(cx), Ok(cy)) = (cx_str.parse::<f64>(), cy_str.parse::<f64>()) {
+                        width_pt = Some(cx / 914400.0);
+                        height_pt = Some(cy / 914400.0);
+                    }
+                }
+            }
+            // Recurse into nested xfrm (for group shapes)
+            if is_drawing_elem(name, "xfrm") {
+                let nested = parse_xfrm_from_children(inner_gc);
+                if x_pt.is_none() && nested.0.is_some() {
+                    x_pt = nested.0;
+                }
+                if y_pt.is_none() && nested.1.is_some() {
+                    y_pt = nested.1;
+                }
+                if width_pt.is_none() && nested.2.is_some() {
+                    width_pt = nested.2;
+                }
+                if height_pt.is_none() && nested.3.is_some() {
+                    height_pt = nested.3;
+                }
+            }
+        }
+    }
+
+    (x_pt, y_pt, width_pt, height_pt)
+}
+
+// ===========================================================================
+// Connector element parsing
+// ===========================================================================
+
+/// Parse a connector element (`<p:cxnSp>`).
+fn parse_connector_element(children: &[XmlNode]) -> Option<SlideElement> {
+    let mut name = String::new();
+    let mut xfrm = (None, None, None, None);
+
+    for child in children {
+        if let XmlNode::Element {
+            name: el_name,
+            children: gc,
+            ..
+        } = child
+        {
+            if is_pptx_elem(el_name, "nvSpPr") {
+                for gc_child in gc {
+                    if let XmlNode::Element {
+                        name: gc_name,
+                        children: gcgc,
+                        attributes: gc_attrs,
+                        ..
+                    } = gc_child
+                    {
+                        if is_pptx_elem(gc_name, "cNvPr") {
+                            if let Some(n) = get_pptx_attr(gc_attrs, "name") {
+                                name = n;
+                            }
+                        }
+                        if is_pptx_elem(gc_name, "spPr") {
+                            for spc in gcgc {
+                                if let XmlNode::Element {
+                                    name: spc_name,
+                                    children: spc_gc,
+                                    ..
+                                } = spc
+                                {
+                                    if is_drawing_elem(spc_name, "xfrm") {
+                                        xfrm = parse_xfrm_from_children(spc_gc);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let content_key = if !name.is_empty() {
+        name.clone()
+    } else {
+        "connector".to_string()
+    };
+    let key_truncated: String = content_key.chars().take(32).collect();
+    let id = ElementId::derive(
+        "connector",
+        &["slide_elem", "connector", &key_truncated],
+        &content_key,
+    );
+
+    Some(SlideElement {
+        id,
+        kind: SlideElementKind::Connector,
+        text: if name.is_empty() { None } else { Some(name) },
+        bold: None,
+        italic: None,
+        font_name: None,
+        font_size_pt: None,
+        alignment: None,
+        x_pt: xfrm.0,
+        y_pt: xfrm.1,
+        width_pt: xfrm.2,
+        height_pt: xfrm.3,
+        data: None,
+        mime_type: None,
+        preset: None,
+        fill_color: None,
+        line_color: None,
+        parent_id: None,
     })
 }
 
@@ -1968,5 +2454,408 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    /// Build a minimal theme XML with fontScheme and clrScheme.
+    pub fn build_theme_xml() -> Vec<u8> {
+        format!(
+            r#"<a:theme xmlns:a="{}" name="Office Theme">
+  <a:themeElements>
+    <a:fontScheme name="Office">
+      <a:majorFont>
+        <a:latin typeface="Calibri"/>
+        <a:cs typeface=""/>
+      </a:majorFont>
+      <a:minorFont>
+        <a:latin typeface="Calibri"/>
+        <a:cs typeface=""/>
+      </a:minorFont>
+    </a:fontScheme>
+    <a:clrScheme name="Office">
+      <a:clrFrom><a:srgbClr val="1F4E79"/></a:clrFrom>
+      <a:clrMid><a:srgbClr val="5B9BD5"/></a:clrMid>
+      <a:clrTo><a:srgbClr val="ED7D31"/></a:clrTo>
+      <a:accent1><a:srgbClr val="0070C0"/></a:accent1>
+      <a:accent2><a:srgbClr val="C00000"/></a:accent2>
+      <a:accent3><a:srgbClr val="1F4E79"/></a:accent3>
+      <a:accent4><a:srgbClr val="8B1A0E"/></a:accent4>
+      <a:accent5><a:srgbClr val="538135"/></a:accent5>
+      <a:accent6><a:srgbClr val="375623"/></a:accent6>
+      <a:hlink><a:srgbClr val="4F81BD"/></a:hlink>
+      <a:folHlink><a:srgbClr val="8064A2"/></a:folHlink>
+    </a:clrScheme>
+  </a:themeElements>
+</a:theme>"#,
+            NS_DRAWING_TEST
+        )
+        .into_bytes()
+    }
+
+    /// Build a presentation.xml with sldSz element.
+    pub fn build_presentation_with_sld_sz(cx: u64, cy: u64) -> Vec<u8> {
+        format!(
+            r#"<p:presentation xmlns:a="{}" xmlns:p="{}" xmlns:r="{}">
+  <p:sldSz cx="{}" cy="{}"/>
+  <p:sldIdLst>
+    <p:sldId id="256" r:id="rId1"/>
+  </p:sldIdLst>
+  <p:sldLayoutIdLst>
+    <p:sldLayoutId id="2147483649" r:id="rId2"/>
+  </p:sldLayoutIdLst>
+  <p:sldMasterIdLst>
+    <p:sldMasterId id="2147483649" r:id="rId3"/>
+  </p:sldMasterIdLst>
+</p:presentation>"#,
+            NS_DRAWING_TEST, NS_PPT_TEST, NS_RELS, cx, cy
+        )
+        .into_bytes()
+    }
+
+    /// Build a slide XML with spPr/xfrm for position and size.
+    pub fn build_slide_with_xfrm(x_emu: f64, y_emu: f64, cx_emu: f64, cy_emu: f64) -> Vec<u8> {
+        format!(
+            r#"<p:sld xmlns:a="{}" xmlns:p="{}" xmlns:r="{}">
+  <p:cSld>
+    <p:spTree>
+      <p:sp>
+        <p:nvSpPr>
+          <p:cNvPr id="2" name="Test Box"/>
+          <p:cNvSpPr/>
+          <p:nvPr/>
+        </p:nvSpPr>
+        <p:spPr>
+          <a:xfrm>
+            <a:off x="{}" y="{}"/>
+            <a:ext cx="{}" cy="{}"/>
+          </a:xfrm>
+          <a:prstGeom prst="rect">
+            <a:avLst/>
+          </a:prstGeom>
+          <a:noFill/>
+        </p:spPr>
+        <p:txBody>
+          <a:bodyPr/>
+          <a:lstStyle/>
+          <a:p>
+            <a:r><a:rPr lang="en-US"/><a:t>Test text</a:t></a:r>
+          </a:p>
+        </p:txBody>
+      </p:sp>
+    </p:spTree>
+  </p:cSld>
+  <p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>
+</p:sld>"#,
+            NS_DRAWING_TEST,
+            NS_PPT_TEST,
+            NS_RELS,
+            x_emu as i64,
+            y_emu as i64,
+            cx_emu as i64,
+            cy_emu as i64
+        )
+        .into_bytes()
+    }
+
+    /// Build a slide XML with a connector (cxnSp) element.
+    pub fn build_connector_xml() -> Vec<u8> {
+        format!(
+            r#"<p:sld xmlns:a="{}" xmlns:p="{}" xmlns:r="{}">
+  <p:cSld>
+    <p:spTree>
+      <p:cxnSp>
+        <p:nvCxnSpPr>
+          <p:cNvPr id="3" name="Connector 1"/>
+          <p:cNvCxnSpPr/>
+          <p:nvPr/>
+        </p:nvCxnSpPr>
+        <p:spPr>
+          <a:xfrm>
+            <a:off x="914400" y="548640"/>
+            <a:ext cx="3657600" cy="1828800"/>
+          </a:xfrm>
+          <a:prstGeom prst="straightConnectors1">
+            <a:avLst/>
+          </a:prstGeom>
+          <a:noFill/>
+        </p:spPr>
+      </p:cxnSp>
+    </p:spTree>
+  </p:cSld>
+  <p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>
+</p:sld>"#,
+            NS_DRAWING_TEST, NS_PPT_TEST, NS_RELS
+        )
+        .into_bytes()
+    }
+
+    /// Build a slide XML with a group (grpSp) element containing child shapes.
+    pub fn build_group_xml() -> Vec<u8> {
+        format!(
+            r#"<p:sld xmlns:a="{}" xmlns:p="{}" xmlns:r="{}">
+  <p:cSld>
+    <p:spTree>
+      <p:grpSp>
+        <p:nvGrpSpPr>
+          <p:cNvGrpSpPr id="10" name="Group 1"/>
+          <a:xfrm>
+            <a:off x="0" y="0"/>
+            <a:ext cx="9144000" cy="5486400"/>
+            <a:grpSpId>99</a:grpSpId>
+          </a:xfrm>
+        </p:nvGrpSpPr>
+        <p:grpSpPr>
+          <a:xfrm>
+            <a:off x="0" y="0"/>
+            <a:ext cx="9144000" cy="5486400"/>
+          </a:xfrm>
+        </p:grpSpPr>
+        <p:sp>
+          <p:nvSpPr>
+            <p:cNvPr id="11" name="Shape A"/>
+            <p:cNvSpPr/>
+            <p:nvPr/>
+          </p:nvSpPr>
+          <p:spPr>
+            <a:xfrm>
+              <a:off x="914400" y="914400"/>
+              <a:ext cx="2743200" cy="1828800"/>
+            </a:xfrm>
+            <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+            <a:noFill/>
+          </p:spPr>
+          <p:txBody>
+            <a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Child A</a:t></a:r></a:p>
+          </p:txBody>
+        </p:sp>
+        <p:sp>
+          <p:nvSpPr>
+            <p:cNvPr id="12" name="Shape B"/>
+            <p:cNvSpPr/>
+            <p:nvPr/>
+          </p:nvSpPr>
+          <p:spPr>
+            <a:xfrm>
+              <a:off x="4572000" y="914400"/>
+              <a:ext cx="2743200" cy="1828800"/>
+            </a:xfrm>
+            <a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom>
+            <a:noFill/>
+          </p:spPr>
+          <p:txBody>
+            <a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Child B</a:t></a:r></a:p>
+          </p:txBody>
+        </p:sp>
+      </p:grpSp>
+    </p:spTree>
+  </p:cSld>
+  <p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>
+</p:sld>"#,
+            NS_DRAWING_TEST, NS_PPT_TEST, NS_RELS
+        )
+        .into_bytes()
+    }
+
+    /// Build a notes slide XML with text content.
+    pub fn build_notes_slide_xml(text: &str) -> Vec<u8> {
+        format!(
+            r#"<p:notes xmlns:a="{}" xmlns:p="{}" xmlns:r="{}">
+  <p:txBody>
+    <a:bodyPr anchor="ctr"/>
+    <a:lstStyle/>
+    <a:p>
+      <a:r><a:rPr lang="en-US"/><a:t>{}</a:t></a:r>
+    </a:p>
+  </p:txBody>
+  <p:clrMap bg1="lt1" tx1="dk1"/>
+</p:notes>"#,
+            NS_DRAWING_TEST, NS_PPT_TEST, NS_RELS, text
+        )
+        .into_bytes()
+    }
+
+    /// test_parse_theme — parse minimal theme XML, verify 2 theme fonts (major+minor latin).
+    #[test]
+    fn test_parse_theme() {
+        let theme_xml = build_theme_xml();
+        let pkg = build_pptx_with_parts(vec![("ppt/theme/theme1.xml", &theme_xml)]);
+        let pkg2 = parse_opc(&pkg).expect("should parse test package");
+
+        let (fonts, colors) = parse_theme(&pkg2).expect("should parse theme");
+
+        assert!(!fonts.is_empty(), "Should have theme fonts");
+        assert!(
+            colors.len() >= 6,
+            "Should have at least 6 accent colors, got {}",
+            colors.len()
+        );
+
+        let latin_count = fonts.iter().filter(|f| f.panel == "latin").count();
+        assert!(
+            latin_count >= 2,
+            "Should have at least 2 latin fonts (major + minor), got {}",
+            latin_count
+        );
+
+        for (i, color) in colors.iter().enumerate().take(6) {
+            assert!(
+                color.starts_with('#'),
+                "Accent color {} should start with #, got {}",
+                i + 1,
+                color
+            );
+        }
+    }
+
+    /// test_parse_slide_size — parse presentation with sldSz, verify width_pt/height_pt.
+    #[test]
+    fn test_parse_slide_size() {
+        let pres_xml = build_presentation_with_sld_sz(12192000, 6858000);
+        let pkg = build_pptx_with_parts(vec![("ppt/presentation.xml", &pres_xml)]);
+        let pkg2 = parse_opc(&pkg).expect("should parse test package");
+
+        let meta = parse_presentation(&pkg2).expect("should parse presentation");
+
+        // 12192000 EMU = 13.333... pt (914400 EMU/pt)
+        assert!(
+            (meta.width_pt.unwrap_or(0.0) - 13.333_f64).abs() < 0.001,
+            "width_pt should be ~13.333, got {:?}",
+            meta.width_pt
+        );
+        assert_eq!(meta.height_pt, Some(7.5), "height_pt should be 7.5");
+    }
+
+    /// test_parse_xfrm — parse shape with xfrm, verify x_pt/y_pt/width_pt/height_pt.
+    #[test]
+    fn test_parse_xfrm() {
+        let pres_xml = build_presentation_xml(1);
+        let slide_xml = build_slide_with_xfrm(1828800.0, 914400.0, 7315200.0, 3657600.0);
+        let layout_xml = build_layout_xml("Title Slide", "title");
+        let master_xml = build_master_xml("Office Theme");
+
+        let pkg = build_pptx_with_parts(vec![
+            ("ppt/presentation.xml", &pres_xml),
+            ("ppt/slides/slide1.xml", &slide_xml),
+            ("ppt/slideLayouts/slideLayout1.xml", &layout_xml),
+            ("ppt/slideMasters/slideMaster1.xml", &master_xml),
+        ]);
+
+        let pkg2 = parse_opc(&pkg).expect("should parse test package");
+        let result = read_pptx(&pkg2).expect("should parse");
+        let pres: Presentation = serde_json::from_slice(&result.ir).expect("should deserialize");
+
+        assert_eq!(pres.slides.len(), 1);
+        let slide = &pres.slides[0];
+        assert!(!slide.elements.is_empty(), "Should have elements");
+
+        let elem = &slide.elements[0];
+        assert_eq!(elem.x_pt, Some(2.0), "x_pt should be 2.0");
+        assert_eq!(elem.y_pt, Some(1.0), "y_pt should be 1.0");
+        assert_eq!(elem.width_pt, Some(8.0), "width_pt should be 8.0");
+        assert_eq!(elem.height_pt, Some(4.0), "height_pt should be 4.0");
+    }
+
+    /// test_parse_connector — parse cxnSp element, verify Connector kind.
+    #[test]
+    fn test_parse_connector() {
+        let pres_xml = build_presentation_xml(1);
+        let slide_xml = build_connector_xml();
+        let layout_xml = build_layout_xml("Title Slide", "title");
+        let master_xml = build_master_xml("Office Theme");
+
+        let pkg = build_pptx_with_parts(vec![
+            ("ppt/presentation.xml", &pres_xml),
+            ("ppt/slides/slide1.xml", &slide_xml),
+            ("ppt/slideLayouts/slideLayout1.xml", &layout_xml),
+            ("ppt/slideMasters/slideMaster1.xml", &master_xml),
+        ]);
+
+        let pkg2 = parse_opc(&pkg).expect("should parse test package");
+        let result = read_pptx(&pkg2).expect("should parse");
+        let pres: Presentation = serde_json::from_slice(&result.ir).expect("should deserialize");
+
+        assert_eq!(pres.slides.len(), 1);
+        let slide = &pres.slides[0];
+        assert!(!slide.elements.is_empty(), "Should have elements");
+
+        let elem = &slide.elements[0];
+        assert_eq!(elem.kind_str(), "connector", "Should be a connector");
+    }
+
+    /// test_parse_group_nesting — parse grpSp, verify parent_id on children.
+    #[test]
+    fn test_parse_group_nesting() {
+        let pres_xml = build_presentation_xml(1);
+        let slide_xml = build_group_xml();
+        let layout_xml = build_layout_xml("Title Slide", "title");
+        let master_xml = build_master_xml("Office Theme");
+
+        let pkg = build_pptx_with_parts(vec![
+            ("ppt/presentation.xml", &pres_xml),
+            ("ppt/slides/slide1.xml", &slide_xml),
+            ("ppt/slideLayouts/slideLayout1.xml", &layout_xml),
+            ("ppt/slideMasters/slideMaster1.xml", &master_xml),
+        ]);
+
+        let pkg2 = parse_opc(&pkg).expect("should parse test package");
+        let result = read_pptx(&pkg2).expect("should parse");
+        let pres: Presentation = serde_json::from_slice(&result.ir).expect("should deserialize");
+
+        assert_eq!(pres.slides.len(), 1);
+        let slide = &pres.slides[0];
+
+        let with_parent = slide
+            .elements
+            .iter()
+            .filter(|e| e.parent_id.is_some())
+            .count();
+        assert!(
+            with_parent >= 2,
+            "Should have at least 2 elements with parent_id, got {}",
+            with_parent
+        );
+    }
+
+    /// test_parse_notes_text — parse notes slide, verify Slide.notes.
+    #[test]
+    fn test_parse_notes_text() {
+        let pres_xml = build_presentation_xml(1);
+
+        let mut slide_xml = format!(
+            r#"<p:sld xmlns:a="{}" xmlns:p="{}" xmlns:r="{}">"#,
+            NS_DRAWING_TEST, NS_PPT_TEST, NS_RELS
+        );
+        slide_xml.push_str("<p:cSld><p:spTree></p:spTree></p:cSld>");
+        slide_xml.push_str("<p:notes>");
+        slide_xml.push_str("<p:txBody><a:bodyPr/><a:p><a:r><a:t>Embedded speaker notes</a:t></a:r></a:p></p:txBody>");
+        slide_xml.push_str("</p:notes>");
+        slide_xml.push_str("</p:sld>");
+
+        let notes_xml = build_notes_slide_xml("Notes slide content");
+
+        let layout_xml = build_layout_xml("Title Slide", "title");
+        let master_xml = build_master_xml("Office Theme");
+
+        let pkg = build_pptx_with_parts(vec![
+            ("ppt/presentation.xml", &pres_xml),
+            ("ppt/slides/slide1.xml", slide_xml.as_bytes()),
+            ("ppt/notesSlides/notesSlide1.xml", &notes_xml),
+            ("ppt/slideLayouts/slideLayout1.xml", &layout_xml),
+            ("ppt/slideMasters/slideMaster1.xml", &master_xml),
+        ]);
+
+        let pkg2 = parse_opc(&pkg).expect("should parse test package");
+        let result = read_pptx(&pkg2).expect("should parse");
+        let pres: Presentation = serde_json::from_slice(&result.ir).expect("should deserialize");
+
+        assert_eq!(pres.slides.len(), 1);
+        let slide = &pres.slides[0];
+
+        assert!(slide.notes.is_some(), "Slide should have notes");
+        let notes = slide.notes.as_ref().unwrap();
+        assert!(
+            notes.contains("speaker notes") || notes.contains("Notes slide content"),
+            "Notes should contain text, got: {}",
+            notes
+        );
     }
 }

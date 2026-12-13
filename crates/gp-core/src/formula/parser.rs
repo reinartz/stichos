@@ -644,7 +644,11 @@ impl Parser {
         // Check for range or 3-D reference: A1:B5 or Sheet1:Sheet3!A1
         if self.peek() == &Token::Colon {
             self.next();
-            let end = match self.next() {
+            // Consume optional $ anchor before the end column letter ($A$10, $A10)
+            if let Token::Dollar = self.peek() {
+                self.next();
+            }
+            let mut end = match self.next() {
                 Token::Ident(s) => s,
                 other => {
                     return Err(ParseError {
@@ -652,6 +656,20 @@ impl Parser {
                     });
                 }
             };
+            // Check for $ before the end row number (absolute row reference):
+            // handles A1:$A$10 and A1:B$5 end sides
+            if let Token::Dollar = self.peek() {
+                self.next();
+                if let Token::Number(ref n) = self.peek() {
+                    end.push('$');
+                    end.push_str(n);
+                    self.next();
+                } else if let Token::Ident(ref ident) = self.peek() {
+                    end.push('$');
+                    end.push_str(ident);
+                    self.next();
+                }
+            }
             // Check for 3-D reference: Sheet1:Sheet3!CellRef
             if self.peek() == &Token::Bang {
                 self.next(); // consume '!'
@@ -692,7 +710,9 @@ impl Parser {
                     cell,
                 });
             }
-            return Ok(FormulaNode::Range(format!("{}:{}", ref_name, end)));
+            // Strip $ markers from the end for range lookup (matches start side)
+            let end_name: String = end.chars().filter(|c| *c != '$').collect();
+            return Ok(FormulaNode::Range(format!("{}:{}", ref_name, end_name)));
         }
 
         // Check for function call: FUNC(...)
@@ -831,6 +851,47 @@ mod tests {
             parse_formula("A1:B5").unwrap(),
             FormulaNode::Range("A1:B5".to_string())
         );
+    }
+
+    #[test]
+    fn test_parse_range_with_dollars() {
+        // W4 formula-eval tranche: $-anchored range ends (corpus CF pattern)
+        assert_eq!(
+            parse_formula("$A$1:$A$10").unwrap(),
+            FormulaNode::Range("A1:A10".to_string())
+        );
+        assert_eq!(
+            parse_formula("A$1:B$5").unwrap(),
+            FormulaNode::Range("A1:B5".to_string())
+        );
+        assert_eq!(
+            parse_formula("$A1:$A10").unwrap(),
+            FormulaNode::Range("A1:A10".to_string())
+        );
+    }
+
+    #[test]
+    fn test_parse_dollar_range_in_call() {
+        // The corpus CF formula from conditional-formatting-xlsx-002 must parse
+        let result = parse_formula("COUNTIF($A$1:$A$10,A1)>1").unwrap();
+        if let FormulaNode::BinaryOp {
+            op: BinOp::Gt,
+            left,
+            right,
+        } = result
+        {
+            if let FormulaNode::Call { name, args } = *left {
+                assert_eq!(name, "COUNTIF");
+                assert_eq!(args.len(), 2);
+                assert_eq!(args[0], FormulaNode::Range("A1:A10".to_string()));
+                assert_eq!(args[1], FormulaNode::CellRef("A1".to_string()));
+            } else {
+                panic!("expected COUNTIF call on left of >");
+            }
+            assert_eq!(*right, FormulaNode::Number(1.0));
+        } else {
+            panic!("expected BinaryOp Gt");
+        }
     }
 
     #[test]

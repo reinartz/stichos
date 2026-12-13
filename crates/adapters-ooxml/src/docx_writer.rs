@@ -30,7 +30,9 @@ use super::span_mut::{
     W_NS_URI,
 };
 use super::writer::{PartMutation, SurgicalWriter};
-use super::xml::{escape_xml_attr, parse_xml, ByteSpan, Namespace, TagName, XmlDocument, XmlNode};
+use super::xml::{
+    escape_xml_attr, escape_xml_text, parse_xml, ByteSpan, Namespace, TagName, XmlDocument, XmlNode,
+};
 
 // ===========================================================================
 // Types
@@ -91,6 +93,8 @@ struct RouteCtx {
     next_rid: BTreeMap<String, usize>,
     media_index: usize,
     doc_pr_id: usize,
+    /// Structural DOCX ops applied directly to the parsed DOM after span edits.
+    direct_ops: Vec<PatchOp>,
 }
 
 impl RouteCtx {
@@ -106,6 +110,7 @@ impl RouteCtx {
             next_rid: BTreeMap::new(),
             media_index: 0,
             doc_pr_id: 0,
+            direct_ops: Vec::new(),
         }
     }
 
@@ -199,6 +204,88 @@ impl IrIndex {
     }
 }
 
+/// Temporary attribute stamped on DOM nodes so sequential direct ops keep
+/// resolving the same element after earlier ops mutate its text.
+const TARGET_ATTR: &str = "stichos-target";
+
+impl IrIndex {
+    /// Stamp every requested id onto its matching DOM node (by reader text + occurrence).
+    fn stamp_targets(&self, parts: &mut BTreeMap<String, XmlDocument>, ids: &[ElementId]) {
+        let Some(doc) = parts
+            .iter_mut()
+            .find(|(k, _)| k.ends_with("document.xml"))
+            .map(|(_, d)| d)
+        else {
+            return;
+        };
+        let Some(body) = document_body_mut(doc) else {
+            return;
+        };
+        let mut stamped = false;
+        for id in ids {
+            let Some(entry) = self.entries.get(id.as_str()) else {
+                continue;
+            };
+            let local = match entry.kind {
+                "para" => "p",
+                "table" => "tbl",
+                _ => continue,
+            };
+            let mut seen = 0usize;
+            for child in body.iter_mut() {
+                if stamp_target_in_node(
+                    child,
+                    local,
+                    &entry.text,
+                    entry.occ,
+                    &mut seen,
+                    id.as_str(),
+                ) {
+                    stamped = true;
+                    break;
+                }
+            }
+        }
+        if stamped {
+            doc.mark_dirty();
+        }
+    }
+}
+
+fn stamp_target_in_node(
+    node: &mut XmlNode,
+    local: &str,
+    text: &str,
+    occ: usize,
+    seen: &mut usize,
+    marker: &str,
+) -> bool {
+    let node_text = element_text(node);
+    let node_local_name = node_local(node).map(|s| s.to_string());
+    let XmlNode::Element {
+        attributes,
+        children,
+        ..
+    } = node
+    else {
+        return false;
+    };
+    let is_match = node_local_name.as_deref() == Some(local) && node_text == text;
+    if is_match {
+        if *seen == occ {
+            attributes.insert(TagName::local(TARGET_ATTR), marker.to_string());
+            return true;
+        }
+        *seen += 1;
+    }
+    for child in children.iter_mut() {
+        if stamp_target_in_node(child, local, text, occ, seen, marker) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Depth-first walk of section items collecting (id, kind, text) in document order.
 fn walk_ir_items(items: &[SectionItem], out: &mut Vec<(String, &'static str, String)>) {
     for item in items {
@@ -211,6 +298,13 @@ fn walk_ir_items(items: &[SectionItem], out: &mut Vec<(String, &'static str, Str
                 }
             }
             SectionItem::Table(table) => {
+                let mut text = String::new();
+                for row in &table.rows {
+                    for cell in &row.cells {
+                        collect_item_text(&cell.contents, &mut text);
+                    }
+                }
+                out.push((table.id.as_str().to_string(), "table", text));
                 for row in &table.rows {
                     for cell in &row.cells {
                         walk_ir_items(&cell.contents, out);
@@ -220,6 +314,31 @@ fn walk_ir_items(items: &[SectionItem], out: &mut Vec<(String, &'static str, Str
             SectionItem::List(list) => {
                 for entry in &list.items {
                     walk_ir_items(&entry.content, out);
+                }
+            }
+            SectionItem::Drawing(_) => {}
+        }
+    }
+}
+
+fn collect_item_text(items: &[SectionItem], out: &mut String) {
+    for item in items {
+        match item {
+            SectionItem::Paragraph(p) => {
+                for run in &p.runs {
+                    out.push_str(&run.text);
+                }
+            }
+            SectionItem::Table(table) => {
+                for row in &table.rows {
+                    for cell in &row.cells {
+                        collect_item_text(&cell.contents, out);
+                    }
+                }
+            }
+            SectionItem::List(list) => {
+                for entry in &list.items {
+                    collect_item_text(&entry.content, out);
                 }
             }
             SectionItem::Drawing(_) => {}
@@ -280,6 +399,32 @@ impl<'a> DocxPatchWriter<'a> {
                     Err(e) => {
                         diags.push(e);
                     }
+                }
+            }
+        }
+
+        // 3b. Apply structural DOCX ops directly to the parsed DOM.
+        let direct_ids: Vec<ElementId> = ctx
+            .direct_ops
+            .iter()
+            .filter_map(element_id_of)
+            .filter(|id| id.starts_with("id-"))
+            .map(ElementId::from_str)
+            .collect();
+        if !direct_ids.is_empty() {
+            if let Some(ir) = IrIndex::from_package(self.package) {
+                ir.stamp_targets(&mut parts, &direct_ids);
+            }
+        }
+        for op in ctx.direct_ops.clone() {
+            if let Err(e) = self.apply_direct_op(&op, &mut parts, &mut ctx) {
+                diags.push(e);
+            }
+        }
+        if !ctx.direct_ops.is_empty() {
+            for doc in parts.values_mut() {
+                if strip_target_markers(&mut doc.root) {
+                    doc.mark_dirty();
                 }
             }
         }
@@ -612,6 +757,24 @@ impl<'a> DocxPatchWriter<'a> {
                         ctx.warnings.push(e);
                     }
                 }
+                PatchOp::DocxAddParagraph { .. }
+                | PatchOp::DocxAddTable { .. }
+                | PatchOp::DocxSetTableCell { .. }
+                | PatchOp::DocxMergeCells { .. }
+                | PatchOp::DocxSplitCell { .. }
+                | PatchOp::DocxAddRow { .. }
+                | PatchOp::DocxAddCol { .. }
+                | PatchOp::DocxSetSectionProps { .. }
+                | PatchOp::DocxInsertBreak { .. }
+                | PatchOp::DocxSetHeaderFooter { .. }
+                | PatchOp::DocxAddNote { .. }
+                | PatchOp::DocxReplyComment { .. }
+                | PatchOp::DocxResolveComment { .. }
+                | PatchOp::DocxSetListProps { .. }
+                | PatchOp::DocxSetStyleExt { .. }
+                | PatchOp::DocxSetCellProps { .. } => {
+                    ctx.direct_ops.push(op.clone());
+                }
                 PatchOp::SetCellValue { .. } => {
                     ctx.warn("OOX-W-023", "SetCellValue not applicable to docx");
                 }
@@ -620,6 +783,19 @@ impl<'a> DocxPatchWriter<'a> {
                 | PatchOp::SetSlideText { .. }
                 | PatchOp::SetTableCellText { .. }
                 | PatchOp::SetSlideNotes { .. }
+                | PatchOp::PptxAddSlide { .. }
+                | PatchOp::PptxDeleteSlide { .. }
+                | PatchOp::PptxDuplicateSlide { .. }
+                | PatchOp::PptxMoveSlide { .. }
+                | PatchOp::PptxAddShape { .. }
+                | PatchOp::PptxDeleteShape { .. }
+                | PatchOp::PptxAddTable { .. }
+                | PatchOp::PptxDeleteTable { .. }
+                | PatchOp::PptxAddTableRow { .. }
+                | PatchOp::PptxAddTableCol { .. }
+                | PatchOp::PptxSetTableCellProps { .. }
+                | PatchOp::PptxAddRunText { .. }
+                | PatchOp::PptxSetPictureCrop { .. }
                 | PatchOp::SetCellStyle { .. }
                 | PatchOp::SetFreezePane { .. }
                 | PatchOp::SetRowColDim { .. }
@@ -631,13 +807,673 @@ impl<'a> DocxPatchWriter<'a> {
                 | PatchOp::SetDefinedName { .. }
                 | PatchOp::SetDataValidation { .. }
                 | PatchOp::AddTable { .. }
-                | PatchOp::RemoveTable { .. } => {
+                | PatchOp::RemoveTable { .. }
+                | PatchOp::AddSheet { .. }
+                | PatchOp::DeleteSheet { .. }
+                | PatchOp::RenameSheet { .. }
+                | PatchOp::ReorderSheet { .. }
+                | PatchOp::CopySheet { .. }
+                | PatchOp::SetWorkbookProtection { .. }
+                | PatchOp::SetCellComment { .. }
+                | PatchOp::WriteFormula { .. }
+                | PatchOp::MergeCells { .. }
+                | PatchOp::UnmergeCells { .. }
+                | PatchOp::InsertRows { .. }
+                | PatchOp::DeleteRows { .. }
+                | PatchOp::InsertCols { .. }
+                | PatchOp::DeleteCols { .. }
+                | PatchOp::SortRange { .. } => {
                     // Spreadsheet/presentation ops — not applicable to docx.
+                }
+                PatchOp::XmlPatch { .. } => {
+                    // W8 escape hatch — already applied by the executor's
+                    // package pre-pass before the writer runs; the writer
+                    // must never re-apply it.
                 }
             }
         }
 
         Ok(ctx)
+    }
+
+    // -------------------------------------------------------------------
+    // Structural (direct DOM) DOCX ops
+    // -------------------------------------------------------------------
+
+    fn apply_direct_op(
+        &self,
+        op: &PatchOp,
+        parts: &mut BTreeMap<String, XmlDocument>,
+        ctx: &mut RouteCtx,
+    ) -> Result<(), Diagnostic> {
+        let needs_ir = element_id_of(op).is_some_and(|s| s.starts_with("id-"));
+        let ir = if needs_ir {
+            IrIndex::from_package(self.package)
+        } else {
+            None
+        };
+        let doc_uri = parts
+            .keys()
+            .find(|k| k.ends_with("document.xml"))
+            .cloned()
+            .unwrap_or_else(|| "word/document.xml".to_string());
+
+        match op {
+            PatchOp::DocxAddParagraph {
+                anchor,
+                content,
+                style,
+                runs,
+            } => {
+                let (text, occ) = resolve_target(ir.as_ref(), anchor, "para")?;
+                let doc = parts.get_mut(&doc_uri).ok_or_else(|| {
+                    Diagnostic::new("OOX-E-002", Severity::Error, "document.xml missing")
+                })?;
+                let body = document_body_mut(doc).ok_or_else(|| {
+                    Diagnostic::new("OOX-E-002", Severity::Error, "w:body missing")
+                })?;
+                let idx = find_target_index(body, "p", anchor, text.as_deref(), occ).ok_or_else(
+                    || {
+                        Diagnostic::new(
+                            "OOX-E-002",
+                            Severity::Error,
+                            format!("anchor paragraph {} not found", anchor.as_str()),
+                        )
+                    },
+                )?;
+                body.insert(
+                    idx + 1,
+                    build_paragraph(content, style.as_deref(), runs.as_deref()),
+                );
+                doc.mark_dirty();
+                Ok(())
+            }
+            PatchOp::DocxAddTable {
+                anchor,
+                rows,
+                cols,
+                data,
+            } => {
+                let (text, occ) = resolve_target(ir.as_ref(), anchor, "para")?;
+                let doc = parts.get_mut(&doc_uri).ok_or_else(|| {
+                    Diagnostic::new("OOX-E-002", Severity::Error, "document.xml missing")
+                })?;
+                let body = document_body_mut(doc).ok_or_else(|| {
+                    Diagnostic::new("OOX-E-002", Severity::Error, "w:body missing")
+                })?;
+                let idx = find_target_index(body, "p", anchor, text.as_deref(), occ).ok_or_else(
+                    || {
+                        Diagnostic::new(
+                            "OOX-E-002",
+                            Severity::Error,
+                            format!("anchor paragraph {} not found", anchor.as_str()),
+                        )
+                    },
+                )?;
+                body.insert(idx + 1, build_table(*rows, *cols, data.as_deref()));
+                doc.mark_dirty();
+                Ok(())
+            }
+            PatchOp::DocxSetTableCell {
+                table,
+                row,
+                col,
+                content,
+            } => {
+                let (text, occ) = resolve_target(ir.as_ref(), table, "table")?;
+                let doc = parts.get_mut(&doc_uri).ok_or_else(|| {
+                    Diagnostic::new("OOX-E-002", Severity::Error, "document.xml missing")
+                })?;
+                let body = document_body_mut(doc).ok_or_else(|| {
+                    Diagnostic::new("OOX-E-002", Severity::Error, "w:body missing")
+                })?;
+                let t_idx = find_target_index(body, "tbl", table, text.as_deref(), occ)
+                    .ok_or_else(|| {
+                        Diagnostic::new(
+                            "OOX-E-002",
+                            Severity::Error,
+                            format!("table {} not found", table.as_str()),
+                        )
+                    })?;
+                let tbl = &mut body[t_idx];
+                let tc = table_cell_mut(tbl, *row, *col).ok_or_else(|| {
+                    Diagnostic::new(
+                        "OOX-E-002",
+                        Severity::Error,
+                        format!("table cell {row},{col} not found"),
+                    )
+                })?;
+                set_cell_text(tc, content);
+                doc.mark_dirty();
+                Ok(())
+            }
+            PatchOp::DocxMergeCells {
+                table,
+                row,
+                col_start,
+                col_end,
+            } => {
+                let (text, occ) = resolve_target(ir.as_ref(), table, "table")?;
+                let doc = parts.get_mut(&doc_uri).ok_or_else(|| {
+                    Diagnostic::new("OOX-E-002", Severity::Error, "document.xml missing")
+                })?;
+                let body = document_body_mut(doc).ok_or_else(|| {
+                    Diagnostic::new("OOX-E-002", Severity::Error, "w:body missing")
+                })?;
+                let t_idx = find_target_index(body, "tbl", table, text.as_deref(), occ)
+                    .ok_or_else(|| {
+                        Diagnostic::new(
+                            "OOX-E-002",
+                            Severity::Error,
+                            format!("table {} not found", table.as_str()),
+                        )
+                    })?;
+                merge_cells(&mut body[t_idx], *row, *col_start, *col_end)?;
+                doc.mark_dirty();
+                Ok(())
+            }
+            PatchOp::DocxSplitCell { table, row, col } => {
+                let (text, occ) = resolve_target(ir.as_ref(), table, "table")?;
+                let doc = parts.get_mut(&doc_uri).ok_or_else(|| {
+                    Diagnostic::new("OOX-E-002", Severity::Error, "document.xml missing")
+                })?;
+                let body = document_body_mut(doc).ok_or_else(|| {
+                    Diagnostic::new("OOX-E-002", Severity::Error, "w:body missing")
+                })?;
+                let t_idx = find_target_index(body, "tbl", table, text.as_deref(), occ)
+                    .ok_or_else(|| {
+                        Diagnostic::new(
+                            "OOX-E-002",
+                            Severity::Error,
+                            format!("table {} not found", table.as_str()),
+                        )
+                    })?;
+                split_cell(&mut body[t_idx], *row, *col)?;
+                doc.mark_dirty();
+                Ok(())
+            }
+            PatchOp::DocxAddRow {
+                table,
+                data,
+                position,
+            } => {
+                let (text, occ) = resolve_target(ir.as_ref(), table, "table")?;
+                let doc = parts.get_mut(&doc_uri).ok_or_else(|| {
+                    Diagnostic::new("OOX-E-002", Severity::Error, "document.xml missing")
+                })?;
+                let body = document_body_mut(doc).ok_or_else(|| {
+                    Diagnostic::new("OOX-E-002", Severity::Error, "w:body missing")
+                })?;
+                let t_idx = find_target_index(body, "tbl", table, text.as_deref(), occ)
+                    .ok_or_else(|| {
+                        Diagnostic::new(
+                            "OOX-E-002",
+                            Severity::Error,
+                            format!("table {} not found", table.as_str()),
+                        )
+                    })?;
+                add_table_row(&mut body[t_idx], data.as_deref(), *position)?;
+                doc.mark_dirty();
+                Ok(())
+            }
+            PatchOp::DocxAddCol {
+                table,
+                width_pt,
+                position,
+            } => {
+                let (text, occ) = resolve_target(ir.as_ref(), table, "table")?;
+                let doc = parts.get_mut(&doc_uri).ok_or_else(|| {
+                    Diagnostic::new("OOX-E-002", Severity::Error, "document.xml missing")
+                })?;
+                let body = document_body_mut(doc).ok_or_else(|| {
+                    Diagnostic::new("OOX-E-002", Severity::Error, "w:body missing")
+                })?;
+                let t_idx = find_target_index(body, "tbl", table, text.as_deref(), occ)
+                    .ok_or_else(|| {
+                        Diagnostic::new(
+                            "OOX-E-002",
+                            Severity::Error,
+                            format!("table {} not found", table.as_str()),
+                        )
+                    })?;
+                add_table_column(&mut body[t_idx], *width_pt, *position)?;
+                doc.mark_dirty();
+                Ok(())
+            }
+            PatchOp::DocxSetSectionProps {
+                section_index,
+                orientation,
+                page_width_pt,
+                page_height_pt,
+                margin_top_pt,
+                margin_bottom_pt,
+                margin_left_pt,
+                margin_right_pt,
+                columns,
+            } => {
+                let doc = parts.get_mut(&doc_uri).ok_or_else(|| {
+                    Diagnostic::new("OOX-E-002", Severity::Error, "document.xml missing")
+                })?;
+                set_section_props(
+                    doc,
+                    *section_index,
+                    orientation.as_deref(),
+                    *page_width_pt,
+                    *page_height_pt,
+                    *margin_top_pt,
+                    *margin_bottom_pt,
+                    *margin_left_pt,
+                    *margin_right_pt,
+                    *columns,
+                )?;
+                doc.mark_dirty();
+                Ok(())
+            }
+            PatchOp::DocxInsertBreak { anchor, break_type } => {
+                let (text, occ) = resolve_target(ir.as_ref(), anchor, "para")?;
+                let doc = parts.get_mut(&doc_uri).ok_or_else(|| {
+                    Diagnostic::new("OOX-E-002", Severity::Error, "document.xml missing")
+                })?;
+                let body = document_body_mut(doc).ok_or_else(|| {
+                    Diagnostic::new("OOX-E-002", Severity::Error, "w:body missing")
+                })?;
+                let idx = find_target_index(body, "p", anchor, text.as_deref(), occ).ok_or_else(
+                    || {
+                        Diagnostic::new(
+                            "OOX-E-002",
+                            Severity::Error,
+                            format!("anchor paragraph {} not found", anchor.as_str()),
+                        )
+                    },
+                )?;
+                body.insert(idx + 1, build_break_paragraph(break_type));
+                doc.mark_dirty();
+                Ok(())
+            }
+            PatchOp::DocxSetHeaderFooter {
+                kind,
+                variant,
+                content,
+                remove,
+            } => self.apply_header_footer(parts, ctx, kind, variant, content, *remove),
+            PatchOp::DocxAddNote {
+                note_type,
+                anchor,
+                content,
+            } => self.apply_add_note(parts, ctx, note_type, anchor, content, ir.as_ref()),
+            PatchOp::DocxReplyComment {
+                comment,
+                content,
+                author,
+            } => self.apply_reply_comment(parts, ctx, comment, content, author.as_deref()),
+            PatchOp::DocxResolveComment { comment, resolved } => {
+                self.apply_resolve_comment(parts, ctx, comment, *resolved)
+            }
+            PatchOp::DocxSetListProps {
+                elem,
+                level,
+                list_type,
+                num_id,
+                restart,
+            } => {
+                let (text, occ) = resolve_target(ir.as_ref(), elem, "para")?;
+                ensure_numbering_part(self.package, parts, ctx);
+                let doc = parts.get_mut(&doc_uri).ok_or_else(|| {
+                    Diagnostic::new("OOX-E-002", Severity::Error, "document.xml missing")
+                })?;
+                let body = document_body_mut(doc).ok_or_else(|| {
+                    Diagnostic::new("OOX-E-002", Severity::Error, "w:body missing")
+                })?;
+                let idx =
+                    find_target_index(body, "p", elem, text.as_deref(), occ).ok_or_else(|| {
+                        Diagnostic::new(
+                            "OOX-E-002",
+                            Severity::Error,
+                            format!("paragraph {} not found", elem.as_str()),
+                        )
+                    })?;
+                let p = &mut body[idx];
+                let nid = num_id.unwrap_or_else(|| match list_type.as_deref() {
+                    Some("bullet") => 1,
+                    _ => 2,
+                });
+                set_list_props(p, level.unwrap_or(0), nid, *restart);
+                doc.mark_dirty();
+                Ok(())
+            }
+            PatchOp::DocxSetStyleExt {
+                style_id,
+                name,
+                style_type,
+                based_on,
+                bold,
+                italic,
+                font_name,
+                font_size_pt,
+                color,
+                underline,
+                alignment,
+                spacing_before_pt,
+                spacing_after_pt,
+                line_spacing,
+                border_color,
+                numbering_id,
+            } => {
+                ensure_styles_part(parts, ctx);
+                let styles_uri = "word/styles.xml".to_string();
+                let doc = parts.get_mut(&styles_uri).ok_or_else(|| {
+                    Diagnostic::new("OOX-E-002", Severity::Error, "styles.xml missing")
+                })?;
+                set_style_ext(
+                    doc,
+                    style_id,
+                    name.as_deref(),
+                    style_type.as_deref(),
+                    based_on.as_deref(),
+                    *bold,
+                    *italic,
+                    font_name.as_deref(),
+                    *font_size_pt,
+                    color.as_deref(),
+                    *underline,
+                    alignment.as_deref(),
+                    *spacing_before_pt,
+                    *spacing_after_pt,
+                    *line_spacing,
+                    border_color.as_deref(),
+                    *numbering_id,
+                )?;
+                doc.mark_dirty();
+                Ok(())
+            }
+            PatchOp::DocxSetCellProps {
+                table,
+                row,
+                col,
+                shading,
+                valign,
+                margin_top_pt,
+                margin_bottom_pt,
+                margin_left_pt,
+                margin_right_pt,
+                width_pt,
+            } => {
+                let (text, occ) = resolve_target(ir.as_ref(), table, "table")?;
+                let doc = parts.get_mut(&doc_uri).ok_or_else(|| {
+                    Diagnostic::new("OOX-E-002", Severity::Error, "document.xml missing")
+                })?;
+                let body = document_body_mut(doc).ok_or_else(|| {
+                    Diagnostic::new("OOX-E-002", Severity::Error, "w:body missing")
+                })?;
+                let t_idx = find_target_index(body, "tbl", table, text.as_deref(), occ)
+                    .ok_or_else(|| {
+                        Diagnostic::new(
+                            "OOX-E-002",
+                            Severity::Error,
+                            format!("table {} not found", table.as_str()),
+                        )
+                    })?;
+                let tc = table_cell_mut(&mut body[t_idx], *row, *col).ok_or_else(|| {
+                    Diagnostic::new(
+                        "OOX-E-002",
+                        Severity::Error,
+                        format!("table cell {row},{col} not found"),
+                    )
+                })?;
+                set_cell_props(
+                    tc,
+                    shading.as_deref(),
+                    valign.as_deref(),
+                    *margin_top_pt,
+                    *margin_bottom_pt,
+                    *margin_left_pt,
+                    *margin_right_pt,
+                    *width_pt,
+                );
+                doc.mark_dirty();
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Load an existing package part into the working DOM map if not already parsed.
+    fn ensure_package_part(&self, parts: &mut BTreeMap<String, XmlDocument>, uri: &str) {
+        if parts.contains_key(uri) {
+            return;
+        }
+        if let Ok(part) = find_part(self.package, uri) {
+            if let Ok(doc) = parse_xml(&part.data) {
+                parts.insert(uri.to_string(), doc);
+            }
+        }
+    }
+
+    fn apply_header_footer(
+        &self,
+        parts: &mut BTreeMap<String, XmlDocument>,
+        ctx: &mut RouteCtx,
+        kind: &str,
+        variant: &str,
+        content: &str,
+        remove: bool,
+    ) -> Result<(), Diagnostic> {
+        let (prefix, rel_type) = if kind == "footer" {
+            (
+                "footer",
+                "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer",
+            )
+        } else {
+            (
+                "header",
+                "http://schemas.openxmlformats.org/officeDocument/2006/relationships/header",
+            )
+        };
+        let doc_uri = parts
+            .keys()
+            .find(|k| k.ends_with("document.xml"))
+            .cloned()
+            .unwrap_or_else(|| "word/document.xml".to_string());
+        let ref_local = if kind == "footer" {
+            "footerReference"
+        } else {
+            "headerReference"
+        };
+        let sect_idx = {
+            let doc = parts.get_mut(&doc_uri).ok_or_else(|| {
+                Diagnostic::new("OOX-E-002", Severity::Error, "document.xml missing")
+            })?;
+            let body = document_body_mut(doc)
+                .ok_or_else(|| Diagnostic::new("OOX-E-002", Severity::Error, "w:body missing"))?;
+            let idx = body
+                .iter()
+                .rposition(|n| node_local(n) == Some("sectPr"))
+                .ok_or_else(|| Diagnostic::new("OOX-E-002", Severity::Error, "w:sectPr missing"))?;
+            if let XmlNode::Element { children, .. } = &mut body[idx] {
+                children.retain(|n| {
+                    !(node_local(n) == Some(ref_local) && node_attr(n, "w:type") == Some(variant))
+                });
+            }
+            doc.mark_dirty();
+            idx
+        };
+        if remove {
+            return Ok(());
+        }
+
+        let part_name = format!("{prefix}1.xml");
+        let part_uri = format!("word/{part_name}");
+        let rid = next_rid(self.package, ctx, &doc_uri);
+        let root_local = if kind == "footer" { "ftr" } else { "hdr" };
+        let para = build_paragraph(content, None, None);
+        let xml = format!(
+            r#"{XML_PROLOG}<w:{root_local} xmlns:w="{W_NS_URI}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">{}</w:{root_local}>"#,
+            String::from_utf8_lossy(&para.to_bytes())
+        );
+        let new_doc = parse_xml(xml.as_bytes()).map_err(|e| {
+            Diagnostic::new(
+                "OOX-E-002",
+                Severity::Error,
+                format!(
+                    "failed to build {kind}: {}",
+                    e.first().map(|d| d.message.as_str()).unwrap_or("")
+                ),
+            )
+        })?;
+        parts.insert(part_uri.clone(), new_doc);
+        ctx.rels.push(RelsAddition {
+            source_uri: doc_uri.clone(),
+            id: rid.clone(),
+            rel_type: rel_type.to_string(),
+            target: part_name,
+            target_mode: None,
+        });
+        ctx.ct
+            .overrides
+            .push((format!("/{part_uri}"), new_part_content_type(&part_uri)));
+        ctx.track_changed(&part_uri);
+
+        let doc = parts
+            .get_mut(&doc_uri)
+            .ok_or_else(|| Diagnostic::new("OOX-E-002", Severity::Error, "document.xml missing"))?;
+        let body = document_body_mut(doc)
+            .ok_or_else(|| Diagnostic::new("OOX-E-002", Severity::Error, "w:body missing"))?;
+        if let XmlNode::Element { children, .. } = &mut body[sect_idx] {
+            children.push(mk(
+                &format!("w:{ref_local}"),
+                &[("w:type", variant.to_string()), ("r:id", rid)],
+                vec![],
+            ));
+            if variant == "first" && !children.iter().any(|n| node_local(n) == Some("titlePg")) {
+                children.push(empty_el("w:titlePg"));
+            }
+        }
+        doc.mark_dirty();
+        Ok(())
+    }
+
+    fn apply_add_note(
+        &self,
+        parts: &mut BTreeMap<String, XmlDocument>,
+        ctx: &mut RouteCtx,
+        note_type: &str,
+        anchor: &ElementId,
+        content: &str,
+        ir: Option<&IrIndex>,
+    ) -> Result<(), Diagnostic> {
+        let (text, occ) = resolve_target(ir, anchor, "para")?;
+        let doc_uri = parts
+            .keys()
+            .find(|k| k.ends_with("document.xml"))
+            .cloned()
+            .unwrap_or_else(|| "word/document.xml".to_string());
+        let idx = {
+            let doc = parts.get_mut(&doc_uri).ok_or_else(|| {
+                Diagnostic::new("OOX-E-002", Severity::Error, "document.xml missing")
+            })?;
+            let body = document_body_mut(doc)
+                .ok_or_else(|| Diagnostic::new("OOX-E-002", Severity::Error, "w:body missing"))?;
+            find_target_index(body, "p", anchor, text.as_deref(), occ).ok_or_else(|| {
+                Diagnostic::new(
+                    "OOX-E-002",
+                    Severity::Error,
+                    format!("anchor paragraph {} not found", anchor.as_str()),
+                )
+            })?
+        };
+
+        let (part_name, root_local, ref_local, rel_type) = if note_type == "endnote" {
+            (
+                "endnotes.xml",
+                "endnotes",
+                "endnoteReference",
+                "http://schemas.openxmlformats.org/officeDocument/2006/relationships/endnotes",
+            )
+        } else {
+            (
+                "footnotes.xml",
+                "footnotes",
+                "footnoteReference",
+                "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes",
+            )
+        };
+        let part_uri = format!("word/{part_name}");
+        self.ensure_package_part(parts, &part_uri);
+        let note_id = ensure_note_part(parts, &part_uri, root_local);
+        let note_doc = parts.get_mut(&part_uri).ok_or_else(|| {
+            Diagnostic::new("OOX-E-002", Severity::Error, format!("{part_uri} missing"))
+        })?;
+        append_note(note_doc, note_id, content);
+        note_doc.mark_dirty();
+
+        let rid = next_rid(self.package, ctx, &doc_uri);
+        if !ctx
+            .rels
+            .iter()
+            .any(|r| r.source_uri == doc_uri && r.rel_type == rel_type)
+        {
+            ctx.rels.push(RelsAddition {
+                source_uri: doc_uri.clone(),
+                id: rid.clone(),
+                rel_type: rel_type.to_string(),
+                target: part_name.to_string(),
+                target_mode: None,
+            });
+            ctx.ct
+                .overrides
+                .push((format!("/{part_uri}"), new_part_content_type(&part_uri)));
+        }
+        let doc = parts
+            .get_mut(&doc_uri)
+            .ok_or_else(|| Diagnostic::new("OOX-E-002", Severity::Error, "document.xml missing"))?;
+        let body = document_body_mut(doc)
+            .ok_or_else(|| Diagnostic::new("OOX-E-002", Severity::Error, "w:body missing"))?;
+        if let XmlNode::Element { children, .. } = &mut body[idx] {
+            children.push(build_note_ref(ref_local, note_id));
+        }
+        doc.mark_dirty();
+        Ok(())
+    }
+
+    fn apply_reply_comment(
+        &self,
+        parts: &mut BTreeMap<String, XmlDocument>,
+        ctx: &mut RouteCtx,
+        comment: &ElementId,
+        content: &str,
+        author: Option<&str>,
+    ) -> Result<(), Diagnostic> {
+        let part_uri = "word/comments.xml".to_string();
+        self.ensure_package_part(parts, &part_uri);
+        self.ensure_package_part(parts, "word/commentsExtended.xml");
+        ensure_comments_part(parts, ctx, &part_uri);
+        let doc = parts
+            .get_mut(&part_uri)
+            .ok_or_else(|| Diagnostic::new("OOX-E-002", Severity::Error, "comments.xml missing"))?;
+        let parent_id = comment_id_from(comment);
+        let new_id = append_comment(doc, parent_id, content, author.unwrap_or("stichos"));
+        doc.mark_dirty();
+        // Mark the parent as resolved in commentsExtended so readers can link replies.
+        ensure_comments_extended(parts, ctx, parent_id, new_id)?;
+        Ok(())
+    }
+
+    fn apply_resolve_comment(
+        &self,
+        parts: &mut BTreeMap<String, XmlDocument>,
+        ctx: &mut RouteCtx,
+        comment: &ElementId,
+        resolved: bool,
+    ) -> Result<(), Diagnostic> {
+        let id = comment_id_from(comment);
+        self.ensure_package_part(parts, "word/commentsExtended.xml");
+        ensure_comments_extended(parts, ctx, id, id)?;
+        let doc = parts.get_mut("word/commentsExtended.xml").ok_or_else(|| {
+            Diagnostic::new("OOX-E-002", Severity::Error, "commentsExtended.xml missing")
+        })?;
+        set_comment_done(doc, id, resolved);
+        doc.mark_dirty();
+        Ok(())
     }
 
     // -------------------------------------------------------------------
@@ -1328,6 +2164,30 @@ fn new_part_content_type(uri: &str) -> String {
         return "application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"
             .to_string();
     }
+    if uri.ends_with("word/comments.xml") {
+        return "application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml"
+            .to_string();
+    }
+    if uri.ends_with("word/commentsExtended.xml") {
+        return "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtended+xml"
+            .to_string();
+    }
+    if uri.ends_with("word/footnotes.xml") {
+        return "application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"
+            .to_string();
+    }
+    if uri.ends_with("word/endnotes.xml") {
+        return "application/vnd.openxmlformats-officedocument.wordprocessingml.endnotes+xml"
+            .to_string();
+    }
+    if uri.contains("word/header") {
+        return "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"
+            .to_string();
+    }
+    if uri.contains("word/footer") {
+        return "application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"
+            .to_string();
+    }
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml".to_string()
 }
 
@@ -1473,6 +2333,20 @@ fn element_id_of(op: &PatchOp) -> Option<&str> {
         | PatchOp::AddHyperlink { elem, .. } => Some(elem.as_str()),
         PatchOp::Insert { anchor, .. } | PatchOp::TrackInsert { anchor, .. } => {
             Some(anchor.as_str())
+        }
+        PatchOp::DocxAddParagraph { anchor, .. }
+        | PatchOp::DocxAddTable { anchor, .. }
+        | PatchOp::DocxInsertBreak { anchor, .. }
+        | PatchOp::DocxAddNote { anchor, .. } => Some(anchor.as_str()),
+        PatchOp::DocxSetTableCell { table, .. }
+        | PatchOp::DocxMergeCells { table, .. }
+        | PatchOp::DocxSplitCell { table, .. }
+        | PatchOp::DocxAddRow { table, .. }
+        | PatchOp::DocxAddCol { table, .. }
+        | PatchOp::DocxSetCellProps { table, .. } => Some(table.as_str()),
+        PatchOp::DocxSetListProps { elem, .. } => Some(elem.as_str()),
+        PatchOp::DocxReplyComment { comment, .. } | PatchOp::DocxResolveComment { comment, .. } => {
+            Some(comment.as_str())
         }
         _ => None,
     }
@@ -2135,6 +3009,1306 @@ fn rels_uri_for(part_uri: &str) -> String {
 // ===========================================================================
 // Tests
 // ===========================================================================
+
+// ===========================================================================
+// Direct-op helpers
+// ===========================================================================
+
+fn node_local(node: &XmlNode) -> Option<&str> {
+    match node {
+        XmlNode::Element { name, .. } => Some(name.local_name.as_str()),
+        _ => None,
+    }
+}
+
+fn tag_qname(name: &TagName) -> String {
+    match &name.prefix {
+        Some(p) => format!("{p}:{}", name.local_name),
+        None => name.local_name.clone(),
+    }
+}
+
+fn node_attr<'a>(node: &'a XmlNode, qname: &str) -> Option<&'a str> {
+    match node {
+        XmlNode::Element { attributes, .. } => attributes
+            .iter()
+            .find(|(k, _)| tag_qname(k) == qname)
+            .map(|(_, v)| v.as_str()),
+        _ => None,
+    }
+}
+
+fn node_attr_mut(node: &mut XmlNode, qname: &str, value: String) {
+    if let XmlNode::Element { attributes, .. } = node {
+        let (p, l) = split_qname(qname);
+        attributes.insert(
+            TagName {
+                prefix: p,
+                local_name: l,
+                namespace_uri: None,
+            },
+            value,
+        );
+    }
+}
+
+fn element_text(node: &XmlNode) -> String {
+    let mut out = String::new();
+    fn walk(n: &XmlNode, out: &mut String) {
+        match n {
+            XmlNode::Element { name, children, .. } => {
+                if name.local_name == "t" {
+                    for c in children {
+                        if let XmlNode::Text { text, .. } = c {
+                            out.push_str(text);
+                        }
+                    }
+                    return;
+                }
+                for c in children {
+                    walk(c, out);
+                }
+            }
+            XmlNode::Text { text, .. } => out.push_str(text),
+            _ => {}
+        }
+    }
+    walk(node, &mut out);
+    out
+}
+
+fn document_body_mut(doc: &mut XmlDocument) -> Option<&mut Vec<XmlNode>> {
+    fn find<'a>(node: &'a mut XmlNode, local: &str) -> Option<&'a mut Vec<XmlNode>> {
+        match node {
+            XmlNode::Element { name, children, .. } => {
+                if name.local_name == local {
+                    return Some(children);
+                }
+                for child in children.iter_mut() {
+                    if let Some(found) = find(child, local) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+    find(&mut doc.root, "body")
+}
+
+/// Resolve an element by its stamped id, falling back to reader text + occurrence.
+fn find_target_index(
+    children: &[XmlNode],
+    local: &str,
+    elem: &ElementId,
+    text: Option<&str>,
+    occ: usize,
+) -> Option<usize> {
+    if let Some(idx) = children.iter().position(|n| {
+        node_local(n) == Some(local) && node_attr(n, TARGET_ATTR) == Some(elem.as_str())
+    }) {
+        return Some(idx);
+    }
+    find_element_index(children, local, text, occ)
+}
+
+/// Remove the temporary target markers before serialization.
+fn strip_target_markers(node: &mut XmlNode) -> bool {
+    let mut stripped = false;
+    if let XmlNode::Element {
+        attributes,
+        children,
+        ..
+    } = node
+    {
+        stripped = attributes.remove(&TagName::local(TARGET_ATTR)).is_some();
+        for child in children.iter_mut() {
+            stripped |= strip_target_markers(child);
+        }
+    }
+    stripped
+}
+
+fn find_element_index(
+    children: &[XmlNode],
+    local: &str,
+    text: Option<&str>,
+    occ: usize,
+) -> Option<usize> {
+    let mut seen = 0usize;
+    for (idx, child) in children.iter().enumerate() {
+        if node_local(child) != Some(local) {
+            continue;
+        }
+        if let Some(expected) = text {
+            if element_text(child) != expected {
+                continue;
+            }
+        }
+        if seen == occ {
+            return Some(idx);
+        }
+        seen += 1;
+    }
+    None
+}
+
+fn resolve_target(
+    ir: Option<&IrIndex>,
+    elem: &ElementId,
+    kind: &str,
+) -> Result<(Option<String>, usize), Diagnostic> {
+    if let Some(ir) = ir {
+        if let Some(entry) = ir.entries.get(elem.as_str()) {
+            if entry.kind == kind {
+                return Ok((Some(entry.text.clone()), entry.occ));
+            }
+        }
+    }
+    let prefix = format!("{kind}:");
+    if let Some(rest) = elem.as_str().strip_prefix(&prefix) {
+        if let Ok(n) = rest.parse::<usize>() {
+            return Ok((None, n));
+        }
+    }
+    Err(Diagnostic::new(
+        "OOX-E-002",
+        Severity::Error,
+        format!("cannot resolve {kind} target {}", elem.as_str()),
+    ))
+}
+
+fn twips(pt: f64) -> i64 {
+    (pt * 20.0).round() as i64
+}
+
+fn half_points(pt: f32) -> i64 {
+    (pt as f64 * 2.0).round() as i64
+}
+
+fn build_rich_run(run: &gp_core::patch::RichRun) -> XmlNode {
+    let mut rpr: Vec<XmlNode> = Vec::new();
+    if run.bold {
+        rpr.push(empty_el("w:b"));
+    }
+    if run.italic {
+        rpr.push(empty_el("w:i"));
+    }
+    if run.underline.unwrap_or(false) {
+        rpr.push(mk("w:u", &[("w:val", "single".to_string())], vec![]));
+    }
+    if let Some(font) = &run.font_name {
+        rpr.push(mk(
+            "w:rFonts",
+            &[("w:ascii", font.clone()), ("w:hAnsi", font.clone())],
+            vec![],
+        ));
+    }
+    if let Some(size) = run.font_size_pt {
+        rpr.push(mk(
+            "w:sz",
+            &[("w:val", half_points(size).to_string())],
+            vec![],
+        ));
+    }
+    if let Some(color) = &run.color {
+        rpr.push(mk("w:color", &[("w:val", color.clone())], vec![]));
+    }
+    let mut children = Vec::new();
+    if !rpr.is_empty() {
+        children.push(mk("w:rPr", &[], rpr));
+    }
+    children.push(mk(
+        "w:t",
+        &[("xml:space", "preserve".to_string())],
+        vec![XmlNode::Text {
+            text: escape_xml_text(&run.text),
+            span: ByteSpan {
+                offset: 0,
+                length: 0,
+            },
+        }],
+    ));
+    mk("w:r", &[], children)
+}
+
+fn build_run_node(text: &str) -> XmlNode {
+    mk(
+        "w:r",
+        &[],
+        vec![mk(
+            "w:t",
+            &[("xml:space", "preserve".to_string())],
+            vec![XmlNode::Text {
+                text: escape_xml_text(text),
+                span: ByteSpan {
+                    offset: 0,
+                    length: 0,
+                },
+            }],
+        )],
+    )
+}
+
+fn build_paragraph(
+    content: &str,
+    style: Option<&str>,
+    runs: Option<&[gp_core::patch::RichRun]>,
+) -> XmlNode {
+    let mut children: Vec<XmlNode> = Vec::new();
+    if let Some(style_id) = style {
+        children.push(mk(
+            "w:pPr",
+            &[],
+            vec![mk("w:pStyle", &[("w:val", style_id.to_string())], vec![])],
+        ));
+    }
+    match runs {
+        Some(runs) if !runs.is_empty() => {
+            for run in runs {
+                children.push(build_rich_run(run));
+            }
+        }
+        _ => children.push(build_run_node(content)),
+    }
+    mk("w:p", &[], children)
+}
+
+fn build_break_paragraph(break_type: &str) -> XmlNode {
+    let kind = if break_type == "column" {
+        "column"
+    } else {
+        "page"
+    };
+    mk(
+        "w:p",
+        &[],
+        vec![mk(
+            "w:r",
+            &[],
+            vec![mk("w:br", &[("w:type", kind.to_string())], vec![])],
+        )],
+    )
+}
+
+fn build_table(rows: usize, cols: usize, data: Option<&[Vec<String>]>) -> XmlNode {
+    let cols = cols.max(1);
+    let rows = rows.max(1);
+    let mut tbl_grid: Vec<XmlNode> = Vec::new();
+    for _ in 0..cols {
+        tbl_grid.push(mk(
+            "w:gridCol",
+            &[("w:w", twips(100.0).to_string())],
+            vec![],
+        ));
+    }
+    let mut children: Vec<XmlNode> = vec![
+        mk(
+            "w:tblPr",
+            &[],
+            vec![mk(
+                "w:tblW",
+                &[("w:w", "0".to_string()), ("w:type", "auto".to_string())],
+                vec![],
+            )],
+        ),
+        mk("w:tblGrid", &[], tbl_grid),
+    ];
+    for r in 0..rows {
+        let mut tcs: Vec<XmlNode> = Vec::new();
+        for c in 0..cols {
+            let text = data
+                .and_then(|d| d.get(r))
+                .and_then(|row| row.get(c))
+                .cloned()
+                .unwrap_or_default();
+            tcs.push(build_tc(&text, None));
+        }
+        children.push(mk("w:tr", &[], tcs));
+    }
+    mk("w:tbl", &[], children)
+}
+
+fn build_tc(text: &str, width_pt: Option<f64>) -> XmlNode {
+    let mut tcpr: Vec<XmlNode> = Vec::new();
+    if let Some(w) = width_pt {
+        tcpr.push(mk(
+            "w:tcW",
+            &[("w:w", twips(w).to_string()), ("w:type", "dxa".to_string())],
+            vec![],
+        ));
+    }
+    let mut children = Vec::new();
+    if !tcpr.is_empty() {
+        children.push(mk("w:tcPr", &[], tcpr));
+    }
+    children.push(build_paragraph(text, None, None));
+    mk("w:tc", &[], children)
+}
+
+fn table_row_indices(children: &[XmlNode]) -> Vec<usize> {
+    children
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| node_local(n) == Some("tr"))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+fn table_cell_indices(row: &XmlNode) -> Vec<usize> {
+    match row {
+        XmlNode::Element { children, .. } => children
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| node_local(n) == Some("tc"))
+            .map(|(i, _)| i)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn table_cell_mut<'a>(tbl: &'a mut XmlNode, row: usize, col: usize) -> Option<&'a mut XmlNode> {
+    let children = match tbl {
+        XmlNode::Element { children, .. } => children,
+        _ => return None,
+    };
+    let row_idx = *table_row_indices(children).get(row)?;
+    let row_node = &mut children[row_idx];
+    let cell_idx = *table_cell_indices(row_node).get(col)?;
+    match row_node {
+        XmlNode::Element { children, .. } => Some(&mut children[cell_idx]),
+        _ => None,
+    }
+}
+
+fn set_cell_text(tc: &mut XmlNode, text: &str) {
+    if let XmlNode::Element { children, .. } = tc {
+        children.retain(|n| node_local(n) == Some("tcPr"));
+        children.push(build_paragraph(text, None, None));
+    }
+}
+
+fn tc_pr_mut(tc: &mut XmlNode) -> &mut XmlNode {
+    let idx = match tc {
+        XmlNode::Element { children, .. } => {
+            if let Some(pos) = children.iter().position(|n| node_local(n) == Some("tcPr")) {
+                pos
+            } else {
+                children.insert(0, empty_el("w:tcPr"));
+                0
+            }
+        }
+        _ => unreachable!(),
+    };
+    match tc {
+        XmlNode::Element { children, .. } => &mut children[idx],
+        _ => unreachable!(),
+    }
+}
+
+fn merge_cells(
+    tbl: &mut XmlNode,
+    row: usize,
+    col_start: usize,
+    col_end: usize,
+) -> Result<(), Diagnostic> {
+    if col_end <= col_start {
+        return Err(Diagnostic::new(
+            "OOX-E-002",
+            Severity::Error,
+            "merge_cells requires col_end > col_start".to_string(),
+        ));
+    }
+    let children = match tbl {
+        XmlNode::Element { children, .. } => children,
+        _ => return Err(Diagnostic::new("OOX-E-002", Severity::Error, "bad table")),
+    };
+    let row_idx = *table_row_indices(children)
+        .get(row)
+        .ok_or_else(|| Diagnostic::new("OOX-E-002", Severity::Error, "row not found"))?;
+    let row_node = &mut children[row_idx];
+    let cell_indices = table_cell_indices(row_node);
+    if cell_indices.len() <= col_end {
+        return Err(Diagnostic::new(
+            "OOX-E-002",
+            Severity::Error,
+            "merge_cells column out of range".to_string(),
+        ));
+    }
+    let first_idx = cell_indices[col_start];
+    let span = col_end - col_start + 1;
+    if let XmlNode::Element {
+        children: rchildren,
+        ..
+    } = row_node
+    {
+        let tc = &mut rchildren[first_idx];
+        let pr = tc_pr_mut(tc);
+        if let XmlNode::Element { children: prc, .. } = pr {
+            prc.retain(|n| node_local(n) != Some("gridSpan"));
+            prc.push(mk("w:gridSpan", &[("w:val", span.to_string())], vec![]));
+        }
+        for idx in cell_indices[col_start + 1..=col_end].iter().rev() {
+            rchildren.remove(*idx);
+        }
+    }
+    Ok(())
+}
+
+fn split_cell(tbl: &mut XmlNode, row: usize, col: usize) -> Result<(), Diagnostic> {
+    let children = match tbl {
+        XmlNode::Element { children, .. } => children,
+        _ => return Err(Diagnostic::new("OOX-E-002", Severity::Error, "bad table")),
+    };
+    let row_idx = *table_row_indices(children)
+        .get(row)
+        .ok_or_else(|| Diagnostic::new("OOX-E-002", Severity::Error, "row not found"))?;
+    let row_node = &mut children[row_idx];
+    let cell_indices = table_cell_indices(row_node);
+    let cell_idx = *cell_indices
+        .get(col)
+        .ok_or_else(|| Diagnostic::new("OOX-E-002", Severity::Error, "cell not found"))?;
+    let XmlNode::Element {
+        children: rchildren,
+        ..
+    } = row_node
+    else {
+        return Err(Diagnostic::new("OOX-E-002", Severity::Error, "bad row"));
+    };
+    let span = match &rchildren[cell_idx] {
+        XmlNode::Element { children: prc, .. } => prc
+            .iter()
+            .find(|n| node_local(n) == Some("gridSpan"))
+            .and_then(|n| node_attr(n, "w:val"))
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(1),
+        _ => 1,
+    };
+    if span <= 1 {
+        return Ok(());
+    }
+    let remaining = span - 1;
+    let tc = &mut rchildren[cell_idx];
+    let pr = tc_pr_mut(tc);
+    if let XmlNode::Element { children: prc, .. } = pr {
+        prc.retain(|n| node_local(n) != Some("gridSpan"));
+        if remaining > 1 {
+            prc.push(mk(
+                "w:gridSpan",
+                &[("w:val", remaining.to_string())],
+                vec![],
+            ));
+        }
+    }
+    rchildren.insert(cell_idx + 1, build_tc("", None));
+    Ok(())
+}
+
+fn add_table_row(
+    tbl: &mut XmlNode,
+    data: Option<&[String]>,
+    position: Option<usize>,
+) -> Result<(), Diagnostic> {
+    let children = match tbl {
+        XmlNode::Element { children, .. } => children,
+        _ => return Err(Diagnostic::new("OOX-E-002", Severity::Error, "bad table")),
+    };
+    let cols = children
+        .iter()
+        .find(|n| node_local(n) == Some("tblGrid"))
+        .and_then(|g| match g {
+            XmlNode::Element { children, .. } => Some(
+                children
+                    .iter()
+                    .filter(|n| node_local(n) == Some("gridCol"))
+                    .count(),
+            ),
+            _ => None,
+        })
+        .unwrap_or_else(|| {
+            table_row_indices(children)
+                .first()
+                .map(|i| table_cell_indices(&children[*i]).len())
+                .unwrap_or(1)
+        });
+    let mut tcs = Vec::new();
+    for c in 0..cols {
+        let text = data.and_then(|d| d.get(c)).cloned().unwrap_or_default();
+        tcs.push(build_tc(&text, None));
+    }
+    let row_node = mk("w:tr", &[], tcs);
+    let rows = table_row_indices(children);
+    let insert_at = match position {
+        Some(p) if p < rows.len() => rows[p],
+        _ => rows.last().map(|i| i + 1).unwrap_or(children.len()),
+    };
+    children.insert(insert_at, row_node);
+    Ok(())
+}
+
+fn add_table_column(
+    tbl: &mut XmlNode,
+    width_pt: Option<f64>,
+    position: Option<usize>,
+) -> Result<(), Diagnostic> {
+    let children = match tbl {
+        XmlNode::Element { children, .. } => children,
+        _ => return Err(Diagnostic::new("OOX-E-002", Severity::Error, "bad table")),
+    };
+    let width = width_pt.unwrap_or(100.0);
+    if let Some(grid) = children
+        .iter_mut()
+        .find(|n| node_local(n) == Some("tblGrid"))
+    {
+        if let XmlNode::Element {
+            children: gchildren,
+            ..
+        } = grid
+        {
+            let pos = position.unwrap_or(gchildren.len()).min(gchildren.len());
+            gchildren.insert(
+                pos,
+                mk("w:gridCol", &[("w:w", twips(width).to_string())], vec![]),
+            );
+        }
+    }
+    let rows = table_row_indices(children);
+    for r in rows {
+        if let XmlNode::Element {
+            children: rchildren,
+            ..
+        } = &mut children[r]
+        {
+            let cell_indices = rchildren
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| node_local(n) == Some("tc"))
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>();
+            let pos = position
+                .unwrap_or(cell_indices.len())
+                .min(cell_indices.len());
+            let insert_at = cell_indices.get(pos).copied().unwrap_or(rchildren.len());
+            rchildren.insert(insert_at, build_tc("", Some(width)));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_child<'a>(parent: &'a mut XmlNode, local: &str) -> &'a mut XmlNode {
+    let idx = match parent {
+        XmlNode::Element { children, .. } => {
+            if let Some(pos) = children.iter().position(|n| node_local(n) == Some(local)) {
+                pos
+            } else {
+                children.push(empty_el(&format!("w:{local}")));
+                children.len() - 1
+            }
+        }
+        _ => unreachable!(),
+    };
+    match parent {
+        XmlNode::Element { children, .. } => &mut children[idx],
+        _ => unreachable!(),
+    }
+}
+
+fn upsert_child(parent: &mut XmlNode, local: &str, node: XmlNode) {
+    if let XmlNode::Element { children, .. } = parent {
+        children.retain(|n| node_local(n) != Some(local));
+        children.push(node);
+    }
+}
+
+fn set_section_props(
+    doc: &mut XmlDocument,
+    section_index: Option<usize>,
+    orientation: Option<&str>,
+    page_width_pt: Option<f64>,
+    page_height_pt: Option<f64>,
+    margin_top_pt: Option<f64>,
+    margin_bottom_pt: Option<f64>,
+    margin_left_pt: Option<f64>,
+    margin_right_pt: Option<f64>,
+    columns: Option<usize>,
+) -> Result<(), Diagnostic> {
+    let body = document_body_mut(doc)
+        .ok_or_else(|| Diagnostic::new("OOX-E-002", Severity::Error, "w:body missing"))?;
+    let sect_indices: Vec<usize> = body
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| node_local(n) == Some("sectPr"))
+        .map(|(i, _)| i)
+        .collect();
+    let idx = match section_index {
+        Some(i) => *sect_indices
+            .get(i)
+            .ok_or_else(|| Diagnostic::new("OOX-E-002", Severity::Error, "section not found"))?,
+        None => *sect_indices
+            .last()
+            .ok_or_else(|| Diagnostic::new("OOX-E-002", Severity::Error, "w:sectPr missing"))?,
+    };
+    let sect = &mut body[idx];
+    if let Some(orient) = orientation {
+        let orient = if orient == "landscape" {
+            "landscape"
+        } else {
+            "portrait"
+        };
+        let width = page_width_pt.unwrap_or(if orient == "landscape" { 842.0 } else { 595.0 });
+        let height = page_height_pt.unwrap_or(if orient == "landscape" { 595.0 } else { 842.0 });
+        upsert_child(
+            sect,
+            "pgSz",
+            mk(
+                "w:pgSz",
+                &[
+                    ("w:w", twips(width).to_string()),
+                    ("w:h", twips(height).to_string()),
+                    ("w:orient", orient.to_string()),
+                ],
+                vec![],
+            ),
+        );
+    } else if page_width_pt.is_some() || page_height_pt.is_some() {
+        let existing = sect.clone();
+        let w = page_width_pt
+            .map(twips)
+            .or_else(|| node_attr(&existing, "w:w").and_then(|v| v.parse().ok()))
+            .unwrap_or(11906);
+        let h = page_height_pt
+            .map(twips)
+            .or_else(|| node_attr(&existing, "w:h").and_then(|v| v.parse().ok()))
+            .unwrap_or(16838);
+        upsert_child(
+            sect,
+            "pgSz",
+            mk(
+                "w:pgSz",
+                &[("w:w", w.to_string()), ("w:h", h.to_string())],
+                vec![],
+            ),
+        );
+    }
+    if margin_top_pt.is_some()
+        || margin_bottom_pt.is_some()
+        || margin_left_pt.is_some()
+        || margin_right_pt.is_some()
+    {
+        let existing = sect.clone();
+        let attr = |name: &str, default: i64| {
+            node_attr(&existing, name)
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(default)
+        };
+        let top = margin_top_pt
+            .map(twips)
+            .unwrap_or_else(|| attr("w:top", 1440));
+        let bottom = margin_bottom_pt
+            .map(twips)
+            .unwrap_or_else(|| attr("w:bottom", 1440));
+        let left = margin_left_pt
+            .map(twips)
+            .unwrap_or_else(|| attr("w:left", 1440));
+        let right = margin_right_pt
+            .map(twips)
+            .unwrap_or_else(|| attr("w:right", 1440));
+        upsert_child(
+            sect,
+            "pgMar",
+            mk(
+                "w:pgMar",
+                &[
+                    ("w:top", top.to_string()),
+                    ("w:bottom", bottom.to_string()),
+                    ("w:left", left.to_string()),
+                    ("w:right", right.to_string()),
+                    ("w:header", attr("w:header", 720).to_string()),
+                    ("w:footer", attr("w:footer", 720).to_string()),
+                    ("w:gutter", attr("w:gutter", 0).to_string()),
+                ],
+                vec![],
+            ),
+        );
+    }
+    if let Some(n) = columns {
+        upsert_child(
+            sect,
+            "cols",
+            mk("w:cols", &[("w:num", n.to_string())], vec![]),
+        );
+    }
+    Ok(())
+}
+
+fn set_list_props(p: &mut XmlNode, level: usize, num_id: usize, _restart: bool) {
+    let ppr = ensure_child(p, "pPr");
+    upsert_child(
+        ppr,
+        "numPr",
+        mk(
+            "w:numPr",
+            &[],
+            vec![
+                mk("w:ilvl", &[("w:val", level.to_string())], vec![]),
+                mk("w:numId", &[("w:val", num_id.to_string())], vec![]),
+            ],
+        ),
+    );
+}
+
+fn ensure_styles_part(parts: &mut BTreeMap<String, XmlDocument>, ctx: &mut RouteCtx) {
+    if parts.contains_key("word/styles.xml") {
+        return;
+    }
+    let xml = format!(r#"{XML_PROLOG}<w:styles xmlns:w="{W_NS_URI}"></w:styles>"#);
+    if let Ok(doc) = parse_xml(xml.as_bytes()) {
+        parts.insert("word/styles.xml".to_string(), doc);
+    }
+    ctx.rels.push(RelsAddition {
+        source_uri: "word/document.xml".to_string(),
+        id: "rIdStyles".to_string(),
+        rel_type: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles"
+            .to_string(),
+        target: "styles.xml".to_string(),
+        target_mode: None,
+    });
+    ctx.ct.overrides.push((
+        "/word/styles.xml".to_string(),
+        new_part_content_type("word/styles.xml"),
+    ));
+    ctx.track_changed("word/styles.xml");
+}
+
+fn ensure_numbering_part(
+    _package: &OpcPackage,
+    parts: &mut BTreeMap<String, XmlDocument>,
+    ctx: &mut RouteCtx,
+) {
+    if parts.contains_key("word/numbering.xml") {
+        return;
+    }
+    let xml = format!(
+        r#"{XML_PROLOG}<w:numbering xmlns:w="{W_NS_URI}">
+<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:numFmt w:val="bullet"/><w:lvlText w:val="•"/><w:lvlJc w:val="left"/></w:lvl></w:abstractNum>
+<w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/><w:lvlJc w:val="left"/></w:lvl></w:abstractNum>
+<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>
+<w:num w:numId="2"><w:abstractNumId w:val="1"/></w:num>
+</w:numbering>"#
+    );
+    if let Ok(doc) = parse_xml(xml.as_bytes()) {
+        parts.insert("word/numbering.xml".to_string(), doc);
+    }
+    ctx.rels.push(RelsAddition {
+        source_uri: "word/document.xml".to_string(),
+        id: "rIdNumbering".to_string(),
+        rel_type: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering"
+            .to_string(),
+        target: "numbering.xml".to_string(),
+        target_mode: None,
+    });
+    ctx.ct.overrides.push((
+        "/word/numbering.xml".to_string(),
+        new_part_content_type("word/numbering.xml"),
+    ));
+    ctx.track_changed("word/numbering.xml");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn set_style_ext(
+    doc: &mut XmlDocument,
+    style_id: &str,
+    name: Option<&str>,
+    style_type: Option<&str>,
+    based_on: Option<&str>,
+    bold: Option<bool>,
+    italic: Option<bool>,
+    font_name: Option<&str>,
+    font_size_pt: Option<f32>,
+    color: Option<&str>,
+    underline: Option<bool>,
+    alignment: Option<&str>,
+    spacing_before_pt: Option<f64>,
+    spacing_after_pt: Option<f64>,
+    line_spacing: Option<f64>,
+    border_color: Option<&str>,
+    numbering_id: Option<usize>,
+) -> Result<(), Diagnostic> {
+    let root = &mut doc.root;
+    let style_idx = match root {
+        XmlNode::Element { children, .. } => children.iter().position(|n| {
+            node_local(n) == Some("style") && node_attr(n, "w:styleId") == Some(style_id)
+        }),
+        _ => None,
+    };
+    let idx = match style_idx {
+        Some(i) => i,
+        None => {
+            let node = mk(
+                "w:style",
+                &[
+                    ("w:type", style_type.unwrap_or("paragraph").to_string()),
+                    ("w:styleId", style_id.to_string()),
+                ],
+                vec![mk(
+                    "w:name",
+                    &[("w:val", name.unwrap_or(style_id).to_string())],
+                    vec![],
+                )],
+            );
+            if let XmlNode::Element { children, .. } = root {
+                children.push(node);
+                children.len() - 1
+            } else {
+                return Err(Diagnostic::new(
+                    "OOX-E-002",
+                    Severity::Error,
+                    "bad styles root",
+                ));
+            }
+        }
+    };
+    let style = match root {
+        XmlNode::Element { children, .. } => &mut children[idx],
+        _ => {
+            return Err(Diagnostic::new(
+                "OOX-E-002",
+                Severity::Error,
+                "bad styles root",
+            ))
+        }
+    };
+    if let Some(n) = name {
+        upsert_child(
+            style,
+            "name",
+            mk("w:name", &[("w:val", n.to_string())], vec![]),
+        );
+    }
+    if let Some(b) = based_on {
+        upsert_child(
+            style,
+            "basedOn",
+            mk("w:basedOn", &[("w:val", b.to_string())], vec![]),
+        );
+    }
+    {
+        let rpr = ensure_child(style, "rPr");
+        if let Some(v) = bold {
+            upsert_child(
+                rpr,
+                "b",
+                mk(
+                    "w:b",
+                    &[("w:val", if v { "1" } else { "0" }.to_string())],
+                    vec![],
+                ),
+            );
+        }
+        if let Some(v) = italic {
+            upsert_child(
+                rpr,
+                "i",
+                mk(
+                    "w:i",
+                    &[("w:val", if v { "1" } else { "0" }.to_string())],
+                    vec![],
+                ),
+            );
+        }
+        if let Some(v) = underline {
+            upsert_child(
+                rpr,
+                "u",
+                mk(
+                    "w:u",
+                    &[("w:val", if v { "single" } else { "none" }.to_string())],
+                    vec![],
+                ),
+            );
+        }
+        if let Some(font) = font_name {
+            upsert_child(
+                rpr,
+                "rFonts",
+                mk(
+                    "w:rFonts",
+                    &[("w:ascii", font.to_string()), ("w:hAnsi", font.to_string())],
+                    vec![],
+                ),
+            );
+        }
+        if let Some(size) = font_size_pt {
+            upsert_child(
+                rpr,
+                "sz",
+                mk("w:sz", &[("w:val", half_points(size).to_string())], vec![]),
+            );
+        }
+        if let Some(c) = color {
+            upsert_child(
+                rpr,
+                "color",
+                mk("w:color", &[("w:val", c.to_string())], vec![]),
+            );
+        }
+    }
+    {
+        let ppr = ensure_child(style, "pPr");
+        if let Some(a) = alignment {
+            upsert_child(ppr, "jc", mk("w:jc", &[("w:val", a.to_string())], vec![]));
+        }
+        if spacing_before_pt.is_some() || spacing_after_pt.is_some() || line_spacing.is_some() {
+            let mut attrs: Vec<(&str, String)> = Vec::new();
+            if let Some(v) = spacing_before_pt {
+                attrs.push(("w:before", twips(v).to_string()));
+            }
+            if let Some(v) = spacing_after_pt {
+                attrs.push(("w:after", twips(v).to_string()));
+            }
+            if let Some(v) = line_spacing {
+                attrs.push(("w:line", ((v * 240.0).round() as i64).to_string()));
+                attrs.push(("w:lineRule", "auto".to_string()));
+            }
+            upsert_child(ppr, "spacing", mk("w:spacing", &attrs, vec![]));
+        }
+        if let Some(c) = border_color {
+            let borders = ["top", "bottom", "left", "right"]
+                .iter()
+                .map(|side| {
+                    mk(
+                        &format!("w:{side}"),
+                        &[
+                            ("w:val", "single".to_string()),
+                            ("w:sz", "4".to_string()),
+                            ("w:space", "1".to_string()),
+                            ("w:color", c.to_string()),
+                        ],
+                        vec![],
+                    )
+                })
+                .collect();
+            upsert_child(ppr, "pBdr", mk("w:pBdr", &[], borders));
+        }
+        if let Some(nid) = numbering_id {
+            upsert_child(
+                ppr,
+                "numPr",
+                mk(
+                    "w:numPr",
+                    &[],
+                    vec![
+                        mk("w:ilvl", &[("w:val", "0".to_string())], vec![]),
+                        mk("w:numId", &[("w:val", nid.to_string())], vec![]),
+                    ],
+                ),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn set_cell_props(
+    tc: &mut XmlNode,
+    shading: Option<&str>,
+    valign: Option<&str>,
+    margin_top_pt: Option<f64>,
+    margin_bottom_pt: Option<f64>,
+    margin_left_pt: Option<f64>,
+    margin_right_pt: Option<f64>,
+    width_pt: Option<f64>,
+) {
+    let pr = tc_pr_mut(tc);
+    if let Some(fill) = shading {
+        upsert_child(
+            pr,
+            "shd",
+            mk(
+                "w:shd",
+                &[
+                    ("w:val", "clear".to_string()),
+                    ("w:color", "auto".to_string()),
+                    ("w:fill", fill.to_string()),
+                ],
+                vec![],
+            ),
+        );
+    }
+    if let Some(v) = valign {
+        upsert_child(
+            pr,
+            "vAlign",
+            mk("w:vAlign", &[("w:val", v.to_string())], vec![]),
+        );
+    }
+    if margin_top_pt.is_some()
+        || margin_bottom_pt.is_some()
+        || margin_left_pt.is_some()
+        || margin_right_pt.is_some()
+    {
+        let mut margins = Vec::new();
+        for (name, value) in [
+            ("top", margin_top_pt),
+            ("bottom", margin_bottom_pt),
+            ("left", margin_left_pt),
+            ("right", margin_right_pt),
+        ] {
+            if let Some(v) = value {
+                margins.push(mk(
+                    &format!("w:{name}"),
+                    &[("w:w", twips(v).to_string()), ("w:type", "dxa".to_string())],
+                    vec![],
+                ));
+            }
+        }
+        upsert_child(pr, "tcMar", mk("w:tcMar", &[], margins));
+    }
+    if let Some(w) = width_pt {
+        upsert_child(
+            pr,
+            "tcW",
+            mk(
+                "w:tcW",
+                &[("w:w", twips(w).to_string()), ("w:type", "dxa".to_string())],
+                vec![],
+            ),
+        );
+    }
+}
+
+fn ensure_note_part(
+    parts: &mut BTreeMap<String, XmlDocument>,
+    part_uri: &str,
+    root_local: &str,
+) -> i64 {
+    let item = if root_local == "endnotes" {
+        "endnote"
+    } else {
+        "footnote"
+    };
+    if let Some(doc) = parts.get(part_uri) {
+        let mut max_id = 0i64;
+        fn scan(n: &XmlNode, local: &str, max_id: &mut i64) {
+            if node_local(n) == Some(local) {
+                if let Some(id) = node_attr(n, "w:id").and_then(|v| v.parse::<i64>().ok()) {
+                    *max_id = (*max_id).max(id);
+                }
+            }
+            if let XmlNode::Element { children, .. } = n {
+                for c in children {
+                    scan(c, local, max_id);
+                }
+            }
+        }
+        scan(&doc.root, item, &mut max_id);
+        return max_id + 1;
+    }
+    let xml = format!(
+        r#"{XML_PROLOG}<w:{root_local} xmlns:w="{W_NS_URI}">
+<w:{item} w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:{item}>
+<w:{item} w:type="continuationSeparator" w:id="0"><w:p><w:r><w:continuationSeparator/></w:r></w:p></w:{item}>
+</w:{root_local}>"#
+    );
+    if let Ok(doc) = parse_xml(xml.as_bytes()) {
+        parts.insert(part_uri.to_string(), doc);
+    }
+    1
+}
+
+fn append_note(doc: &mut XmlDocument, note_id: i64, content: &str) {
+    let item = match node_local(&doc.root) {
+        Some("endnotes") => "endnote",
+        _ => "footnote",
+    };
+    if let XmlNode::Element { children, .. } = &mut doc.root {
+        children.push(mk(
+            &format!("w:{item}"),
+            &[("w:id", note_id.to_string())],
+            vec![build_paragraph(content, None, None)],
+        ));
+    }
+}
+
+fn build_note_ref(ref_local: &str, note_id: i64) -> XmlNode {
+    let style = if ref_local == "endnoteReference" {
+        "EndnoteReference"
+    } else {
+        "FootnoteReference"
+    };
+    mk(
+        "w:r",
+        &[],
+        vec![
+            mk(
+                "w:rPr",
+                &[],
+                vec![mk("w:rStyle", &[("w:val", style.to_string())], vec![])],
+            ),
+            mk(
+                &format!("w:{ref_local}"),
+                &[("w:id", note_id.to_string())],
+                vec![],
+            ),
+        ],
+    )
+}
+
+fn ensure_comments_part(
+    parts: &mut BTreeMap<String, XmlDocument>,
+    ctx: &mut RouteCtx,
+    part_uri: &str,
+) {
+    if parts.contains_key(part_uri) {
+        return;
+    }
+    let xml = format!(r#"{XML_PROLOG}<w:comments xmlns:w="{W_NS_URI}"></w:comments>"#);
+    if let Ok(doc) = parse_xml(xml.as_bytes()) {
+        parts.insert(part_uri.to_string(), doc);
+    }
+    ctx.rels.push(RelsAddition {
+        source_uri: "word/document.xml".to_string(),
+        id: "rIdComments".to_string(),
+        rel_type: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments"
+            .to_string(),
+        target: "comments.xml".to_string(),
+        target_mode: None,
+    });
+    ctx.ct.overrides.push((
+        "/word/comments.xml".to_string(),
+        new_part_content_type("word/comments.xml"),
+    ));
+    ctx.track_changed(part_uri);
+}
+
+fn comment_id_from(comment: &ElementId) -> i64 {
+    let s = comment.as_str();
+    s.rsplit(':')
+        .next()
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0)
+}
+
+fn append_comment(doc: &mut XmlDocument, parent_id: i64, content: &str, author: &str) -> i64 {
+    let mut max_id = -1i64;
+    if let XmlNode::Element { children, .. } = &doc.root {
+        for c in children {
+            if node_local(c) == Some("comment") {
+                if let Some(id) = node_attr(c, "w:id").and_then(|v| v.parse::<i64>().ok()) {
+                    max_id = max_id.max(id);
+                }
+            }
+        }
+    }
+    let new_id = max_id + 1;
+    if let XmlNode::Element { children, .. } = &mut doc.root {
+        children.push(mk(
+            "w:comment",
+            &[
+                ("w:id", new_id.to_string()),
+                ("w:author", author.to_string()),
+                ("w:date", "2026-01-01T00:00:00Z".to_string()),
+                ("w:initials", "ST".to_string()),
+            ],
+            vec![build_paragraph(
+                &format!("[reply to {parent_id}] {content}"),
+                None,
+                None,
+            )],
+        ));
+    }
+    new_id
+}
+
+fn ensure_comments_extended(
+    parts: &mut BTreeMap<String, XmlDocument>,
+    ctx: &mut RouteCtx,
+    parent_id: i64,
+    reply_id: i64,
+) -> Result<(), Diagnostic> {
+    let part_uri = "word/commentsExtended.xml";
+    if !parts.contains_key(part_uri) {
+        let xml = format!(
+            r#"{XML_PROLOG}<w15:commentsEx xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml"></w15:commentsEx>"#
+        );
+        let doc = parse_xml(xml.as_bytes()).map_err(|e| {
+            Diagnostic::new(
+                "OOX-E-002",
+                Severity::Error,
+                format!(
+                    "failed to build commentsExtended: {}",
+                    e.first().map(|d| d.message.as_str()).unwrap_or("")
+                ),
+            )
+        })?;
+        parts.insert(part_uri.to_string(), doc);
+        ctx.rels.push(RelsAddition {
+            source_uri: "word/comments.xml".to_string(),
+            id: "rIdCommentsExt".to_string(),
+            rel_type: "http://schemas.microsoft.com/office/2011/relationships/commentsExtended"
+                .to_string(),
+            target: "commentsExtended.xml".to_string(),
+            target_mode: None,
+        });
+        ctx.ct.overrides.push((
+            "/word/commentsExtended.xml".to_string(),
+            new_part_content_type("word/commentsExtended.xml"),
+        ));
+        ctx.track_changed(part_uri);
+    }
+    let doc = parts.get_mut(part_uri).ok_or_else(|| {
+        Diagnostic::new("OOX-E-002", Severity::Error, "commentsExtended.xml missing")
+    })?;
+    let has = |id: i64, doc: &XmlDocument| -> bool {
+        if let XmlNode::Element { children, .. } = &doc.root {
+            children.iter().any(|c| {
+                node_local(c) == Some("commentEx")
+                    && node_attr(c, "w15:paraId") == Some(id.to_string().as_str())
+            })
+        } else {
+            false
+        }
+    };
+    let need_parent = !has(parent_id, doc);
+    let need_reply = reply_id != parent_id && !has(reply_id, doc);
+    if let XmlNode::Element { children, .. } = &mut doc.root {
+        if need_parent {
+            children.push(mk(
+                "w15:commentEx",
+                &[
+                    ("w15:paraId", parent_id.to_string()),
+                    ("w15:done", "0".to_string()),
+                ],
+                vec![],
+            ));
+        }
+        if need_reply {
+            children.push(mk(
+                "w15:commentEx",
+                &[
+                    ("w15:paraId", reply_id.to_string()),
+                    ("w15:paraIdParent", parent_id.to_string()),
+                    ("w15:done", "0".to_string()),
+                ],
+                vec![],
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn set_comment_done(doc: &mut XmlDocument, id: i64, resolved: bool) {
+    if let XmlNode::Element { children, .. } = &mut doc.root {
+        for c in children.iter_mut() {
+            if node_local(c) == Some("commentEx")
+                && node_attr(c, "w15:paraId") == Some(id.to_string().as_str())
+            {
+                node_attr_mut(c, "w15:done", if resolved { "1" } else { "0" }.to_string());
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 pub(crate) mod tests {

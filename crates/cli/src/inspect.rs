@@ -80,13 +80,20 @@ fn parse_document(bytes: &[u8], path: &str) -> Result<IRDocument, anyhow::Error>
             .map_err(|e| anyhow::anyhow!("failed to deserialize pptx IR: {}", e))?;
         Ok(ir_convert::ir_document_from_presentation(&pres))
     } else if ext.ends_with(".odt") {
-        let reader = adapters_odf::odt::OdtReader;
-        let result = reader
-            .read(bytes)
+        // W6.3: parse the package once and reuse it for both the IR read and
+        // the comment feature nodes (mirrors the docx branch above).
+        let package = adapters_odf::manifest::parse_odf(bytes)
+            .map_err(|diags| anyhow::anyhow!("odt parse failed: {:?}", diags))?;
+        let result = adapters_odf::odt::read_odt(&package)
             .map_err(|diags| anyhow::anyhow!("odt parse failed: {:?}", diags))?;
         let doc: Document = serde_json::from_slice(&result.ir)
             .map_err(|e| anyhow::anyhow!("failed to deserialize odt IR: {}", e))?;
-        Ok(ir_document_from_document(&doc))
+        let mut ir = ir_document_from_document(&doc);
+        // W6.3: surface office:annotation comments as tagged feature nodes.
+        ir.root
+            .children
+            .extend(adapters_odf::comments::comment_feature_nodes(&package));
+        Ok(ir)
     } else if ext.ends_with(".ods") {
         let package = adapters_odf::manifest::parse_odf(bytes)
             .map_err(|diags| anyhow::anyhow!("ods package parse failed: {:?}", diags))?;
@@ -94,7 +101,17 @@ fn parse_document(bytes: &[u8], path: &str) -> Result<IRDocument, anyhow::Error>
             .map_err(|diags| anyhow::anyhow!("ods parse failed: {:?}", diags))?;
         let ss: Spreadsheet = serde_json::from_slice(&result.ir)
             .map_err(|e| anyhow::anyhow!("failed to deserialize ods IR: {}", e))?;
-        Ok(ir_convert::ir_document_from_spreadsheet(&ss))
+        let mut ir = ir_convert::ir_document_from_spreadsheet(&ss);
+        // W6.3: surface office:annotation comments as tagged feature nodes
+        // and fold styles.xml into the resolved-styles surface (the ods/odp
+        // IR structs carry no styles field; the IRDocument does).
+        ir.root
+            .children
+            .extend(adapters_odf::comments::comment_feature_nodes(&package));
+        if ir.resolved_styles.is_none() {
+            ir.resolved_styles = adapters_odf::styles::package_style_resolution(&package);
+        }
+        Ok(ir)
     } else if ext.ends_with(".odp") {
         let package = adapters_odf::manifest::parse_odf(bytes)
             .map_err(|diags| anyhow::anyhow!("odp package parse failed: {:?}", diags))?;
@@ -102,7 +119,15 @@ fn parse_document(bytes: &[u8], path: &str) -> Result<IRDocument, anyhow::Error>
             .map_err(|diags| anyhow::anyhow!("odp parse failed: {:?}", diags))?;
         let pres: Presentation = serde_json::from_slice(&result.ir)
             .map_err(|e| anyhow::anyhow!("failed to deserialize odp IR: {}", e))?;
-        Ok(ir_convert::ir_document_from_presentation(&pres))
+        let mut ir = ir_convert::ir_document_from_presentation(&pres);
+        // W6.3: same surfacing as the ods branch.
+        ir.root
+            .children
+            .extend(adapters_odf::comments::comment_feature_nodes(&package));
+        if ir.resolved_styles.is_none() {
+            ir.resolved_styles = adapters_odf::styles::package_style_resolution(&package);
+        }
+        Ok(ir)
     } else if ext.ends_with(".pdf") {
         let reader = adapters_pdf::parser::PdfReader::new();
         let result = reader
@@ -239,8 +264,12 @@ fn build_coordinate_manifest(ir: &IRDocument) -> Vec<serde_json::Value> {
 
     for node in &ir.root.children {
         if node.tag == "page" {
-            let bboxes: Vec<serde_json::Value> = node
-                .children
+            // W7 D1: pages now also carry "annotation" child nodes — the
+            // coordinate manifest is a TEXT manifest, so only text nodes are
+            // collected (and counted).
+            let text_children: Vec<&TaggedNode> =
+                node.children.iter().filter(|b| b.tag == "text").collect();
+            let bboxes: Vec<serde_json::Value> = text_children
                 .iter()
                 .take(100) // cap for JSON size
                 .map(|b| {
@@ -291,7 +320,7 @@ fn build_coordinate_manifest(ir: &IRDocument) -> Vec<serde_json::Value> {
                 "page": page_num,
                 "width_pt": width_pt,
                 "height_pt": height_pt,
-                "bbox_count": node.children.len(),
+                "bbox_count": text_children.len(),
                 "bboxes": bboxes,
             }));
         }
@@ -1962,5 +1991,154 @@ mod tests {
             csv,
             "# budget: rows_total=0 rows_emitted=0 truncated=false\n"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // W7 D4: the new PDF IR nodes (annotations under pages; form_field /
+    // outline / diagnostic under root) flow through the budgeted inspect
+    // output honestly — counted in element_kinds, preserved in
+    // total_elements, and never leaking into the TEXT coordinate manifest.
+    // -----------------------------------------------------------------------
+
+    fn synth_pdf_ir(annotation_count: usize) -> IRDocument {
+        let mut page_children: Vec<TaggedNode> = Vec::new();
+        for i in 0..annotation_count {
+            page_children.push(TaggedNode {
+                id: ElementId::derive(
+                    "annotation",
+                    &["annot", &format!("a{}", i)],
+                    &format!("a{}", i),
+                ),
+                tag: "annotation".to_string(),
+                alt_text: Some("Highlight: synthetic".to_string()),
+                bbox: Some([0.0, 0.0, 10.0, 10.0]),
+                children: vec![],
+            });
+        }
+        let page = TaggedNode {
+            id: ElementId::derive("page", &["page:0"], &"p0"),
+            tag: "page".to_string(),
+            alt_text: Some("Page 1: 612x792pt".to_string()),
+            bbox: Some([0.0, 0.0, 612.0, 792.0]),
+            children: page_children,
+        };
+        IRDocument {
+            ir_version: IR_VERSION.to_string(),
+            root: TaggedNode {
+                id: ElementId::derive("pdf", &["pdf:0"], &"synth"),
+                tag: "pdf".to_string(),
+                alt_text: None,
+                bbox: None,
+                children: vec![page],
+            },
+            resolved_styles: None,
+        }
+    }
+
+    /// 50 annotation nodes: kinds sum to total_elements, the annotation kind
+    /// counts 50, the coordinate manifest stays text-only (bbox_count 0), and
+    /// the stamped envelope carries a positive token estimate.
+    #[test]
+    fn test_inspect_pdf_annotation_nodes_counted_in_budget() {
+        let ir = synth_pdf_ir(50);
+        let result = build_inspect_result(
+            &ir,
+            "/test/synth.pdf",
+            false,
+            false,
+            false,
+            false,
+            true,
+            false,
+        );
+
+        // Coordinate manifest: the page has only annotation children, so the
+        // text manifest must show zero bboxes (annotations are not text).
+        let coords = result["coordinates"].as_array().unwrap();
+        assert_eq!(coords.len(), 1);
+        assert_eq!(
+            coords[0]["bbox_count"].as_u64().unwrap(),
+            0,
+            "annotation nodes must not leak into the text coordinate manifest"
+        );
+
+        let stamped = crate::budget_enforcer::stamp_envelope(result);
+        let total = stamped["total_elements"].as_u64().unwrap();
+        let kinds = stamped["element_kinds"].as_object().unwrap();
+        let kinds_sum: u64 = kinds.values().map(|v| v.as_u64().unwrap()).sum();
+        assert_eq!(
+            total as usize, kinds_sum as usize,
+            "kinds must sum to total_elements"
+        );
+        assert_eq!(kinds["annotation"].as_u64().unwrap(), 50);
+        assert_eq!(kinds["page"].as_u64().unwrap(), 1);
+        assert_eq!(kinds["pdf"].as_u64().unwrap(), 1);
+        assert!(
+            stamped["__budget"]["tokens_est"].as_u64().unwrap() > 0,
+            "stamped envelope must carry a positive token estimate"
+        );
+    }
+
+    /// More than 1000 elements: total_elements preserves the true count while
+    /// the compact sample stays capped (build_inspect_result caps at 5; the
+    /// enforcer's 1000 cap then has headroom and does not truncate).
+    #[test]
+    fn test_inspect_pdf_large_element_count_preserved() {
+        let ir = synth_pdf_ir(1200);
+        let result = build_inspect_result(
+            &ir,
+            "/test/synth-big.pdf",
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            result["element_ids_sample"].as_array().unwrap().len(),
+            5,
+            "build_inspect_result caps the compact sample at 5"
+        );
+        let true_total = result["total_elements"].as_u64().unwrap();
+        assert!(
+            true_total > 1000,
+            "synthetic document must exceed the enforcer cap, got {}",
+            true_total
+        );
+
+        let enforced = crate::budget_enforcer::enforce_inspect_budget(result)
+            .expect("under-enforcer-cap sample passes");
+        let enforced = crate::budget_enforcer::stamp_envelope(enforced);
+        assert_eq!(
+            enforced["total_elements"].as_u64().unwrap(),
+            true_total,
+            "total_elements must preserve the true count after enforcement"
+        );
+        assert_eq!(enforced["element_ids_sample"].as_array().unwrap().len(), 5);
+    }
+
+    /// Enforcer-level semantics for the 1000 cap itself: a response whose
+    /// sample really does exceed the cap is truncated, and total_elements
+    /// survives the truncation.
+    #[test]
+    fn test_enforce_inspect_budget_caps_oversized_sample() {
+        let sample: Vec<serde_json::Value> = (0..1500)
+            .map(|i| {
+                serde_json::json!({"kind": "annotation", "path": "/pdf/page/annotation", "id": format!("a{}", i)})
+            })
+            .collect();
+        let response = serde_json::json!({
+            "tool": "inspect_document",
+            "element_ids_sample": sample,
+            "total_elements": 1502,
+        });
+        let enforced = crate::budget_enforcer::enforce_inspect_budget(response)
+            .expect("truncation is not an error");
+        assert_eq!(
+            enforced["element_ids_sample"].as_array().unwrap().len(),
+            1000
+        );
+        assert_eq!(enforced["total_elements"].as_u64().unwrap(), 1502);
     }
 }

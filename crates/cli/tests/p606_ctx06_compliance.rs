@@ -241,9 +241,33 @@ fn ctx06_wave_c_schema_freeze_1_6_0() {
             "Wave-C tool '{name}' must freeze at 1.6.0"
         );
     }
+    // Wave C froze the tool surface at 24 ("adds params, never tools" —
+    // the per-tool version checks above are the freeze itself).  W7 added
+    // exactly three tools since: redact_region, list_form_fields, and
+    // fill_form_field, all at schema_version 1.7.0.
     assert_eq!(
         mcp::spec::TOOLS.len(),
-        24,
-        "Wave C adds params, never tools"
+        27,
+        "Wave C froze 24 tools; W7 added exactly three (redact_region, \
+         list_form_fields, fill_form_field — all 1.7.0)"
+    );
+    assert_eq!(
+        mcp::spec::get_tool("redact_region")
+            .expect("W7 tool must exist")
+            .schema_version,
+        "1.7.0",
+        "the only tools above the Wave-C freeze line must sit at 1.7.0"
+    );
+    assert_eq!(
+        mcp::spec::get_tool("list_form_fields")
+            .expect("W7 tool must exist")
+            .schema_version,
+        "1.7.0"
+    );
+    assert_eq!(
+        mcp::spec::get_tool("fill_form_field")
+            .expect("W7 tool must exist")
+            .schema_version,
+        "1.7.0"
     );
 }

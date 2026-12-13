@@ -23,6 +23,16 @@
 //! - **SetDefinedName** — add named ranges / defined names in XLSX workbook.
 //! - **SetDataValidation** — add data validation rules to XLSX cells.
 //! - **AddTable / RemoveTable** — manage ListObject tables in XLSX sheets.
+//! - **AddSheet / DeleteSheet** — insert / remove worksheets in XLSX (W4).
+//! - **RenameSheet / ReorderSheet** — rename / move worksheets in XLSX (W4).
+//! - **CopySheet** — duplicate a worksheet (external rels only) in XLSX (W4).
+//! - **SetWorkbookProtection** — workbook-level protection in XLSX (W4).
+//! - **SetCellComment** — create or replace an XLSX cell comment (W4).
+//! - **WriteFormula** — store a formula on a cell without evaluating it (W4).
+//! - **MergeCells / UnmergeCells** — manage `<mergeCell>` entries in XLSX (W4).
+//! - **InsertRows / DeleteRows / InsertCols / DeleteCols** — shift row/column
+//!   structure in XLSX with ref/formula/table shifting (W4).
+//! - **SortRange** — sort the rows within a range in XLSX (W4).
 //! - **TrackInsert** — tracked (revisions) insert.
 //! - **TrackDelete** — tracked (revisions) delete.
 //! - **SetStyle** — create or modify a custom style in styles.xml (DOCX).
@@ -33,6 +43,18 @@
 //! - **SetSlideText** — set text content on a PPTX shape/placeholder.
 //! - **SetTableCellText** — set table cell text in a PPTX table.
 //! - **SetSlideNotes** — set speaker notes for a PPTX slide.
+//! - **PptxAddSlide / PptxDeleteSlide / PptxDuplicateSlide / PptxMoveSlide** —
+//!   slide lifecycle (add from layout, delete with cascade, duplicate, move)
+//!   in PPTX (W5).
+//! - **PptxAddShape / PptxDeleteShape / PptxAddTable / PptxDeleteTable /
+//!   PptxAddTableRow / PptxAddTableCol / PptxSetTableCellProps /
+//!   PptxAddRunText / PptxSetPictureCrop** — shape/table/text surgery in
+//!   PPTX (W5 part 2).
+//! - **XmlPatch** — raw-XML escape hatch (W8): set an attribute, append a
+//!   well-formed fragment, or remove an element in ANY part of an OOXML
+//!   package, addressed by a strict XPath subset. Policy-gated (C10),
+//!   journal-visible, `validate` post-condition. OOXML-scoped: ODF refuses it
+//!   honestly (`ODF-E-020`).
 //!
 //! ## Diagnostic codes
 //!
@@ -54,6 +76,24 @@ pub struct RunProperties {
     pub font_size_pt: Option<f32>,
 }
 
+/// A rich-text run payload for paragraph/insert operations (W3).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct RichRun {
+    pub text: String,
+    #[serde(default)]
+    pub bold: bool,
+    #[serde(default)]
+    pub italic: bool,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub underline: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub font_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub font_size_pt: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub color: Option<String>,
+}
+
 /// A custom style to be defined in styles.xml.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SetStyle {
@@ -70,6 +110,33 @@ pub struct SetStyle {
     pub font_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub font_size_pt: Option<f32>,
+}
+
+/// The mutation kind of an [`PatchOp::XmlPatch`] raw-XML escape-hatch op (W8).
+///
+/// Wire names: `set_attr` / `append_child` / `remove`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum XmlPatchAction {
+    /// Insert or replace attributes on every matched element (`attrs` operand).
+    SetAttr,
+    /// Append a well-formed single-root XML fragment as the LAST child of
+    /// every matched element (`xml` operand).
+    AppendChild,
+    /// Remove every matched element from its parent (root-element removal is
+    /// refused — tree-corruption guard).
+    Remove,
+}
+
+impl XmlPatchAction {
+    /// The snake_case wire name of this action (for diagnostics and IDs).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            XmlPatchAction::SetAttr => "set_attr",
+            XmlPatchAction::AppendChild => "append_child",
+            XmlPatchAction::Remove => "remove",
+        }
+    }
 }
 
 /// A single patch operation that transforms an IR document.
@@ -207,12 +274,61 @@ pub enum PatchOp {
         range: Option<String>,
     },
     /// Add conditional formatting rule to XLSX sheet.
+    ///
+    /// `cf_type` selects the rule kind: `cellIs` / `formula` carry a
+    /// `<formula>` child, `top10` uses the `rank`/`bottom` attributes (no
+    /// formula), `containsText` uses the `operator`/`text` attributes plus an
+    /// optional `<formula>` child, `dataBar` builds its `<cfvo>` children from
+    /// `min_type`/`min_value` and `max_type`/`max_value` (defaulting to
+    /// `min`/`max`) plus an optional bar `color` (hex RRGGBB, stored as-is),
+    /// and `iconSet` builds one `<cfvo>` per icon implied by the leading digit
+    /// of `icon_set` (default percent-based cfvos) plus the `<iconSet>` child.
+    /// Unknown `cf_type` values are refused with an Error diagnostic.
     SetConditionalFormat {
         sheet_name: String,
         sqref: String,
         cf_type: String,
         formula: Option<String>,
         priority: Option<usize>,
+        /// top10: rank threshold (written as the `rank` attribute).
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        rank: Option<usize>,
+        /// top10: mark bottom-ranked cells instead of top-ranked.
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        bottom: Option<bool>,
+        /// containsText: rule operator (written as the `operator` attribute).
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        operator: Option<String>,
+        /// containsText: literal search text (written as the `text` attribute).
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        text: Option<String>,
+        /// dataBar: bar color, hex RRGGBB stored as-is.
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        color: Option<String>,
+        /// dataBar/iconSet: first cfvo type (e.g. "min", "percent", "num").
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        min_type: Option<String>,
+        /// dataBar/iconSet: first cfvo value.
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        min_value: Option<String>,
+        /// iconSet: middle cfvo type.
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        mid_type: Option<String>,
+        /// iconSet: middle cfvo value.
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        mid_value: Option<String>,
+        /// dataBar/iconSet: last cfvo type.
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        max_type: Option<String>,
+        /// dataBar/iconSet: last cfvo value.
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        max_value: Option<String>,
+        /// iconSet: icon set name (e.g. "3Arrows", "4RedToBlack", "5Quarters").
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        icon_set: Option<String>,
+        /// iconSet: reverse the icon order (written as `reverse="1"`).
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        reverse: Option<bool>,
     },
     /// Set sheet protection flags in XLSX.
     SetSheetProtection {
@@ -244,6 +360,12 @@ pub enum PatchOp {
         sheet_id: Option<String>,
     },
     /// Add a data validation rule to an XLSX cell/range.
+    ///
+    /// `validation_type` is passed through to the `<dataValidation type>`
+    /// attribute (whole, decimal, list, date, time, textLength, custom, ...).
+    /// The optional prompt/error fields are written as `<dataValidation>`
+    /// attributes (promptTitle, prompt, errorTitle, error, showInputMessage,
+    /// showErrorMessage, errorStyle) when present.
     SetDataValidation {
         cell_ref: String,
         validation_type: String,
@@ -251,6 +373,27 @@ pub enum PatchOp {
         formula2: Option<String>,
         operator: Option<String>,
         allow_blank: Option<bool>,
+        /// Input-message prompt text (written as the `prompt` attribute).
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        prompt: Option<String>,
+        /// Input-message title (written as the `promptTitle` attribute).
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        prompt_title: Option<String>,
+        /// Error-message text (written as the `error` attribute).
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        error: Option<String>,
+        /// Error-message title (written as the `errorTitle` attribute).
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        error_title: Option<String>,
+        /// Show the input message on cell selection.
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        show_input_message: Option<bool>,
+        /// Show the error message on invalid input.
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        show_error_message: Option<bool>,
+        /// Error style: "stop", "warning" or "information".
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        error_style: Option<String>,
     },
     /// Add a ListObject table to an XLSX sheet.
     AddTable {
@@ -263,6 +406,738 @@ pub enum PatchOp {
     RemoveTable {
         sheet_name: String,
         table_name: String,
+    },
+    /// Insert a new empty worksheet into the workbook (XLSX, W4).
+    ///
+    /// `position` is the 0-based index in the workbook `<sheets>` order;
+    /// `None` appends at the end. Creates the worksheet part, its content-type
+    /// override, the workbook relationship and the `<sheet>` entry.
+    AddSheet {
+        sheet_name: String,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        position: Option<usize>,
+    },
+    /// Delete a worksheet from the workbook (XLSX, W4).
+    ///
+    /// Removes the `<sheet>` entry, the workbook relationship, the worksheet
+    /// part and its `.rels` part, and the content-type override. Refuses with
+    /// an Error diagnostic when the sheet is the workbook's only sheet.
+    DeleteSheet { sheet_name: String },
+    /// Rename a worksheet (XLSX, W4).
+    ///
+    /// Renames the `<sheet name>` attribute only — formula and defined-name
+    /// references in other sheets are NOT rewritten (v1 limitation). Errors on
+    /// an empty `new_name`, a duplicate existing name, or an unknown sheet.
+    RenameSheet {
+        sheet_name: String,
+        new_name: String,
+    },
+    /// Move a worksheet to a new 0-based position in `<sheets>` (XLSX, W4).
+    ///
+    /// Errors when `position` is out of range for the workbook's sheet count.
+    ReorderSheet { sheet_name: String, position: usize },
+    /// Duplicate a worksheet (XLSX, W4).
+    ///
+    /// Copies the worksheet part bytes to a fresh part URI, clones only
+    /// EXTERNAL relationships (hyperlinks) into the new sheet's rels with
+    /// fresh r:ids, and adds the content-type override, the workbook
+    /// relationship and a trailing `<sheet>` entry. Refuses with an Error
+    /// diagnostic when the source sheet has any internal (non-external)
+    /// relationships — v1 does not clone internal sheet parts. Errors on a
+    /// duplicate `new_name`.
+    CopySheet {
+        sheet_name: String,
+        new_name: String,
+    },
+    /// Set workbook-level protection in xl/workbook.xml (XLSX, W4).
+    ///
+    /// Writes `<workbookProtection .../>` at its schema position. The password
+    /// follows the same convention as [`PatchOp::SetSheetProtection`].
+    SetWorkbookProtection {
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        password: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        protect_structure: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        protect_windows: Option<bool>,
+    },
+    /// Create or replace a cell comment (XLSX, W4).
+    ///
+    /// Reuses the worksheet's existing comments relationship/part when it has
+    /// one, else creates `xl/commentsN.xml` (next free N) with the content-type
+    /// override and the worksheet comments relationship. Replacing an existing
+    /// `<comment>` with the same `ref` replaces its text (keeping/adding the
+    /// author); otherwise the comment is appended. Each sheet gets its own
+    /// comments part. Limitation: no VML legacyDrawing is written — the Excel
+    /// UI needs it for display, openpyxl and stichos read-back do not.
+    SetCellComment {
+        sheet_name: String,
+        cell_ref: String,
+        text: String,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        author: Option<String>,
+    },
+    /// Store a formula on a cell WITHOUT evaluating it (XLSX, W4).
+    ///
+    /// The refuse-eval policy is retained: stichos never invents cached
+    /// values, so any cached `<v>` and the cell `t` attribute are stripped
+    /// (a formula cell with no cached value carries neither). A leading `=` is
+    /// removed — OOXML stores formulas without it. If the existing `<f>` was a
+    /// shared-formula member/master, its `t`/`si`/`ref` attributes are stripped
+    /// so the formula becomes private. Targets the workbook's first sheet
+    /// (same convention as SetCellStyle/SetCellHyperlink/SetDataValidation).
+    /// Errors when `cell_ref` is not a valid A1-style reference.
+    WriteFormula { cell_ref: String, formula: String },
+    /// Merge a cell range in XLSX (W4).
+    ///
+    /// Adds `<mergeCell ref="..."/>` to the worksheet's `<mergeCells>`
+    /// container (created at its CT_Worksheet schema position — after
+    /// `sheetData` — when absent) and updates `count`. The range is
+    /// normalized to min/max corner order. Errors: `OOX-E-051` when the range
+    /// is not a valid A1 range or is a single cell (Excel forbids single-cell
+    /// merges); `OOX-E-052` when the range overlaps an existing `mergeCell`
+    /// (Excel forbids overlapping merges).
+    MergeCells { sheet_name: String, range: String },
+    /// Unmerge cell ranges in XLSX (W4).
+    ///
+    /// Removes every `<mergeCell>` whose range INTERSECTS the given range and
+    /// updates `count`; the `mergeCells` element is dropped when no merge
+    /// remains. Errors: `OOX-E-053` when the range is invalid or intersects no
+    /// existing merge — never a silent no-op (INV-2).
+    UnmergeCells { sheet_name: String, range: String },
+    /// Insert empty rows in XLSX (W4).
+    ///
+    /// `at` is the 1-based Excel row index; `count` empty rows (carrying no
+    /// cells) are inserted there and every existing row >= `at` shifts down by
+    /// `count`. See the shift-semantics notes on [`PatchOp::DeleteRows`] for
+    /// what else shifts (merge/CF/DV/hyperlink/autoFilter/dimension/table
+    /// refs, formula text, col entries). Errors: `OOX-E-054` when `at < 1` or
+    /// `count < 1`.
+    InsertRows {
+        sheet_name: String,
+        at: usize,
+        count: usize,
+    },
+    /// Delete rows in XLSX (W4).
+    ///
+    /// Deletes rows `at..=at+count-1` (1-based Excel row indices, with their
+    /// cells) and shifts rows below up by `count`.
+    ///
+    /// ## Shift semantics (shared by the four row/col shift ops)
+    ///
+    /// - `<row r>` / `<c r>`: row numbers (row ops) or column letters (col
+    ///   ops) shift; sheetData row order stays strictly ascending; inserted
+    ///   rows carry no cells; deleted rows/cells (in the deleted span) are
+    ///   removed entirely.
+    /// - `<col min= max=>` entries (col ops): entries entirely right/below the
+    ///   insert point shift; entries spanning the point expand (insert — the
+    ///   far edge grows by `count`); on delete, entries fully inside the
+    ///   deleted span are removed and spanning entries shrink to the remainder.
+    /// - Formulas in `<f>` text: A1-style refs shift via the ref-shift engine.
+    ///   Unqualified refs and refs qualified with the CURRENT sheet's name
+    ///   shift; refs qualified with another sheet do NOT; `$`-anchored
+    ///   components (`$1`, `$A`) do NOT; ranges shift per endpoint; 3-D refs
+    ///   (`Sheet1:Sheet3!A1`) are NOT shifted (v1 limitation); double-quoted
+    ///   string literals are never touched; formula text outside refs is
+    ///   preserved byte-for-byte.
+    /// - `mergeCells` refs: entirely below/right → shift; entirely above/left
+    ///   → unchanged; spanning the insert point → the far edge expands by
+    ///   `count` (Excel behavior). On delete: fully inside the deleted span →
+    ///   the entry is removed; partially overlapping → shrunk to the
+    ///   remainder (removed when the remainder is a single cell — a
+    ///   single-cell merge is invalid).
+    /// - Conditional-formatting and data-validation `sqref` (space-separated
+    ///   range tokens): each token shifts/shrinks/gets removed with the same
+    ///   rules as mergeCells (a token list that empties removes its
+    ///   conditionalFormatting/dataValidation element).
+    /// - Hyperlink `ref`: single-cell refs shift (insert/above-left) or are
+    ///   shifted-up/removed (delete, per the merge rules).
+    /// - `autoFilter ref`: shifts/expands like merge ranges; a fully-deleted
+    ///   ref removes the autoFilter element.
+    /// - `dimension ref`: row/col-op — an endpoint >= `at` shifts by `count`
+    ///   (insert) or shrinks by `count` floored at 1 (delete); the end is
+    ///   clamped to >= the start.
+    /// - ListObject tables (tableN.xml `ref` + the table's `autoFilter ref`):
+    ///   insert → the ref shifts when entirely beyond the point, expands when
+    ///   spanning; delete → shrinks when the remainder keeps >= 1 row/col, and
+    ///   when the deletion would fully consume the table the WHOLE op is
+    ///   refused with `OOX-E-055` (the table part is never corrupted).
+    /// - Shared formulas: the master's `ref` range shifts/expands like a merge
+    ///   range; slaves shift position normally keeping `t`/`si`. Recalculation
+    ///   is out of scope (stichos never recalculates — refuse-eval policy).
+    /// - Delete ops: formula refs that pointed INTO the deleted span are left
+    ///   textually unchanged (they become stale; Excel would show `#REF!` —
+    ///   stichos does not rewrite to `#REF!` because it never evaluates).
+    /// - Defined names (workbook-level) are NOT shifted (v1 limitation); so
+    ///   are whole-column/row refs (`A:A`, `1:1`), structured table refs
+    ///   (`Table1[Col]`), conditional-formatting `<formula>` children and data
+    ///   validation formulas, and row `spans` hints.
+    ///
+    /// Errors: `OOX-E-054` when `at < 1` or `count < 1`; `OOX-E-055` when the
+    /// deletion would fully consume a ListObject table.
+    DeleteRows {
+        sheet_name: String,
+        at: usize,
+        count: usize,
+    },
+    /// Insert empty columns in XLSX (W4).
+    ///
+    /// `at` is the 1-based column index (A=1); same semantics as
+    /// [`PatchOp::InsertRows`] on the column axis (column letters support
+    /// beyond Z: AA, AB, ...). Errors: `OOX-E-054` when `at < 1` or
+    /// `count < 1`.
+    InsertCols {
+        sheet_name: String,
+        at: usize,
+        count: usize,
+    },
+    /// Delete columns in XLSX (W4).
+    ///
+    /// Deletes columns `at..=at+count-1` (1-based, A=1; cells in those columns
+    /// are removed) and shifts columns right of the span left. Same semantics
+    /// as [`PatchOp::DeleteRows`] on the column axis. Errors: `OOX-E-054`
+    /// when `at < 1` or `count < 1`; `OOX-E-055` when the deletion would
+    /// fully consume a ListObject table.
+    DeleteCols {
+        sheet_name: String,
+        at: usize,
+        count: usize,
+    },
+    /// Sort the rows within a range in XLSX (W4).
+    ///
+    /// `sort_col` is the 1-based offset of the key column WITHIN the range
+    /// (default 1 = the range's first column); `descending` defaults to false.
+    /// Whole cell records (`t`/`v`/`f`/`is`/style index) move row-wise; rows
+    /// and cells outside the range are untouched; missing cells in the range
+    /// sort as empty and empties always go last (Excel-style). Key comparison:
+    /// numeric when all non-empty key values parse as numbers, otherwise
+    /// case-sensitive string compare; ties keep their relative order (stable).
+    /// Errors: `OOX-E-056` on an invalid range or a `sort_col` outside the
+    /// range width. Limitation (v1): relative formula refs move with their
+    /// rows WITHOUT adjustment (Excel adjusts them; stichos does not — it
+    /// never evaluates).
+    SortRange {
+        sheet_name: String,
+        range: String,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        sort_col: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        descending: Option<bool>,
+    },
+    /// Add a paragraph after an anchor paragraph (DOCX, W3).
+    DocxAddParagraph {
+        anchor: ElementId,
+        content: String,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        style: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        runs: Option<Vec<RichRun>>,
+    },
+    /// Add a table after an anchor paragraph (DOCX, W3).
+    DocxAddTable {
+        anchor: ElementId,
+        rows: usize,
+        cols: usize,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        data: Option<Vec<Vec<String>>>,
+    },
+    /// Set a table cell's text (DOCX, W3).
+    DocxSetTableCell {
+        table: ElementId,
+        row: usize,
+        col: usize,
+        content: String,
+    },
+    /// Merge a horizontal run of cells (DOCX, W3).
+    DocxMergeCells {
+        table: ElementId,
+        row: usize,
+        col_start: usize,
+        col_end: usize,
+    },
+    /// Split a merged cell (DOCX, W3).
+    DocxSplitCell {
+        table: ElementId,
+        row: usize,
+        col: usize,
+    },
+    /// Add a row to a table (DOCX, W3).
+    DocxAddRow {
+        table: ElementId,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        data: Option<Vec<String>>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        position: Option<usize>,
+    },
+    /// Add a column to a table (DOCX, W3).
+    DocxAddCol {
+        table: ElementId,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        width_pt: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        position: Option<usize>,
+    },
+    /// Set section properties: margins, orientation, columns, page size (DOCX, W3).
+    DocxSetSectionProps {
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        section_index: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        orientation: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        page_width_pt: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        page_height_pt: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        margin_top_pt: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        margin_bottom_pt: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        margin_left_pt: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        margin_right_pt: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        columns: Option<usize>,
+    },
+    /// Insert a page or column break at an anchor (DOCX, W3).
+    DocxInsertBreak {
+        anchor: ElementId,
+        break_type: String,
+    },
+    /// Set or replace a header/footer variant (DOCX, W3).
+    DocxSetHeaderFooter {
+        /// "header" or "footer".
+        kind: String,
+        /// "default", "first", or "even".
+        variant: String,
+        content: String,
+        #[serde(default)]
+        remove: bool,
+    },
+    /// Add a footnote or endnote (DOCX, W3).
+    DocxAddNote {
+        /// "footnote" or "endnote".
+        note_type: String,
+        anchor: ElementId,
+        content: String,
+    },
+    /// Reply to a comment (DOCX, W3).
+    DocxReplyComment {
+        comment: ElementId,
+        content: String,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        author: Option<String>,
+    },
+    /// Resolve/unresolve a comment (DOCX, W3).
+    DocxResolveComment {
+        comment: ElementId,
+        #[serde(default)]
+        resolved: bool,
+    },
+    /// Set list properties on a paragraph (DOCX, W3).
+    DocxSetListProps {
+        elem: ElementId,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        level: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        list_type: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        num_id: Option<usize>,
+        #[serde(default)]
+        restart: bool,
+    },
+    /// Extended style properties (DOCX, W3).
+    DocxSetStyleExt {
+        style_id: String,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        name: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        style_type: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        based_on: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        bold: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        italic: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        font_name: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        font_size_pt: Option<f32>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        color: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        underline: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        alignment: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        spacing_before_pt: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        spacing_after_pt: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        line_spacing: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        border_color: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        numbering_id: Option<usize>,
+    },
+    /// Set table cell properties: shading, vertical alignment, margins, width (DOCX, W3).
+    DocxSetCellProps {
+        table: ElementId,
+        row: usize,
+        col: usize,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        shading: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        valign: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        margin_top_pt: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        margin_bottom_pt: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        margin_left_pt: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        margin_right_pt: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        width_pt: Option<f64>,
+    },
+
+    // -----------------------------------------------------------------------
+    // PPTX edit parity (W5) — slide lifecycle package surgery.
+    // -----------------------------------------------------------------------
+    /// Add a slide from an existing layout (PPTX, W5).
+    ///
+    /// `layout_ref` resolution mirrors [`PatchOp::SetSlideText`]'s `slide_id`
+    /// multi-form approach, but for slide layouts: a decimal ordinal into the
+    /// presentation's layout list (IR `Presentation.layouts` order), a
+    /// `slideLayoutN` part name, the full part URI
+    /// `ppt/slideLayouts/slideLayoutN.xml`, or an `id-…` IR layout id. The new
+    /// slide gets a minimal valid CT_PresentationSlide part (placeholder shapes
+    /// cloned verbatim from the layout's spTree), a slide→layout relationship,
+    /// a presentation→slide relationship, a trailing (or `position`-inserted)
+    /// `<p:sldId>` entry with a fresh id >= 256, and the content-type override.
+    /// `position` is the 0-based insert index in `sldIdLst`; `None` appends at
+    /// the end (values beyond the list length are clamped to it). Errors with
+    /// `OOX-E-057` when `layout_ref` is unresolvable.
+    PptxAddSlide {
+        layout_ref: String,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        position: Option<usize>,
+    },
+    /// Delete a slide from the presentation (PPTX, W5).
+    ///
+    /// Removes the `<p:sldId>` entry, the presentation→slide relationship, the
+    /// slide part (+ its `.rels` sibling), and the content-type override;
+    /// cascades to the slide's notesSlide part and to media parts left
+    /// unreferenced by any remaining part. Refuses with `OOX-E-058` when the
+    /// slide is the deck's only slide (zero-slide packages are invalid).
+    /// Unresolvable `slide_id` reuses `OOX-E-040` (same resolution forms as
+    /// [`PatchOp::SetSlideText`]).
+    PptxDeleteSlide { slide_id: String },
+    /// Duplicate a slide (PPTX, W5).
+    ///
+    /// Copies the slide part bytes to the next free `slideN.xml`, clones its
+    /// relationships EXCLUDING any notesSlide rel (notes are never duplicated —
+    /// v1 limitation, documented), adds the content-type override, a new
+    /// presentation→slide relationship and a trailing `<p:sldId>` entry (fresh
+    /// id >= 256). Media and layout parts are SHARED with the original (never
+    /// copied). Unresolvable `slide_id` reuses `OOX-E-040`.
+    PptxDuplicateSlide { slide_id: String },
+    /// Move a slide to a new 0-based position in `sldIdLst` (PPTX, W5).
+    ///
+    /// `position` is the target index in the FINAL list AFTER the slide is
+    /// removed; values beyond `len - 1` are refused with `OOX-E-059` (never a
+    /// silent clamp). Unresolvable `slide_id` reuses `OOX-E-040`.
+    PptxMoveSlide { slide_id: String, position: usize },
+
+    // -----------------------------------------------------------------------
+    // PPTX shape/table/text ops (W5 part 2) — slide-level DOM surgery on
+    // `ppt/slides/slideN.xml` (spTree shapes, graphicFrame tables, run text,
+    // picture crops). Unresolvable `slide_id` reuses `OOX-E-040`, unresolvable
+    // `shape_id` reuses `OOX-E-041` (same resolution forms as the R26.5-6c
+    // structural ops).
+    // -----------------------------------------------------------------------
+    /// Add a shape (textbox or autoshape) to a slide (PPTX, W5 part 2).
+    ///
+    /// `kind` selects the CT_Shape variant: `"textbox"` → `<p:cNvSpPr
+    /// txBox="1"/>` with `<a:prstGeom prst="rect">`; `"autoshape"` (alias
+    /// `"shape"`) → plain `<p:cNvSpPr/>` with `<a:prstGeom prst="{preset}">`
+    /// (`preset` defaults to `"rect"`; any non-empty OOXML preset name string
+    /// is accepted verbatim). Unknown kinds are refused with `OOX-E-062`.
+    ///
+    /// Geometry defaults (EMU) when omitted: autoshapes x=914400, y=914400,
+    /// width=914400, height=914400; textboxes x=914400, y=914400,
+    /// width=3200400 (3.5in), height=365760 (0.4in) — the python-pptx
+    /// `add_textbox` default footprint. The new `p:cNvPr/@id` is
+    /// `max(cNvPr/@id)+1` of the slide; the default name is `"TextBox {id}"`
+    /// / `"Shape {id}"` (override with `name`).
+    ///
+    /// Content precedence: `runs` wins over `text`; `text` becomes one plain
+    /// run; neither yields one empty paragraph. `fill_color` → `<a:solidFill>`
+    /// in spPr after prstGeom and before `<a:ln>` (CT_ShapeProperties
+    /// sequence); `line_color` → `<a:ln w>` with an inner solidFill — `w`
+    /// defaults to 12700 (1pt) when `line_width_pt` is omitted, and
+    /// `line_width_pt` alone (without `line_color`) is a documented no-op.
+    PptxAddShape {
+        slide_id: String,
+        kind: String,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        preset: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        text: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        runs: Option<Vec<RichRun>>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        name: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        x_pt: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        y_pt: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        width_pt: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        height_pt: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        fill_color: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        line_color: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        line_width_pt: Option<f64>,
+    },
+    /// Delete a shape from a slide (PPTX, W5 part 2).
+    ///
+    /// `shape_id` resolves with the [`PatchOp::SetShapeProps`] semantics
+    /// (numeric → `cNvPr/@id` or name; name → `cNvPr/@name`; `id-…` → IR
+    /// element id). The node is removed from its spTree parent. When the
+    /// removed subtree contains `<p:pic>` blips (recursively — groups may
+    /// contain pictures), each blip's `r:embed` rel is queued for removal and
+    /// its media part cascades away when no remaining part references it.
+    /// Removing the LAST shape of a slide is allowed (a slide may legitimately
+    /// have zero shapes). Refusing to remove the spTree itself or
+    /// `nvGrpSpPr` (tree-corruption guard) → `OOX-E-063`.
+    PptxDeleteShape { slide_id: String, shape_id: String },
+    /// Add a table (`<p:graphicFrame>` + `<a:tbl>`) to a slide (PPTX, W5
+    /// part 2).
+    ///
+    /// `rows`/`cols` must each be ≥ 1 (refused otherwise). `data` is a
+    /// rows×cols grid: FEWER rows/cols than the table fill what exists; MORE
+    /// → `OOX-E-064`. Geometry defaults (EMU) when omitted: x=914400,
+    /// y=914400, total width=5486400 (6in) split evenly across the columns,
+    /// row height=370205 EMU each (the python-pptx default row height); a
+    /// given `width_pt`/`height_pt` replaces the total and is split evenly
+    /// across cols/rows (the remainder lands on the last gridCol/tr).
+    PptxAddTable {
+        slide_id: String,
+        rows: usize,
+        cols: usize,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        data: Option<Vec<Vec<String>>>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        x_pt: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        y_pt: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        width_pt: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        height_pt: Option<f64>,
+    },
+    /// Delete a table from a slide (PPTX, W5 part 2).
+    ///
+    /// `shape_id` None → the first `<p:graphicFrame>` containing an `<a:tbl>`
+    /// on the slide (refused with `OOX-E-042` when there is none); Some → the
+    /// resolved shape, which must contain an `<a:tbl>` (refused otherwise,
+    /// `OOX-E-066`). The graphicFrame node is removed from its spTree parent.
+    PptxDeleteTable {
+        slide_id: String,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        shape_id: Option<String>,
+    },
+    /// Add a row to a table on a slide (PPTX, W5 part 2).
+    ///
+    /// `shape_id` None → the first table on the slide; Some → the resolved
+    /// shape (must contain an `<a:tbl>`, `OOX-E-066`). `position` is the 0-based
+    /// insertion index in the row list (insert-BEFORE semantics): the cloned
+    /// source is the row currently at `position`; `None` or an out-of-range
+    /// value appends at the end cloning the LAST row. Each cloned `<a:tc>`
+    /// keeps its `tcPr` but its txBody resets to one empty paragraph (style
+    /// parity, no stale text); `data` then fills the new row's cell texts —
+    /// more values than columns → `OOX-E-067`. Grid widths are untouched.
+    PptxAddTableRow {
+        slide_id: String,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        shape_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        position: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        data: Option<Vec<String>>,
+    },
+    /// Add a column to a table on a slide (PPTX, W5 part 2).
+    ///
+    /// `shape_id` resolution mirrors [`PatchOp::PptxAddTableRow`]. Inserts an
+    /// `<a:gridCol w>` at `position` (`None` → append at the end; out of
+    /// range → refused, `OOX-E-068`) and adds a matching `<a:tc>` — a clone of
+    /// an existing tc in that row (txBody reset empty) — at the same index in
+    /// EVERY `<a:tr>`, so the gridCol count equals the tc count in every row.
+    /// `width_pt` defaults to 96pt (1219200 EMU ≈ 1.33in).
+    PptxAddTableCol {
+        slide_id: String,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        shape_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        position: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        width_pt: Option<f64>,
+    },
+    /// Set properties on a table cell (PPTX, W5 part 2).
+    ///
+    /// Operates on the `<a:tc>` at (row, col) — raw `a:tr`/`a:tc` indices, the
+    /// python-pptx `table.cell(r, c)` indexing; out of range → `OOX-E-042`.
+    /// `shape_id` None → the first table on the slide; Some → the resolved
+    /// shape (must contain an `<a:tbl>`, `OOX-E-066`). `fill_color` →
+    /// `<a:solidFill>` child of `<a:tcPr>` (after any `ln*` elements —
+    /// CT_TableCellProperties sequence); `valign` → the `anchor` attribute
+    /// ("top"/"center"/"bottom" or the OOXML aliases "t"/"ctr"/"b",
+    /// case-insensitive; unknown → `OOX-E-069`); `margin_*_pt` → the
+    /// `marT`/`marB`/`marL`/`marR` attributes in EMU. `bold`/`italic`/
+    /// `font_size_pt`/`color` apply to ALL existing `<a:r>` runs in the cell's
+    /// txBody paragraphs (merged into an existing rPr or created; sz is
+    /// hundredths-of-pt). A cell with zero runs: the formatting fields are a
+    /// documented no-op (fill/margins still apply) — never an error.
+    #[allow(clippy::too_many_arguments)]
+    PptxSetTableCellProps {
+        slide_id: String,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        shape_id: Option<String>,
+        row: usize,
+        col: usize,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        fill_color: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        bold: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        italic: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        font_size_pt: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        color: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        valign: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        margin_top_pt: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        margin_bottom_pt: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        margin_left_pt: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        margin_right_pt: Option<f64>,
+    },
+    /// Write rich-text runs into a shape's text body (PPTX, W5 part 2).
+    ///
+    /// `shape_id` resolves with the [`PatchOp::SetSlideText`] semantics. The
+    /// default (`replace` None/false) APPENDS the runs as `<a:r>` elements to
+    /// the LAST paragraph of the shape's txBody (one empty paragraph is
+    /// created when none exists). `replace: true` removes all existing
+    /// paragraphs and writes ONE paragraph containing the runs. Each run:
+    /// `<a:rPr lang="en-US">` carrying sz (hundredths-of-pt integer),
+    /// `b="1"`/`i="1"` (only when true), `u="sng"` (underline true), then
+    /// `<a:solidFill>` (color) BEFORE `<a:latin typeface>` (CT_TextCharacterProperties
+    /// sequence). An empty `runs` vector is refused with `OOX-E-070` (no-op
+    /// refusal).
+    PptxAddRunText {
+        slide_id: String,
+        shape_id: String,
+        runs: Vec<RichRun>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        replace: Option<bool>,
+    },
+    /// Set source-rectangle cropping on a picture (PPTX, W5 part 2).
+    ///
+    /// The target must be a `<p:pic>` whose `<p:blipFill>` carries an
+    /// `<a:blip>` (refused otherwise, `OOX-E-071`). Inserts or merges
+    /// `<a:srcRect l t r b>` as the blipFill child IMMEDIATELY AFTER
+    /// `<a:blip>` and BEFORE stretch/fillRect (CT_BlipFillProperties
+    /// sequence). Attribute values are DrawingML thousandths-of-percent:
+    /// `round(frac * 100000)` (python-pptx `crop_left = 0.1` ↔ `l="10000"`).
+    /// Only the provided crops are written (merged with an existing srcRect's
+    /// other attrs). A value < 0.0 or > 1.0 → `OOX-E-072` (never clamped
+    /// silently); no crop field provided → `OOX-E-073`.
+    PptxSetPictureCrop {
+        slide_id: String,
+        shape_id: String,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        crop_left: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        crop_right: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        crop_top: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        crop_bottom: Option<f64>,
+    },
+
+    // -----------------------------------------------------------------------
+    // W8 escape hatch — raw-XML surgery on any package part (OOXML-scoped).
+    // -----------------------------------------------------------------------
+    /// Raw-XML escape hatch (W8, "the lxml answer"): mutate the DOM of any
+    /// part of an OOXML package through a strict XPath subset.
+    ///
+    /// # Semantics (per [`XmlPatchAction`])
+    /// - `set_attr` — insert or replace each entry of `attrs` on EVERY matched
+    ///   element. `attrs` missing/empty → `OOX-E-078`. Attribute names are
+    ///   stored verbatim (the parser keeps the whole qualified name, e.g.
+    ///   `xml:space`, as the attribute name — no prefix split), and values are
+    ///   stored verbatim too: pass pre-escaped XML text for `& < > " '`
+    ///   (the DOM serializer writes values as-is, matching the house rule in
+    ///   `adapters_ooxml::xml`). An identity set_attr (writing an attribute's
+    ///   current value back) is byte-stable.
+    /// - `append_child` — parse the `xml` operand with the package DOM parser;
+    ///   it must yield EXACTLY ONE element root (parse failure or multiple
+    ///   roots → `OOX-E-078`). A clone of that root is appended as the LAST
+    ///   child of EVERY matched element. `xml` missing → `OOX-E-078`.
+    /// - `remove` — remove EVERY matched element from its parent. Removing the
+    ///   document ROOT element is refused (`OOX-E-078`, tree-corruption
+    ///   guard). Multiple matches under the same parent are removed in
+    ///   descending index order.
+    ///
+    /// # XPath subset
+    /// A strict, hand-rolled subset (there is NO xpath library in this
+    /// workspace). Supported: leading `/` or `//`, `*`, `prefix:local` and
+    /// bare `local` element steps, positional predicates `[N]` (1-based,
+    /// document order) and `[last()]`, attribute predicates `[@attr]`,
+    /// `[@attr='value']` / `[@attr="value"]` (exact equality, no escape
+    /// processing), conjoined (AND) predicates. ANY other syntax (functions
+    /// beyond `last()`, `..`, unions `|`, `!=`, `<`, `>`, `contains()`,
+    /// `text()`, axes, ...) is a parse error → `OOX-E-077`. Never silently
+    /// mis-evaluated. See the `adapters_ooxml::xml_patch` module docs for the
+    /// full grammar and the matching rules.
+    ///
+    /// # Fields
+    /// - `part` — target part URI (one leading `/` is stripped), e.g.
+    ///   `word/document.xml`. Missing from the package → `OOX-E-075`.
+    /// - `xpath` — the strict-subset path. Malformed/unsupported →
+    ///   `OOX-E-077`; zero matches → `OOX-E-076` (a silent no-op is refused,
+    ///   INV-2).
+    /// - `action` — the mutation kind.
+    /// - `xml` / `attrs` — action operands (see above).
+    ///
+    /// # Honesty notes
+    /// - Policy-gated (C10): when an edit policy is attached, the target part
+    ///   is evaluated against [`DeniedAction::MacroPartWrite`]; denial →
+    ///   `OOX-E-079`. With no policy the executor's default permissive policy
+    ///   applies.
+    /// - Edits are RAW: they are NOT revision-tracked. When the executor runs
+    ///   with `revisions: true`, the result carries an `OOX-W-400` warning
+    ///   (warnings never block acceptance).
+    /// - v1 limitation: a dirty part is re-serialized from the DOM, which
+    ///   normalizes attribute order (BTreeMap order) — the same pre-existing
+    ///   `xml.rs` behavior the W5 writers ride along with.
+    /// - Ops on the same part apply sequentially to the evolving DOM (the
+    ///   batch is all-or-nothing).
+    XmlPatch {
+        part: String,
+        xpath: String,
+        action: XmlPatchAction,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        xml: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        attrs: Option<std::collections::BTreeMap<String, String>>,
     },
 }
 
@@ -666,6 +1541,305 @@ pub fn apply_op(ir: &mut IRDocument, op: &PatchOp) -> Result<ApplyResult, Vec<Di
                 "xlsx_remove_table",
                 &["remove_table", sheet_name],
                 table_name,
+            ));
+        }
+        // W4 XLSX sheet/comment/formula ops — the writer handles the actual
+        // XML; IR marks them changed.
+        PatchOp::AddSheet { sheet_name, .. } => {
+            changed.push(ElementId::derive(
+                "xlsx_add_sheet",
+                &["add_sheet"],
+                sheet_name,
+            ));
+        }
+        PatchOp::DeleteSheet { sheet_name } => {
+            changed.push(ElementId::derive(
+                "xlsx_delete_sheet",
+                &["delete_sheet"],
+                sheet_name,
+            ));
+        }
+        PatchOp::RenameSheet {
+            sheet_name,
+            new_name,
+        } => {
+            changed.push(ElementId::derive(
+                "xlsx_rename_sheet",
+                &["rename_sheet", sheet_name],
+                new_name,
+            ));
+        }
+        PatchOp::ReorderSheet {
+            sheet_name,
+            position,
+        } => {
+            changed.push(ElementId::derive(
+                "xlsx_reorder_sheet",
+                &["reorder_sheet", sheet_name],
+                &position.to_string(),
+            ));
+        }
+        PatchOp::CopySheet {
+            sheet_name,
+            new_name,
+        } => {
+            changed.push(ElementId::derive(
+                "xlsx_copy_sheet",
+                &["copy_sheet", sheet_name],
+                new_name,
+            ));
+        }
+        PatchOp::SetWorkbookProtection { .. } => {
+            changed.push(ElementId::derive(
+                "xlsx_wb_protection",
+                &["workbook_protection"],
+                &"applied".to_string(),
+            ));
+        }
+        PatchOp::SetCellComment {
+            sheet_name,
+            cell_ref,
+            ..
+        } => {
+            changed.push(ElementId::derive(
+                "xlsx_cell_comment",
+                &["cell_comment", sheet_name, cell_ref],
+                &"applied".to_string(),
+            ));
+        }
+        PatchOp::WriteFormula { cell_ref, .. } => {
+            changed.push(ElementId::derive(
+                "xlsx_formula",
+                &["write_formula", cell_ref],
+                &"applied".to_string(),
+            ));
+        }
+        PatchOp::MergeCells { sheet_name, range } => {
+            changed.push(ElementId::derive(
+                "xlsx_merge_cells",
+                &["merge_cells", sheet_name],
+                range,
+            ));
+        }
+        PatchOp::UnmergeCells { sheet_name, range } => {
+            changed.push(ElementId::derive(
+                "xlsx_unmerge_cells",
+                &["unmerge_cells", sheet_name],
+                range,
+            ));
+        }
+        PatchOp::InsertRows {
+            sheet_name,
+            at,
+            count,
+        } => {
+            changed.push(ElementId::derive(
+                "xlsx_insert_rows",
+                &["insert_rows", sheet_name],
+                &format!("at:{}:count:{}", at, count),
+            ));
+        }
+        PatchOp::DeleteRows {
+            sheet_name,
+            at,
+            count,
+        } => {
+            changed.push(ElementId::derive(
+                "xlsx_delete_rows",
+                &["delete_rows", sheet_name],
+                &format!("at:{}:count:{}", at, count),
+            ));
+        }
+        PatchOp::InsertCols {
+            sheet_name,
+            at,
+            count,
+        } => {
+            changed.push(ElementId::derive(
+                "xlsx_insert_cols",
+                &["insert_cols", sheet_name],
+                &format!("at:{}:count:{}", at, count),
+            ));
+        }
+        PatchOp::DeleteCols {
+            sheet_name,
+            at,
+            count,
+        } => {
+            changed.push(ElementId::derive(
+                "xlsx_delete_cols",
+                &["delete_cols", sheet_name],
+                &format!("at:{}:count:{}", at, count),
+            ));
+        }
+        PatchOp::SortRange {
+            sheet_name,
+            range,
+            sort_col,
+            descending,
+        } => {
+            let key = format!(
+                "col:{}:desc:{}",
+                sort_col.unwrap_or(1),
+                descending.unwrap_or(false)
+            );
+            changed.push(ElementId::derive(
+                "xlsx_sort_range",
+                &["sort_range", sheet_name],
+                &format!("{}:{}", range, key),
+            ));
+        }
+        PatchOp::DocxAddParagraph { .. }
+        | PatchOp::DocxAddTable { .. }
+        | PatchOp::DocxSetTableCell { .. }
+        | PatchOp::DocxMergeCells { .. }
+        | PatchOp::DocxSplitCell { .. }
+        | PatchOp::DocxAddRow { .. }
+        | PatchOp::DocxAddCol { .. }
+        | PatchOp::DocxSetSectionProps { .. }
+        | PatchOp::DocxInsertBreak { .. }
+        | PatchOp::DocxSetHeaderFooter { .. }
+        | PatchOp::DocxAddNote { .. }
+        | PatchOp::DocxReplyComment { .. }
+        | PatchOp::DocxResolveComment { .. }
+        | PatchOp::DocxSetListProps { .. }
+        | PatchOp::DocxSetStyleExt { .. }
+        | PatchOp::DocxSetCellProps { .. } => {
+            changed.push(ElementId::derive(
+                "docx_direct",
+                &["docx_direct"],
+                &format!("{op:?}"),
+            ));
+        }
+        // PPTX slide-lifecycle ops (W5) — the package writer performs the
+        // actual surgery; IR marks them changed.
+        PatchOp::PptxAddSlide {
+            layout_ref,
+            position,
+            ..
+        } => {
+            changed.push(ElementId::derive(
+                "pptx_add_slide",
+                &["pptx_add_slide"],
+                &format!(
+                    "layout:{}:position:{}",
+                    layout_ref,
+                    position
+                        .map(|p| p.to_string())
+                        .unwrap_or_else(|| "end".to_string())
+                ),
+            ));
+        }
+        PatchOp::PptxDeleteSlide { slide_id } => {
+            changed.push(ElementId::derive(
+                "pptx_delete_slide",
+                &["pptx_delete_slide"],
+                slide_id,
+            ));
+        }
+        PatchOp::PptxDuplicateSlide { slide_id } => {
+            changed.push(ElementId::derive(
+                "pptx_duplicate_slide",
+                &["pptx_duplicate_slide"],
+                slide_id,
+            ));
+        }
+        PatchOp::PptxMoveSlide { slide_id, position } => {
+            changed.push(ElementId::derive(
+                "pptx_move_slide",
+                &["pptx_move_slide", slide_id],
+                &position.to_string(),
+            ));
+        }
+        // PPTX shape/table/text ops (W5 part 2) — the package writer performs
+        // the slide-DOM surgery; IR marks them changed.
+        PatchOp::PptxAddShape { slide_id, kind, .. } => {
+            changed.push(ElementId::derive(
+                "pptx_add_shape",
+                &["pptx_add_shape", kind],
+                slide_id,
+            ));
+        }
+        PatchOp::PptxDeleteShape { slide_id, shape_id } => {
+            changed.push(ElementId::derive(
+                "pptx_delete_shape",
+                &["pptx_delete_shape", slide_id],
+                shape_id,
+            ));
+        }
+        PatchOp::PptxAddTable {
+            slide_id,
+            rows,
+            cols,
+            ..
+        } => {
+            changed.push(ElementId::derive(
+                "pptx_add_table",
+                &["pptx_add_table"],
+                &format!("{}:{}:{}", slide_id, rows, cols),
+            ));
+        }
+        PatchOp::PptxDeleteTable { slide_id, .. } => {
+            changed.push(ElementId::derive(
+                "pptx_delete_table",
+                &["pptx_delete_table"],
+                slide_id,
+            ));
+        }
+        PatchOp::PptxAddTableRow { slide_id, .. } => {
+            changed.push(ElementId::derive(
+                "pptx_add_table_row",
+                &["pptx_add_table_row"],
+                slide_id,
+            ));
+        }
+        PatchOp::PptxAddTableCol { slide_id, .. } => {
+            changed.push(ElementId::derive(
+                "pptx_add_table_col",
+                &["pptx_add_table_col"],
+                slide_id,
+            ));
+        }
+        PatchOp::PptxSetTableCellProps {
+            slide_id, row, col, ..
+        } => {
+            changed.push(ElementId::derive(
+                "pptx_set_table_cell_props",
+                &["pptx_set_table_cell_props"],
+                &format!("{}:{}:{}", slide_id, row, col),
+            ));
+        }
+        PatchOp::PptxAddRunText {
+            slide_id, shape_id, ..
+        } => {
+            changed.push(ElementId::derive(
+                "pptx_add_run_text",
+                &["pptx_add_run_text", slide_id],
+                shape_id,
+            ));
+        }
+        PatchOp::PptxSetPictureCrop {
+            slide_id, shape_id, ..
+        } => {
+            changed.push(ElementId::derive(
+                "pptx_set_picture_crop",
+                &["pptx_set_picture_crop", slide_id],
+                shape_id,
+            ));
+        }
+        // W8 escape hatch — the OOXML executor's package pre-pass performs the
+        // actual DOM surgery; IR marks the op changed (part-level marker, like
+        // the MergeCells family above).
+        PatchOp::XmlPatch {
+            part,
+            xpath,
+            action,
+            ..
+        } => {
+            changed.push(ElementId::derive(
+                "xml_patch",
+                &[part.as_str(), action.as_str()],
+                xpath,
             ));
         }
     }
@@ -1451,6 +2625,19 @@ mod tests {
             cf_type: "cellIs".to_string(),
             formula: Some("100".to_string()),
             priority: Some(1),
+            rank: None,
+            bottom: None,
+            operator: None,
+            text: None,
+            color: None,
+            min_type: None,
+            min_value: None,
+            mid_type: None,
+            mid_value: None,
+            max_type: None,
+            max_value: None,
+            icon_set: None,
+            reverse: None,
         };
         let json = op_to_json(&op).expect("serialize");
         let back: PatchOp = op_from_json(json.as_bytes()).expect("deserialize");
@@ -1460,6 +2647,19 @@ mod tests {
             cf_type: bct,
             formula: bformula,
             priority: bp,
+            rank: brank,
+            bottom: bbottom,
+            operator: bop,
+            text: btext,
+            color: bcolor,
+            min_type: bmin_t,
+            min_value: bmin_v,
+            mid_type: bmid_t,
+            mid_value: bmid_v,
+            max_type: bmax_t,
+            max_value: bmax_v,
+            icon_set: bicons,
+            reverse: brev,
         } = back
         {
             assert_eq!(bsn, "Sheet1");
@@ -1467,6 +2667,69 @@ mod tests {
             assert_eq!(bct, "cellIs");
             assert_eq!(bformula, Some("100".to_string()));
             assert_eq!(bp, Some(1));
+            assert_eq!(brank, None);
+            assert_eq!(bbottom, None);
+            assert_eq!(bop, None);
+            assert_eq!(btext, None);
+            assert_eq!(bcolor, None);
+            assert_eq!(bmin_t, None);
+            assert_eq!(bmin_v, None);
+            assert_eq!(bmid_t, None);
+            assert_eq!(bmid_v, None);
+            assert_eq!(bmax_t, None);
+            assert_eq!(bmax_v, None);
+            assert_eq!(bicons, None);
+            assert_eq!(brev, None);
+        } else {
+            panic!("expected SetConditionalFormat");
+        }
+    }
+
+    #[test]
+    fn old_shape_set_conditional_format_deserializes() {
+        // W4 additive-schema rule: pre-W4 JSON (no extended fields) must still
+        // deserialize, with every new field defaulting to None.
+        let json = r#"{"op":"set_conditional_format","sheet_name":"Data","sqref":"A1","cf_type":"cellIs","formula":"100"}"#;
+        let op: PatchOp = serde_json::from_str(json).expect("old-shape JSON must deserialize");
+        if let PatchOp::SetConditionalFormat {
+            sheet_name,
+            sqref,
+            cf_type,
+            formula,
+            priority,
+            rank,
+            bottom,
+            operator,
+            text,
+            color,
+            min_type,
+            min_value,
+            mid_type,
+            mid_value,
+            max_type,
+            max_value,
+            icon_set,
+            reverse,
+        } = op
+        {
+            assert_eq!(sheet_name, "Data");
+            assert_eq!(sqref, "A1");
+            assert_eq!(cf_type, "cellIs");
+            assert_eq!(formula, Some("100".to_string()));
+            assert_eq!(priority, None);
+            assert_eq!(rank, None);
+            assert_eq!(bottom, None);
+            assert_eq!(operator, None);
+            assert_eq!(text, None);
+            assert_eq!(color, None);
+            assert_eq!(min_type, None);
+            assert_eq!(min_value, None);
+            assert_eq!(mid_type, None);
+            assert_eq!(mid_value, None);
+            assert_eq!(max_type, None);
+            assert_eq!(max_value, None);
+            assert_eq!(icon_set, None);
+            assert_eq!(reverse, None);
         } else {
             panic!("expected SetConditionalFormat");
         }
@@ -1588,6 +2851,13 @@ mod tests {
             formula2: None,
             operator: None,
             allow_blank: Some(true),
+            prompt: None,
+            prompt_title: None,
+            error: None,
+            error_title: None,
+            show_input_message: None,
+            show_error_message: None,
+            error_style: None,
         };
         let json = op_to_json(&op).expect("serialize");
         let back: PatchOp = op_from_json(json.as_bytes()).expect("deserialize");
@@ -1598,6 +2868,13 @@ mod tests {
             formula2: bf2,
             operator: bo,
             allow_blank: bab,
+            prompt: bprompt,
+            prompt_title: bpt,
+            error: berr,
+            error_title: bet,
+            show_input_message: bsim,
+            show_error_message: bsem,
+            error_style: bes,
         } = back
         {
             assert_eq!(bcr, "A1");
@@ -1606,6 +2883,53 @@ mod tests {
             assert_eq!(bf2, None);
             assert_eq!(bo, None);
             assert_eq!(bab, Some(true));
+            assert_eq!(bprompt, None);
+            assert_eq!(bpt, None);
+            assert_eq!(berr, None);
+            assert_eq!(bet, None);
+            assert_eq!(bsim, None);
+            assert_eq!(bsem, None);
+            assert_eq!(bes, None);
+        } else {
+            panic!("expected SetDataValidation");
+        }
+    }
+
+    #[test]
+    fn old_shape_set_data_validation_deserializes() {
+        // W4 additive-schema rule: pre-W4 JSON (no prompt/error fields) must
+        // still deserialize, with every new field defaulting to None.
+        let json = r#"{"op":"set_data_validation","cell_ref":"B2","validation_type":"whole"}"#;
+        let op: PatchOp = serde_json::from_str(json).expect("old-shape JSON must deserialize");
+        if let PatchOp::SetDataValidation {
+            cell_ref,
+            validation_type,
+            formula1,
+            formula2,
+            operator,
+            allow_blank,
+            prompt,
+            prompt_title,
+            error,
+            error_title,
+            show_input_message,
+            show_error_message,
+            error_style,
+        } = op
+        {
+            assert_eq!(cell_ref, "B2");
+            assert_eq!(validation_type, "whole");
+            assert_eq!(formula1, None);
+            assert_eq!(formula2, None);
+            assert_eq!(operator, None);
+            assert_eq!(allow_blank, None);
+            assert_eq!(prompt, None);
+            assert_eq!(prompt_title, None);
+            assert_eq!(error, None);
+            assert_eq!(error_title, None);
+            assert_eq!(show_input_message, None);
+            assert_eq!(show_error_message, None);
+            assert_eq!(error_style, None);
         } else {
             panic!("expected SetDataValidation");
         }
@@ -1658,6 +2982,151 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
+    // W4 XLSX sheet/comment/formula op roundtrip tests
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn json_roundtrip_add_sheet() {
+        let op = PatchOp::AddSheet {
+            sheet_name: "Sheet2".to_string(),
+            position: Some(1),
+        };
+        let json = op_to_json(&op).expect("serialize");
+        let back: PatchOp = op_from_json(json.as_bytes()).expect("deserialize");
+        assert_eq!(op, back);
+    }
+
+    #[test]
+    fn json_roundtrip_add_sheet_no_position() {
+        let op = PatchOp::AddSheet {
+            sheet_name: "Sheet2".to_string(),
+            position: None,
+        };
+        let json = op_to_json(&op).expect("serialize");
+        // position is skipped when None (additive-schema rule)
+        assert!(
+            !json.contains("position"),
+            "None position must be skipped: {}",
+            json
+        );
+        let back: PatchOp = op_from_json(json.as_bytes()).expect("deserialize");
+        assert_eq!(op, back);
+    }
+
+    #[test]
+    fn json_roundtrip_delete_sheet() {
+        let op = PatchOp::DeleteSheet {
+            sheet_name: "Data".to_string(),
+        };
+        let json = op_to_json(&op).expect("serialize");
+        assert_eq!(json, r#"{"op":"delete_sheet","sheet_name":"Data"}"#);
+        let back: PatchOp = op_from_json(json.as_bytes()).expect("deserialize");
+        assert_eq!(op, back);
+    }
+
+    #[test]
+    fn json_roundtrip_rename_sheet() {
+        let op = PatchOp::RenameSheet {
+            sheet_name: "Data".to_string(),
+            new_name: "Proof".to_string(),
+        };
+        let json = op_to_json(&op).expect("serialize");
+        let back: PatchOp = op_from_json(json.as_bytes()).expect("deserialize");
+        if let PatchOp::RenameSheet {
+            sheet_name,
+            new_name,
+        } = back
+        {
+            assert_eq!(sheet_name, "Data");
+            assert_eq!(new_name, "Proof");
+        } else {
+            panic!("expected RenameSheet");
+        }
+    }
+
+    #[test]
+    fn json_roundtrip_reorder_sheet() {
+        let op = PatchOp::ReorderSheet {
+            sheet_name: "Sheet2".to_string(),
+            position: 0,
+        };
+        let json = op_to_json(&op).expect("serialize");
+        let back: PatchOp = op_from_json(json.as_bytes()).expect("deserialize");
+        assert_eq!(op, back);
+    }
+
+    #[test]
+    fn json_roundtrip_copy_sheet() {
+        let op = PatchOp::CopySheet {
+            sheet_name: "Data".to_string(),
+            new_name: "Data copy".to_string(),
+        };
+        let json = op_to_json(&op).expect("serialize");
+        let back: PatchOp = op_from_json(json.as_bytes()).expect("deserialize");
+        if let PatchOp::CopySheet {
+            sheet_name,
+            new_name,
+        } = back
+        {
+            assert_eq!(sheet_name, "Data");
+            assert_eq!(new_name, "Data copy");
+        } else {
+            panic!("expected CopySheet");
+        }
+    }
+
+    #[test]
+    fn json_roundtrip_set_workbook_protection() {
+        let op = PatchOp::SetWorkbookProtection {
+            password: Some("secret".to_string()),
+            protect_structure: Some(true),
+            protect_windows: None,
+        };
+        let json = op_to_json(&op).expect("serialize");
+        let back: PatchOp = op_from_json(json.as_bytes()).expect("deserialize");
+        if let PatchOp::SetWorkbookProtection {
+            password,
+            protect_structure,
+            protect_windows,
+        } = back
+        {
+            assert_eq!(password, Some("secret".to_string()));
+            assert_eq!(protect_structure, Some(true));
+            assert_eq!(protect_windows, None);
+        } else {
+            panic!("expected SetWorkbookProtection");
+        }
+    }
+
+    #[test]
+    fn json_roundtrip_set_cell_comment() {
+        let op = PatchOp::SetCellComment {
+            sheet_name: "Data".to_string(),
+            cell_ref: "A1".to_string(),
+            text: "check this".to_string(),
+            author: Some("orei".to_string()),
+        };
+        let json = op_to_json(&op).expect("serialize");
+        let back: PatchOp = op_from_json(json.as_bytes()).expect("deserialize");
+        assert_eq!(op, back);
+    }
+
+    #[test]
+    fn json_roundtrip_write_formula() {
+        let op = PatchOp::WriteFormula {
+            cell_ref: "C1".to_string(),
+            formula: "=SUM(A1:A2)".to_string(),
+        };
+        let json = op_to_json(&op).expect("serialize");
+        assert_eq!(
+            json,
+            r#"{"op":"write_formula","cell_ref":"C1","formula":"=SUM(A1:A2)"}"#
+        );
+        let back: PatchOp = op_from_json(json.as_bytes()).expect("deserialize");
+        assert_eq!(op, back);
+    }
+
+    // ------------------------------------------------------------------
     // Apply-on-IR tests
     // ------------------------------------------------------------------
 
@@ -1702,6 +3171,31 @@ mod tests {
         let result = apply_op(&mut ir, &op).expect("apply");
         assert_eq!(result.changed_element_ids.len(), 1);
         assert!(ir.root.children.is_empty());
+    }
+
+    #[test]
+    fn apply_xml_patch_marks_part_level_change() {
+        let mut ir = make_sample_doc();
+        let op = PatchOp::XmlPatch {
+            part: "word/document.xml".to_string(),
+            xpath: "//w:body".to_string(),
+            action: XmlPatchAction::SetAttr,
+            xml: None,
+            attrs: Some(std::collections::BTreeMap::from([(
+                "w:guard".to_string(),
+                "1".to_string(),
+            )])),
+        };
+        let result = apply_op(&mut ir, &op).expect("apply");
+        // The IR marks the op with the SAME derived id the OOXML executor's
+        // pre-pass reports (part-level marker; the actual DOM surgery lives
+        // in adapters_ooxml::xml_patch).
+        assert_eq!(result.changed_element_ids.len(), 1);
+        let xpath = "//w:body".to_string();
+        let expected = ElementId::derive("xml_patch", &["word/document.xml", "set_attr"], &xpath);
+        assert_eq!(result.changed_element_ids[0], expected);
+        // The IR tree itself is untouched by the escape hatch.
+        assert_eq!(ir.root.children.len(), 1);
     }
 
     #[test]

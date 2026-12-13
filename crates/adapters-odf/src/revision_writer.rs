@@ -370,6 +370,19 @@ impl RevisionWriter {
                 | PatchOp::SetSlideText { .. }
                 | PatchOp::SetTableCellText { .. }
                 | PatchOp::SetSlideNotes { .. }
+                | PatchOp::PptxAddSlide { .. }
+                | PatchOp::PptxDeleteSlide { .. }
+                | PatchOp::PptxDuplicateSlide { .. }
+                | PatchOp::PptxMoveSlide { .. }
+                | PatchOp::PptxAddShape { .. }
+                | PatchOp::PptxDeleteShape { .. }
+                | PatchOp::PptxAddTable { .. }
+                | PatchOp::PptxDeleteTable { .. }
+                | PatchOp::PptxAddTableRow { .. }
+                | PatchOp::PptxAddTableCol { .. }
+                | PatchOp::PptxSetTableCellProps { .. }
+                | PatchOp::PptxAddRunText { .. }
+                | PatchOp::PptxSetPictureCrop { .. }
                 | PatchOp::SetStyle { .. }
                 | PatchOp::AssignStyle { .. }
                 | PatchOp::AddHyperlink { .. }
@@ -383,8 +396,43 @@ impl RevisionWriter {
                 | PatchOp::SetCellHyperlink { .. }
                 | PatchOp::SetDefinedName { .. }
                 | PatchOp::SetDataValidation { .. }
+                | PatchOp::DocxAddParagraph { .. }
+                | PatchOp::DocxAddTable { .. }
+                | PatchOp::DocxSetTableCell { .. }
+                | PatchOp::DocxMergeCells { .. }
+                | PatchOp::DocxSplitCell { .. }
+                | PatchOp::DocxAddRow { .. }
+                | PatchOp::DocxAddCol { .. }
+                | PatchOp::DocxSetSectionProps { .. }
+                | PatchOp::DocxInsertBreak { .. }
+                | PatchOp::DocxSetHeaderFooter { .. }
+                | PatchOp::DocxAddNote { .. }
+                | PatchOp::DocxReplyComment { .. }
+                | PatchOp::DocxResolveComment { .. }
+                | PatchOp::DocxSetListProps { .. }
+                | PatchOp::DocxSetStyleExt { .. }
+                | PatchOp::DocxSetCellProps { .. }
                 | PatchOp::AddTable { .. }
-                | PatchOp::RemoveTable { .. } => {
+                | PatchOp::RemoveTable { .. }
+                | PatchOp::AddSheet { .. }
+                | PatchOp::DeleteSheet { .. }
+                | PatchOp::RenameSheet { .. }
+                | PatchOp::ReorderSheet { .. }
+                | PatchOp::CopySheet { .. }
+                | PatchOp::SetWorkbookProtection { .. }
+                | PatchOp::SetCellComment { .. }
+                | PatchOp::WriteFormula { .. }
+                | PatchOp::MergeCells { .. }
+                | PatchOp::UnmergeCells { .. }
+                | PatchOp::InsertRows { .. }
+                | PatchOp::DeleteRows { .. }
+                | PatchOp::InsertCols { .. }
+                | PatchOp::DeleteCols { .. }
+                | PatchOp::SortRange { .. }
+                // W8 escape hatch — the ODF executor refuses it (ODF-E-020,
+                // plan_op catch-all) before revision writing; this arm keeps
+                // the match exhaustive for the non-revision conversion path.
+                | PatchOp::XmlPatch { .. } => {
                     // Not applicable for ODF text revision writing.
                 }
             }

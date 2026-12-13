@@ -6,11 +6,18 @@
 //! - Layer 2: Perform content stream surgery to actually remove text
 //!
 //! The core flow:
-//! 1. Parse content streams for the affected page(s)
-//! 2. Find text operators (Tj, TJ, ', ") whose bounding boxes intersect the redaction rect
+//! 1. Resolve the target page through the page tree ([`page_content_streams`])
+//! 2. Parse content streams and find text operators (Tj, TJ, ', ") whose
+//!    bounding boxes intersect the redaction rect
 //! 3. Remove those operators from the raw stream bytes
-//! 4. Return the modified stream bytes via the incremental writer's Replace mutation
-//! 5. Mark the original content object as free in the xref table
+//! 4. Hand the modified bytes to the incremental writer as a Replace mutation
+//!    on the original content object
+//!
+//! Honest-rejection contract (INV-2): callers distinguish "no surgery needed"
+//! from "surgery impossible" via the removal count returned by
+//! [`redact_stream_with_report`] and the stream list from
+//! [`page_content_streams`]; refusals surface as PDF-E-007/PDF-E-008 and
+//! partial results as PDF-W-006 at the annot_write layer.
 
 use crate::parser::PdfObject;
 
@@ -37,106 +44,58 @@ impl RedactionOp {
 }
 
 // ---------------------------------------------------------------------------
-// Public API: apply redaction to a parsed PDF document
+// Page / content-stream resolution
 // ---------------------------------------------------------------------------
 
-/// Result of applying redaction to a content stream.
-pub struct RedactionResult {
-    /// The object number of the original content stream (to be freed).
-    pub original_obj_num: (u32, u32),
-    /// The modified content stream bytes.
-    pub new_stream_data: Vec<u8>,
-}
-
-/// Apply redaction operations to a PDF document.
+/// Resolve the content stream object numbers for a 1-indexed page.
 ///
-/// Finds content streams for the specified pages, runs content stream surgery,
-/// and returns the modifications needed.
+/// Pages are located through the parsed page tree (`PdfDocumentData.pages`,
+/// document order), not by scanning object numbers. `/Contents` may be a
+/// single reference or an array of references; array members are resolved one
+/// reference level deep and only those that resolve to a `PdfObject::Stream`
+/// are returned (in stream order, deduplicated).
 ///
-/// Returns a list of `(original_obj_num, new_stream_data)` pairs.
-pub fn apply_redactions(
-    doc: &crate::parser::PdfDocumentData,
-    ops: &[RedactionOp],
-) -> Result<Vec<(u32, Vec<u8>)>, Vec<gp_core::diagnostics::Diagnostic>> {
-    let mut results: Vec<(u32, Vec<u8>)> = Vec::new();
+/// Returns an empty vector when the page is absent from the tree, when the
+/// page dict is missing, or when `/Contents` resolves to nothing — callers
+/// must not treat that as "nothing to redact" without checking whether the
+/// page itself exists (PDF-W-006 territory).
+pub fn page_content_streams(doc: &crate::parser::PdfDocumentData, page: usize) -> Vec<u32> {
+    let pdf_page = match doc.pages.iter().find(|p| p.number == page) {
+        Some(p) => p,
+        None => return Vec::new(),
+    };
+    let page_obj = match doc.objects.get(&pdf_page.obj_num) {
+        Some(o) => o,
+        None => return Vec::new(),
+    };
+    let dict = match page_obj.as_stream_dict().or_else(|| page_obj.as_dict()) {
+        Some(d) => d,
+        None => return Vec::new(),
+    };
+    let contents = match dict.get("Contents") {
+        Some(c) => c,
+        None => return Vec::new(),
+    };
 
-    // Build a set of (page_num, content_objnum) from the document
-    let page_contents = find_page_contents(doc);
-
-    for op in ops {
-        // Find the page number in our mapping (page_contents uses 1-indexed page numbers)
-        if let Some(content_objnum) = page_contents.get(&op.page) {
-            // Get the current content stream data
-            if let Some(PdfObject::Stream { data, .. }) = doc.objects.get(content_objnum) {
-                if let Some(new_data) = redact_stream(data, op) {
-                    results.push((*content_objnum, new_data));
-                }
-            } else if let Some(PdfObject::Reference {
-                object_number,
-                generation: _,
-            }) = doc.objects.get(content_objnum)
-            {
-                // Single reference to a stream
-                if let Some(PdfObject::Stream { data, .. }) = doc.objects.get(object_number) {
-                    if let Some(new_data) = redact_stream(data, op) {
-                        results.push((*object_number, new_data));
-                    }
-                }
+    let mut result: Vec<u32> = Vec::new();
+    let push_ref = |obj_num: u32, doc: &crate::parser::PdfDocumentData, result: &mut Vec<u32>| {
+        if let Some(PdfObject::Stream { .. }) = doc.objects.get(&obj_num) {
+            if !result.contains(&obj_num) {
+                result.push(obj_num);
             }
         }
-    }
-
-    Ok(results)
-}
-
-/// Find page number -> content stream object number mapping.
-/// Pages are identified by scanning objects with MediaBox + Type/Page.
-/// Returns a map from 1-indexed page numbers to content stream object numbers.
-fn find_page_contents(
-    doc: &crate::parser::PdfDocumentData,
-) -> std::collections::HashMap<usize, u32> {
-    let mut page_contents: Vec<(usize, u32)> = Vec::new();
-    let mut page_count = 0;
-
-    // Scan all objects for page dicts
-    for (objnum, obj) in &doc.objects {
-        if let Some(dict) = obj.as_stream_dict().or_else(|| obj.as_dict()) {
-            eprintln!("  obj {}: dict with {} keys", objnum, dict.len());
-            for key in dict.keys() {
-                eprintln!("    key: {}", key);
-            }
-        }
-    }
-    for obj in doc.objects.values() {
-        if let Some(dict) = obj.as_stream_dict().or_else(|| obj.as_dict()) {
-            if dict.contains_key("MediaBox") {
-                if let Some(PdfObject::Name(name)) = dict.get("Type") {
-                    if name == "Page" {
-                        page_count += 1;
-                        // Get /Contents reference
-                        if let Some(contents) = dict.get("Contents") {
-                            let content_num = match contents {
-                                PdfObject::Reference { object_number, .. } => *object_number,
-                                _ => continue,
-                            };
-                            // Assign page number based on order
-                            page_contents.push((page_count, content_num));
-                        }
-                    }
+    };
+    match contents {
+        PdfObject::Reference { object_number, .. } => push_ref(*object_number, doc, &mut result),
+        PdfObject::Array(arr) => {
+            for item in arr {
+                if let PdfObject::Reference { object_number, .. } = item {
+                    push_ref(*object_number, doc, &mut result);
                 }
             }
         }
+        _ => {}
     }
-
-    // Sort by object number to get consistent page numbering
-    page_contents.sort_by_key(|(pn, _)| *pn);
-
-    // Map page numbers (1-indexed) to content stream object numbers
-    let mut result = std::collections::HashMap::new();
-    for (page_num, content_objnum) in page_contents {
-        result.insert(page_num, content_objnum);
-    }
-
     result
 }
 
@@ -148,19 +107,18 @@ fn find_page_contents(
 ///
 /// Returns the modified stream bytes, or `None` if no text was removed.
 pub fn redact_stream(stream_data: &[u8], op: &RedactionOp) -> Option<Vec<u8>> {
-    strip_text_intersecting(stream_data, &op.rect)
+    strip_text_intersecting(stream_data, &op.rect).0
 }
 
-/// Redact text from a content stream — convenience wrapper that takes a RedactionOp.
-/// This is the public API used by annot_write.rs.
-pub fn redact_stream_data(
-    stream_data: &[u8],
-    op: &RedactionOp,
-) -> Result<Vec<u8>, Vec<gp_core::diagnostics::Diagnostic>> {
-    match redact_stream(stream_data, op) {
-        Some(data) => Ok(data),
-        None => Ok(stream_data.to_vec()),
-    }
+/// Redact text from a content stream, reporting how many text-showing
+/// operators were removed.
+///
+/// `(None, 0)` means "stream unchanged, nothing intersected". `removed`
+/// counts Tj/TJ/'/" operators actually stripped; callers treat `removed == 0`
+/// as a no-op rect (PDF-W-006) even when incidental byte normalisation
+/// (e.g. dropped high-byte append markers) made the output differ.
+pub fn redact_stream_with_report(stream_data: &[u8], op: &RedactionOp) -> (Option<Vec<u8>>, usize) {
+    strip_text_intersecting(stream_data, &op.rect)
 }
 
 /// Check if a bounding box intersects the redaction rectangle.
@@ -403,12 +361,16 @@ fn find_string_end_at_pos(data: &[u8], mut pos: usize) -> usize {
 /// walks through the token stream, tracks text position (Td, T*, Tm),
 /// and removes text-showing operators (Tj, TJ, ', ") that intersect the rect.
 /// All other operators are preserved as-is.
-fn strip_text_intersecting(data: &[u8], rect: &[f64; 4]) -> Option<Vec<u8>> {
+///
+/// Returns the modified bytes (`None` when unchanged) and the number of
+/// text-showing operators removed.
+fn strip_text_intersecting(data: &[u8], rect: &[f64; 4]) -> (Option<Vec<u8>>, usize) {
     let mut out = Vec::with_capacity(data.len());
     let mut pos = 0;
     let mut tm_x: f64 = 0.0;
     let mut tm_y: f64 = 0.0;
     let mut font_size: f64 = 12.0;
+    let mut removed = 0usize;
 
     let rx1 = rect[0].min(rect[2]);
     let rx2 = rect[2].max(rect[0]);
@@ -698,6 +660,7 @@ fn strip_text_intersecting(data: &[u8], rect: &[f64; 4]) -> Option<Vec<u8>> {
                         // Remove the string and Tj
                         out.truncate(str_start);
                         out.extend_from_slice(b" ");
+                        removed += 1;
                         pos += 2;
                         continue;
                     }
@@ -731,6 +694,7 @@ fn strip_text_intersecting(data: &[u8], rect: &[f64; 4]) -> Option<Vec<u8>> {
                     // Remove the array and TJ
                     out.truncate(arr_start);
                     out.extend_from_slice(b" ");
+                    removed += 1;
                     pos += 2;
                     continue;
                 }
@@ -750,6 +714,7 @@ fn strip_text_intersecting(data: &[u8], rect: &[f64; 4]) -> Option<Vec<u8>> {
                     if intersects_rect(&bbox, rx1, ry1, rx2, ry2) {
                         out.truncate(str_start);
                         out.extend_from_slice(b" ");
+                        removed += 1;
                         tm_y -= font_size * 1.2;
                         pos += 1;
                         continue;
@@ -775,6 +740,7 @@ fn strip_text_intersecting(data: &[u8], rect: &[f64; 4]) -> Option<Vec<u8>> {
                             out.pop();
                         }
                         out.extend_from_slice(b" ");
+                        removed += 1;
                         tm_y -= font_size * 1.2;
                         pos += 1;
                         continue;
@@ -805,11 +771,11 @@ fn strip_text_intersecting(data: &[u8], rect: &[f64; 4]) -> Option<Vec<u8>> {
         }
     }
 
-    let changed = out.len() != data.len() || out != data;
+    let changed = out != data;
     if changed {
-        Some(out)
+        (Some(out), removed)
     } else {
-        None
+        (None, removed)
     }
 }
 

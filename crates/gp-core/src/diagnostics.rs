@@ -548,6 +548,96 @@ impl DiagnosticRegistry {
             },
         );
 
+        // PDF redaction codes (ADR-0013)
+        entries.insert(
+            "PDF-E-007",
+            CodeEntry {
+                code: "PDF-E-007",
+                severity: Severity::Error,
+                category: "redaction",
+                description: "Redaction refused — document has digital signatures",
+            },
+        );
+        entries.insert(
+            "PDF-E-008",
+            CodeEntry {
+                code: "PDF-E-008",
+                severity: Severity::Error,
+                category: "redaction",
+                description: "Redaction failed — encrypted PDF",
+            },
+        );
+        entries.insert(
+            "PDF-W-006",
+            CodeEntry {
+                code: "PDF-W-006",
+                severity: Severity::Warning,
+                category: "redaction",
+                description: "Redaction annotation added but content stream surgery failed (partial redaction)",
+            },
+        );
+        entries.insert(
+            "PDF-W-007",
+            CodeEntry {
+                code: "PDF-W-007",
+                severity: Severity::Warning,
+                category: "redaction",
+                description: "Redaction content stream surgery succeeded but annotation write-back failed (no visual stamp)",
+            },
+        );
+
+        // W7 PDF form-fill codes.  NOTE: PDF-E-009/E-010 were considered and
+        // rejected — they are already registered (and emitted by qpdf.rs /
+        // lint) as qpdf-check error/fatal codes, so the form-fill refusals
+        // take the next free slots instead of overloading them.
+        entries.insert(
+            "PDF-E-011",
+            CodeEntry {
+                code: "PDF-E-011",
+                severity: Severity::Error,
+                category: "form",
+                description: "Form fill refused — encrypted PDF",
+            },
+        );
+        entries.insert(
+            "PDF-E-013",
+            CodeEntry {
+                code: "PDF-E-013",
+                severity: Severity::Error,
+                category: "form",
+                description: "Form fill refused — field cannot be filled (signature, readonly without override, or unsupported field type)",
+            },
+        );
+        entries.insert(
+            "PDF-W-008",
+            CodeEntry {
+                code: "PDF-W-008",
+                severity: Severity::Warning,
+                category: "form",
+                description:
+                    "Field appearance stream not regenerated — viewers must re-render from /V",
+            },
+        );
+        entries.insert(
+            "PDF-W-009",
+            CodeEntry {
+                code: "PDF-W-009",
+                severity: Severity::Warning,
+                category: "form",
+                description: "Field filled despite readonly flag — explicit --force override",
+            },
+        );
+        entries.insert(
+            "PDF-W-010",
+            CodeEntry {
+                code: "PDF-W-010",
+                severity: Severity::Warning,
+                category: "form",
+                description:
+                    "Field dict embedded inline in /Fields — surfaced without an object number; form fill cannot address it",
+            },
+        );
+
         // GP-A (PDF annotation) codes
         entries.insert(
             "GP-A-001",
@@ -946,6 +1036,26 @@ impl DiagnosticRegistry {
                 description: "Script exceeded wall-clock limit: {}ms (max: {}ms)",
             },
         );
+        // W8: script document-API codes.
+        entries.insert(
+            "RHI-E-007",
+            CodeEntry {
+                code: "RHI-E-007",
+                severity: Severity::Error,
+                category: "execution",
+                description: "Script operation requires an attached document (--doc) or an incompatible document format: {}",
+            },
+        );
+        entries.insert(
+            "RHI-E-008",
+            CodeEntry {
+                code: "RHI-E-008",
+                severity: Severity::Error,
+                category: "execution",
+                description:
+                    "Script transaction commit failed — the executor refused the batch: {}",
+            },
+        );
 
         // SEC (security) codes
         entries.insert(
@@ -1182,6 +1292,44 @@ impl DiagnosticRegistry {
                 severity: Severity::Error,
                 category: "parsing",
                 description: "ODF IR serialization error: {}",
+            },
+        );
+        // ODF (adapters-odf) codes — W6.1 patch-executor honesty rejections.
+        entries.insert(
+            "ODF-E-020",
+            CodeEntry {
+                code: "ODF-E-020",
+                severity: Severity::Error,
+                category: "unsupported",
+                description: "patch op `{}` is not supported for {} (INV-2 honest rejection)",
+            },
+        );
+        entries.insert(
+            "ODF-E-021",
+            CodeEntry {
+                code: "ODF-E-021",
+                severity: Severity::Error,
+                category: "validation",
+                description: "element target `{}` is not resolvable in {} content.xml: {}",
+            },
+        );
+        entries.insert(
+            "ODF-E-022",
+            CodeEntry {
+                code: "ODF-E-022",
+                severity: Severity::Error,
+                category: "validation",
+                description: "patch op `{}` operand not applicable to {}: {}",
+            },
+        );
+        entries.insert(
+            "ODF-E-023",
+            CodeEntry {
+                code: "ODF-E-023",
+                severity: Severity::Error,
+                category: "validation",
+                description:
+                    "patch batch conflict: `{}` and `{}` target overlapping regions of content.xml",
             },
         );
         entries.insert(
@@ -3908,6 +4056,349 @@ impl DiagnosticRegistry {
             },
         );
 
+        // W4: XLSX sheet-level edit parity (add/delete/rename/reorder/copy
+        // sheet, workbook protection, cell comments, write_formula).
+        entries.insert(
+            "OOX-E-045",
+            CodeEntry {
+                code: "OOX-E-045",
+                severity: Severity::Error,
+                category: "validation",
+                description: "DeleteSheet: '{}' is the workbook's only sheet — refusing to delete",
+            },
+        );
+        entries.insert(
+            "OOX-E-046",
+            CodeEntry {
+                code: "OOX-E-046",
+                severity: Severity::Error,
+                category: "validation",
+                description: "Sheet name '{}' already exists in the workbook",
+            },
+        );
+        entries.insert(
+            "OOX-E-047",
+            CodeEntry {
+                code: "OOX-E-047",
+                severity: Severity::Error,
+                category: "validation",
+                description:
+                    "CopySheet: source sheet '{}' has internal relationships — v1 clones external rels only",
+            },
+        );
+        entries.insert(
+            "OOX-E-048",
+            CodeEntry {
+                code: "OOX-E-048",
+                severity: Severity::Error,
+                category: "validation",
+                description:
+                    "SetConditionalFormat: unsupported cf_type '{}' — expected cellIs, formula, top10, containsText, dataBar or iconSet",
+            },
+        );
+        entries.insert(
+            "OOX-E-049",
+            CodeEntry {
+                code: "OOX-E-049",
+                severity: Severity::Error,
+                category: "validation",
+                description: "WriteFormula: '{}' is not a valid A1-style cell reference",
+            },
+        );
+        entries.insert(
+            "OOX-E-050",
+            CodeEntry {
+                code: "OOX-E-050",
+                severity: Severity::Error,
+                category: "validation",
+                description: "Invalid sheet-operation parameter: {}",
+            },
+        );
+
+        // W4 (part 2): XLSX edit parity — merge/unmerge, row/col shifts, sort.
+        entries.insert(
+            "OOX-E-051",
+            CodeEntry {
+                code: "OOX-E-051",
+                severity: Severity::Error,
+                category: "validation",
+                description:
+                    "MergeCells: '{}' is not a valid A1 range or is a single cell (Excel forbids single-cell merges)",
+            },
+        );
+        entries.insert(
+            "OOX-E-052",
+            CodeEntry {
+                code: "OOX-E-052",
+                severity: Severity::Error,
+                category: "validation",
+                description: "MergeCells: range '{}' overlaps an existing mergeCell (Excel forbids overlapping merges)",
+            },
+        );
+        entries.insert(
+            "OOX-E-053",
+            CodeEntry {
+                code: "OOX-E-053",
+                severity: Severity::Error,
+                category: "validation",
+                description:
+                    "UnmergeCells: range '{}' is invalid or intersects no existing mergeCell",
+            },
+        );
+        entries.insert(
+            "OOX-E-054",
+            CodeEntry {
+                code: "OOX-E-054",
+                severity: Severity::Error,
+                category: "validation",
+                description: "Row/column shift op: invalid parameters — 'at' must be >= 1 and 'count' must be >= 1",
+            },
+        );
+        entries.insert(
+            "OOX-E-055",
+            CodeEntry {
+                code: "OOX-E-055",
+                severity: Severity::Error,
+                category: "validation",
+                description: "Row/column delete: deletion would fully consume ListObject table '{}' — refusing the whole op",
+            },
+        );
+        entries.insert(
+            "OOX-E-056",
+            CodeEntry {
+                code: "OOX-E-056",
+                severity: Severity::Error,
+                category: "validation",
+                description: "SortRange: invalid range '{}' or sort_col outside the range width",
+            },
+        );
+
+        // W5: PPTX edit parity — slide lifecycle.
+        entries.insert(
+            "OOX-E-057",
+            CodeEntry {
+                code: "OOX-E-057",
+                severity: Severity::Error,
+                category: "validation",
+                description: "PptxAddSlide: layout_ref '{}' could not be resolved (tried IR layout ordinal, slideLayoutN part name, full part URI, and IR element id)",
+            },
+        );
+        entries.insert(
+            "OOX-E-058",
+            CodeEntry {
+                code: "OOX-E-058",
+                severity: Severity::Error,
+                category: "validation",
+                description:
+                    "PptxDeleteSlide: '{}' is the presentation's only slide — refusing to delete",
+            },
+        );
+        entries.insert(
+            "OOX-E-059",
+            CodeEntry {
+                code: "OOX-E-059",
+                severity: Severity::Error,
+                category: "validation",
+                description:
+                    "PptxMoveSlide: position {} out of range (presentation has {} slide(s))",
+            },
+        );
+        entries.insert(
+            "OOX-E-060",
+            CodeEntry {
+                code: "OOX-E-060",
+                severity: Severity::Error,
+                category: "validation",
+                description: "pptx slide lifecycle: ppt/presentation.xml {} — cannot edit sldIdLst (missing, unparsable, or no sldIdLst)",
+            },
+        );
+        entries.insert(
+            "OOX-E-061",
+            CodeEntry {
+                code: "OOX-E-061",
+                severity: Severity::Error,
+                category: "validation",
+                description: "PptxMoveSlide: slide part is not present in sldIdLst (unwired) — nothing to move",
+            },
+        );
+
+        // W5 part 2: PPTX shape/table/text ops.
+        entries.insert(
+            "OOX-E-062",
+            CodeEntry {
+                code: "OOX-E-062",
+                severity: Severity::Error,
+                category: "validation",
+                description: "PptxAddShape: unknown kind '{}' — expected 'textbox' or 'autoshape'",
+            },
+        );
+        entries.insert(
+            "OOX-E-063",
+            CodeEntry {
+                code: "OOX-E-063",
+                severity: Severity::Error,
+                category: "validation",
+                description: "PptxDeleteShape: refusing to remove '{}' — shape_id resolved to the shape-tree root or group properties (would corrupt spTree)",
+            },
+        );
+        entries.insert(
+            "OOX-E-064",
+            CodeEntry {
+                code: "OOX-E-064",
+                severity: Severity::Error,
+                category: "validation",
+                description: "PptxAddTable: data exceeds the table grid — {} data row(s) × up to {} col(s) given, table is {}×{}",
+            },
+        );
+        entries.insert(
+            "OOX-E-065",
+            CodeEntry {
+                code: "OOX-E-065",
+                severity: Severity::Error,
+                category: "validation",
+                description: "PptxAddTable: rows and cols must each be >= 1 (got {}×{})",
+            },
+        );
+        entries.insert(
+            "OOX-E-066",
+            CodeEntry {
+                code: "OOX-E-066",
+                severity: Severity::Error,
+                category: "validation",
+                description: "Pptx table op: target shape '{}' carries no table (a:tbl)",
+            },
+        );
+        entries.insert(
+            "OOX-E-067",
+            CodeEntry {
+                code: "OOX-E-067",
+                severity: Severity::Error,
+                category: "validation",
+                description:
+                    "PptxAddTableRow: data has {} value(s) — exceeds the table's {} column(s)",
+            },
+        );
+        entries.insert(
+            "OOX-E-068",
+            CodeEntry {
+                code: "OOX-E-068",
+                severity: Severity::Error,
+                category: "validation",
+                description: "PptxAddTableCol: position {} out of range (table has {} column(s))",
+            },
+        );
+        entries.insert(
+            "OOX-E-069",
+            CodeEntry {
+                code: "OOX-E-069",
+                severity: Severity::Error,
+                category: "validation",
+                description: "PptxSetTableCellProps: unknown valign '{}' — expected top, center, bottom, t, ctr, or b",
+            },
+        );
+        entries.insert(
+            "OOX-E-070",
+            CodeEntry {
+                code: "OOX-E-070",
+                severity: Severity::Error,
+                category: "validation",
+                description: "PptxAddRunText: runs list is empty — nothing to write",
+            },
+        );
+        entries.insert(
+            "OOX-E-071",
+            CodeEntry {
+                code: "OOX-E-071",
+                severity: Severity::Error,
+                category: "validation",
+                description: "PptxSetPictureCrop: target shape '{}' is not a picture with an embedded blip (p:pic/p:blipFill/a:blip)",
+            },
+        );
+        entries.insert(
+            "OOX-E-072",
+            CodeEntry {
+                code: "OOX-E-072",
+                severity: Severity::Error,
+                category: "validation",
+                description: "PptxSetPictureCrop: crop value out of range for {} — must be within 0.0–1.0 (never clamped silently)",
+            },
+        );
+        entries.insert(
+            "OOX-E-073",
+            CodeEntry {
+                code: "OOX-E-073",
+                severity: Severity::Error,
+                category: "validation",
+                description: "PptxSetPictureCrop: no crop field provided — set at least one of crop_left/crop_right/crop_top/crop_bottom",
+            },
+        );
+        entries.insert(
+            "OOX-E-074",
+            CodeEntry {
+                code: "OOX-E-074",
+                severity: Severity::Error,
+                category: "validation",
+                description:
+                    "PptxAddTableRow: table has no rows to clone — refusing (a:tbl with zero a:tr)",
+            },
+        );
+
+        // W8: xml_patch raw-XML escape hatch (OOXML-scoped).
+        entries.insert(
+            "OOX-E-075",
+            CodeEntry {
+                code: "OOX-E-075",
+                severity: Severity::Error,
+                category: "validation",
+                description: "XmlPatch: target part '{}' not found in the package",
+            },
+        );
+        entries.insert(
+            "OOX-E-076",
+            CodeEntry {
+                code: "OOX-E-076",
+                severity: Severity::Error,
+                category: "validation",
+                description: "XmlPatch: xpath '{}' matched no elements — refusing a silent no-op",
+            },
+        );
+        entries.insert(
+            "OOX-E-077",
+            CodeEntry {
+                code: "OOX-E-077",
+                severity: Severity::Error,
+                category: "validation",
+                description: "XmlPatch: xpath '{}' malformed or uses unsupported syntax",
+            },
+        );
+        entries.insert(
+            "OOX-E-078",
+            CodeEntry {
+                code: "OOX-E-078",
+                severity: Severity::Error,
+                category: "validation",
+                description: "XmlPatch: action operand missing or invalid (set_attr without attrs; append_child without a single-root well-formed xml fragment; remove targeting the document root)",
+            },
+        );
+        entries.insert(
+            "OOX-E-079",
+            CodeEntry {
+                code: "OOX-E-079",
+                severity: Severity::Error,
+                category: "validation",
+                description: "XmlPatch: target part denied by the edit policy (C10)",
+            },
+        );
+        entries.insert(
+            "OOX-W-400",
+            CodeEntry {
+                code: "OOX-W-400",
+                severity: Severity::Warning,
+                category: "validation",
+                description: "XmlPatch is a raw escape hatch — edits are not revision-tracked",
+            },
+        );
+
         entries.insert(
             "OOX-W-011",
             CodeEntry {
@@ -4398,10 +4889,23 @@ mod tests {
             "OOX-W-027",
             "OOX-E-026",
             "OOX-W-029",
+            // W8 xml_patch escape hatch + script document API.
+            "OOX-E-075",
+            "OOX-E-076",
+            "OOX-E-077",
+            "OOX-E-078",
+            "OOX-E-079",
+            "OOX-W-400",
+            "RHI-E-007",
+            "RHI-E-008",
             "ODF-E-001",
             "ODF-E-002",
             "ODF-E-003",
             "ODF-E-010",
+            "ODF-E-020",
+            "ODF-E-021",
+            "ODF-E-022",
+            "ODF-E-023",
             "ODF-R200",
             "ODF-R201",
             "ODF-R210",

@@ -130,6 +130,7 @@ fn build_presentation(data: &[u8]) -> Result<(Presentation, Vec<Diagnostic>), Ve
             slides,
             layouts: vec![],
             masters: vec![],
+            ..Default::default()
         },
         diags,
     ))
@@ -148,6 +149,7 @@ fn parse_slide(node: &XmlNode, si: usize, diags: &mut Vec<Diagnostic>) -> Option
     Some(Slide {
         id: ElementId::from_content_hash("slide", &[&format!("slide:{si}")], ""),
         elements: elems,
+        ..Default::default()
     })
 }
 
@@ -199,6 +201,7 @@ fn parse_element(node: &XmlNode, _diags: &mut Vec<Diagnostic>) -> Option<SlideEl
         preset: None,
         fill_color: None,
         line_color: None,
+        ..Default::default()
     })
 }
 
