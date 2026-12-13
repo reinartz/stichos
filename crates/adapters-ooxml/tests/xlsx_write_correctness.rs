@@ -196,6 +196,19 @@ fn conditional_format_uses_formula_child_not_attribute() {
             cf_type: "cellIs".into(),
             formula: Some("100".into()),
             priority: Some(1),
+            rank: None,
+            bottom: None,
+            operator: None,
+            text: None,
+            color: None,
+            min_type: None,
+            min_value: None,
+            mid_type: None,
+            mid_value: None,
+            max_type: None,
+            max_value: None,
+            icon_set: None,
+            reverse: None,
         }],
         "cf",
     );
@@ -230,6 +243,13 @@ fn data_validation_lives_in_container_with_merge() {
                 formula2: Some("10".into()),
                 operator: Some("between".into()),
                 allow_blank: None,
+                prompt: None,
+                prompt_title: None,
+                error: None,
+                error_title: None,
+                show_input_message: None,
+                show_error_message: None,
+                error_style: None,
             },
             PatchOp::SetDataValidation {
                 cell_ref: "A1".into(),
@@ -238,6 +258,13 @@ fn data_validation_lives_in_container_with_merge() {
                 formula2: None,
                 operator: None,
                 allow_blank: Some(true),
+                prompt: None,
+                prompt_title: None,
+                error: None,
+                error_title: None,
+                show_input_message: None,
+                show_error_message: None,
+                error_style: None,
             },
         ],
         "dv",
@@ -564,6 +591,19 @@ fn cumulative_structural_ops_coexist() {
                 cf_type: "cellIs".into(),
                 formula: Some("5".into()),
                 priority: Some(1),
+                rank: None,
+                bottom: None,
+                operator: None,
+                text: None,
+                color: None,
+                min_type: None,
+                min_value: None,
+                mid_type: None,
+                mid_value: None,
+                max_type: None,
+                max_value: None,
+                icon_set: None,
+                reverse: None,
             },
             PatchOp::SetSheetProtection {
                 sheet_name: "Data".into(),
@@ -618,4 +658,952 @@ fn cumulative_structural_ops_coexist() {
     }
     let wb = part_text(&out, "xl/workbook.xml");
     assert!(wb.contains("OneRange"), "defined name missing: {}", wb);
+}
+
+// ---------------------------------------------------------------------------
+// W4: sheet-level / comment / formula structural ops
+// ---------------------------------------------------------------------------
+
+fn apply_xlsx_expect_err(data: &[u8], ops: Vec<PatchOp>, code: &str, context: &str) {
+    let pkg = parse_package(data);
+    match XlsxPatchWriter::new(&pkg, ops).write() {
+        Err(diags) => assert!(
+            diags.iter().any(|d| d.code == code),
+            "{}: expected {} in {:?}, got {:?}",
+            context,
+            code,
+            diags.iter().map(|d| &d.code).collect::<Vec<_>>(),
+            diags
+        ),
+        Ok(_) => panic!("{}: expected Err({}) but write() succeeded", context, code),
+    }
+}
+
+/// Two-sheet workbook (Data + Calc) where sheet2 owns a .rels file pointing
+/// at an existing internal part (styles.xml) — exercises DeleteSheet's
+/// owned-rels cleanup and CopySheet's internal-rels refusal.
+fn sample_xlsx_two_sheets() -> Vec<u8> {
+    let mut parts: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let single = sample_xlsx();
+    // Reuse the single-sheet fixture's parts, then extend workbook/rels/CT.
+    for (uri, data) in zip_parts(&single) {
+        parts.insert(uri, data);
+    }
+    let ct = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>"#;
+    parts.insert("[Content_Types].xml".to_string(), ct.to_vec());
+    let workbook = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/><sheet name="Calc" sheetId="2" r:id="rId3"/></sheets></workbook>"#;
+    parts.insert("xl/workbook.xml".to_string(), workbook.to_vec());
+    let workbook_rels = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>"#;
+    parts.insert(
+        "xl/_rels/workbook.xml.rels".to_string(),
+        workbook_rels.to_vec(),
+    );
+    let sheet2 = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>7</v></c></row></sheetData></worksheet>"#;
+    parts.insert("xl/worksheets/sheet2.xml".to_string(), sheet2.to_vec());
+    let sheet2_rels = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="../styles.xml"/></Relationships>"#;
+    parts.insert(
+        "xl/worksheets/_rels/sheet2.xml.rels".to_string(),
+        sheet2_rels.to_vec(),
+    );
+    build_zip(&parts)
+}
+
+#[test]
+fn add_sheet_appends_new_worksheet_with_part_rel_and_ct() {
+    let data = sample_xlsx();
+    let out = apply_xlsx(
+        &data,
+        vec![PatchOp::AddSheet {
+            sheet_name: "New".into(),
+            position: None,
+        }],
+        "add_sheet",
+    );
+    let wb = part_text(&out, "xl/workbook.xml");
+    assert!(wb.contains(r#"name="New""#), "sheet entry missing: {}", wb);
+    assert!(
+        wb.contains(r#"sheetId="2""#),
+        "sheetId not incremented: {}",
+        wb
+    );
+    // New sheet must come after the existing one (append).
+    let data_pos = wb.find(r#"name="Data""#).expect("Data sheet");
+    let new_pos = wb.find(r#"name="New""#).expect("New sheet");
+    assert!(new_pos > data_pos, "New sheet not appended after Data");
+    // Worksheet part exists with minimal CT_Worksheet content.
+    let sheet2 = part_text(&out, "xl/worksheets/sheet2.xml");
+    assert!(
+        sheet2.contains("<sheetData"),
+        "sheetData missing: {}",
+        sheet2
+    );
+    assert!(sheet2.contains("<worksheet"), "worksheet root missing");
+    // Workbook rel targets the new part.
+    let rels = part_text(&out, "xl/_rels/workbook.xml.rels");
+    assert!(
+        rels.contains(r#"Target="worksheets/sheet2.xml""#),
+        "workbook rel missing: {}",
+        rels
+    );
+    // Content-type override added.
+    let ct = part_text(&out, "[Content_Types].xml");
+    assert!(
+        ct.contains(r#"PartName="/xl/worksheets/sheet2.xml""#),
+        "CT override missing: {}",
+        ct
+    );
+}
+
+#[test]
+fn add_sheet_at_position_zero_inserts_first() {
+    let data = sample_xlsx();
+    let out = apply_xlsx(
+        &data,
+        vec![PatchOp::AddSheet {
+            sheet_name: "First".into(),
+            position: Some(0),
+        }],
+        "add_sheet_pos0",
+    );
+    let wb = part_text(&out, "xl/workbook.xml");
+    let first_pos = wb.find(r#"name="First""#).expect("First sheet");
+    let data_pos = wb.find(r#"name="Data""#).expect("Data sheet");
+    assert!(
+        first_pos < data_pos,
+        "First sheet not inserted before Data: {}",
+        wb
+    );
+}
+
+#[test]
+fn add_sheet_position_out_of_range_refused() {
+    let data = sample_xlsx();
+    apply_xlsx_expect_err(
+        &data,
+        vec![PatchOp::AddSheet {
+            sheet_name: "X".into(),
+            position: Some(5),
+        }],
+        "OOX-E-050",
+        "add_sheet_oob",
+    );
+}
+
+#[test]
+fn add_sheet_empty_name_refused() {
+    let data = sample_xlsx();
+    apply_xlsx_expect_err(
+        &data,
+        vec![PatchOp::AddSheet {
+            sheet_name: "  ".into(),
+            position: None,
+        }],
+        "OOX-E-050",
+        "add_sheet_empty",
+    );
+}
+
+#[test]
+fn delete_sheet_drops_part_rels_and_ct_override() {
+    let data = sample_xlsx_two_sheets();
+    let out = apply_xlsx(
+        &data,
+        vec![PatchOp::DeleteSheet {
+            sheet_name: "Calc".into(),
+        }],
+        "delete_sheet",
+    );
+    let parts = zip_parts(&out);
+    assert!(
+        !parts.contains_key("xl/worksheets/sheet2.xml"),
+        "worksheet part survived DeleteSheet"
+    );
+    assert!(
+        !parts.contains_key("xl/worksheets/_rels/sheet2.xml.rels"),
+        "owned .rels survived DeleteSheet"
+    );
+    assert!(
+        parts.contains_key("xl/styles.xml"),
+        "unrelated part was dropped"
+    );
+    let wb = part_text(&out, "xl/workbook.xml");
+    assert!(
+        !wb.contains("Calc"),
+        "sheet entry survived DeleteSheet: {}",
+        wb
+    );
+    let rels = part_text(&out, "xl/_rels/workbook.xml.rels");
+    assert!(
+        !rels.contains("sheet2"),
+        "workbook rel survived DeleteSheet: {}",
+        rels
+    );
+    let ct = part_text(&out, "[Content_Types].xml");
+    assert!(
+        !ct.contains("/xl/worksheets/sheet2.xml"),
+        "CT override survived DeleteSheet: {}",
+        ct
+    );
+}
+
+#[test]
+fn delete_sheet_only_sheet_refused() {
+    let data = sample_xlsx();
+    apply_xlsx_expect_err(
+        &data,
+        vec![PatchOp::DeleteSheet {
+            sheet_name: "Data".into(),
+        }],
+        "OOX-E-045",
+        "delete_only_sheet",
+    );
+}
+
+#[test]
+fn delete_sheet_unknown_name_refused() {
+    let data = sample_xlsx();
+    apply_xlsx_expect_err(
+        &data,
+        vec![PatchOp::DeleteSheet {
+            sheet_name: "Nope".into(),
+        }],
+        "OOX-E-027",
+        "delete_unknown",
+    );
+}
+
+#[test]
+fn rename_sheet_rewrites_name_attribute_only() {
+    let data = sample_xlsx();
+    let out = apply_xlsx(
+        &data,
+        vec![PatchOp::RenameSheet {
+            sheet_name: "Data".into(),
+            new_name: "Sheet1".into(),
+        }],
+        "rename_sheet",
+    );
+    let wb = part_text(&out, "xl/workbook.xml");
+    assert!(wb.contains(r#"name="Sheet1""#), "rename missing: {}", wb);
+    assert!(!wb.contains(r#"name="Data""#), "old name survived: {}", wb);
+    // The worksheet part itself is untouched.
+    assert_eq!(
+        part_text(&out, "xl/worksheets/sheet1.xml"),
+        part_text(&data, "xl/worksheets/sheet1.xml"),
+        "worksheet part mutated by RenameSheet"
+    );
+}
+
+#[test]
+fn rename_sheet_duplicate_name_refused() {
+    let data = sample_xlsx_two_sheets();
+    apply_xlsx_expect_err(
+        &data,
+        vec![PatchOp::RenameSheet {
+            sheet_name: "Data".into(),
+            new_name: "Calc".into(),
+        }],
+        "OOX-E-046",
+        "rename_duplicate",
+    );
+}
+
+#[test]
+fn reorder_sheet_moves_entry_to_front() {
+    let data = sample_xlsx_two_sheets();
+    let out = apply_xlsx(
+        &data,
+        vec![PatchOp::ReorderSheet {
+            sheet_name: "Calc".into(),
+            position: 0,
+        }],
+        "reorder_sheet",
+    );
+    let wb = part_text(&out, "xl/workbook.xml");
+    let calc_pos = wb.find(r#"name="Calc""#).expect("Calc sheet");
+    let data_pos = wb.find(r#"name="Data""#).expect("Data sheet");
+    assert!(calc_pos < data_pos, "Calc not moved before Data: {}", wb);
+}
+
+#[test]
+fn reorder_sheet_position_out_of_range_refused() {
+    let data = sample_xlsx_two_sheets();
+    apply_xlsx_expect_err(
+        &data,
+        vec![PatchOp::ReorderSheet {
+            sheet_name: "Data".into(),
+            position: 9,
+        }],
+        "OOX-E-050",
+        "reorder_oob",
+    );
+}
+
+#[test]
+fn copy_sheet_duplicates_worksheet_part_and_entry() {
+    let data = sample_xlsx();
+    let out = apply_xlsx(
+        &data,
+        vec![PatchOp::CopySheet {
+            sheet_name: "Data".into(),
+            new_name: "Copy".into(),
+        }],
+        "copy_sheet",
+    );
+    let wb = part_text(&out, "xl/workbook.xml");
+    assert!(wb.contains(r#"name="Copy""#), "copy entry missing: {}", wb);
+    let sheet2 = part_text(&out, "xl/worksheets/sheet2.xml");
+    let sheet1 = part_text(&out, "xl/worksheets/sheet1.xml");
+    assert_eq!(sheet1, sheet2, "copied worksheet content differs");
+    let rels = part_text(&out, "xl/_rels/workbook.xml.rels");
+    assert!(
+        rels.contains(r#"Target="worksheets/sheet2.xml""#),
+        "copy rel missing: {}",
+        rels
+    );
+    let ct = part_text(&out, "[Content_Types].xml");
+    assert!(
+        ct.contains(r#"PartName="/xl/worksheets/sheet2.xml""#),
+        "copy CT override missing: {}",
+        ct
+    );
+}
+
+#[test]
+fn copy_sheet_duplicate_name_refused() {
+    let data = sample_xlsx();
+    apply_xlsx_expect_err(
+        &data,
+        vec![PatchOp::CopySheet {
+            sheet_name: "Data".into(),
+            new_name: "Data".into(),
+        }],
+        "OOX-E-046",
+        "copy_duplicate",
+    );
+}
+
+#[test]
+fn copy_sheet_refuses_internal_rels() {
+    let data = sample_xlsx_two_sheets();
+    apply_xlsx_expect_err(
+        &data,
+        vec![PatchOp::CopySheet {
+            sheet_name: "Calc".into(),
+            new_name: "CalcCopy".into(),
+        }],
+        "OOX-E-047",
+        "copy_internal_rels",
+    );
+}
+
+#[test]
+fn set_workbook_protection_element_at_schema_position() {
+    let data = sample_xlsx();
+    let out = apply_xlsx(
+        &data,
+        vec![PatchOp::SetWorkbookProtection {
+            password: Some("secret".into()),
+            protect_structure: Some(true),
+            protect_windows: Some(false),
+        }],
+        "wb_protection",
+    );
+    let wb = part_text(&out, "xl/workbook.xml");
+    assert!(
+        wb.contains("<workbookProtection"),
+        "workbookProtection missing: {}",
+        wb
+    );
+    assert!(wb.contains(r#"password="secret""#), "password missing");
+    assert!(
+        wb.contains(r#"lockStructure="1""#),
+        "lockStructure missing: {}",
+        wb
+    );
+    assert!(
+        wb.contains(r#"lockWindows="0""#),
+        "lockWindows missing: {}",
+        wb
+    );
+    // CT_Workbook order: workbookProtection precedes sheets.
+    let prot_pos = wb.find("<workbookProtection").expect("protection");
+    let sheets_pos = wb.find("<sheets").expect("sheets");
+    assert!(
+        prot_pos < sheets_pos,
+        "workbookProtection not before <sheets>: {}",
+        wb
+    );
+}
+
+#[test]
+fn set_cell_comment_creates_comments_part_rel_and_ct() {
+    let data = sample_xlsx();
+    let out = apply_xlsx(
+        &data,
+        vec![PatchOp::SetCellComment {
+            sheet_name: "Data".into(),
+            cell_ref: "B2".into(),
+            text: "hello & welcome".into(),
+            author: None,
+        }],
+        "cell_comment",
+    );
+    let comments = part_text(&out, "xl/comments1.xml");
+    assert!(
+        comments.contains(r#"<comment ref="B2" authorId="0""#) || comments.contains(r#"ref="B2""#),
+        "comment entry missing: {}",
+        comments
+    );
+    // W4: comments live in a <commentList> container — the shape openpyxl and
+    // LibreOffice read (openpyxl's reader crashes on bare-<comment> parts).
+    assert!(
+        comments.contains("<commentList>") && comments.contains("</commentList>"),
+        "commentList container missing: {}",
+        comments
+    );
+    assert!(
+        comments.contains("<author>stichos</author>"),
+        "default author missing: {}",
+        comments
+    );
+    assert!(
+        comments.contains("hello &amp; welcome"),
+        "comment text not escaped: {}",
+        comments
+    );
+    // Worksheet gained a comments relationship.
+    let sheet_rels = part_text(&out, "xl/worksheets/_rels/sheet1.xml.rels");
+    assert!(
+        sheet_rels.contains("relationships/comments"),
+        "comments rel missing: {}",
+        sheet_rels
+    );
+    assert!(
+        sheet_rels.contains(r#"Target="../comments1.xml""#),
+        "comments rel target wrong: {}",
+        sheet_rels
+    );
+    let ct = part_text(&out, "[Content_Types].xml");
+    assert!(
+        ct.contains(r#"PartName="/xl/comments1.xml""#),
+        "comments CT override missing: {}",
+        ct
+    );
+}
+
+#[test]
+fn set_cell_comment_batch_reuses_single_part_and_rel() {
+    let data = sample_xlsx();
+    let out = apply_xlsx(
+        &data,
+        vec![
+            PatchOp::SetCellComment {
+                sheet_name: "Data".into(),
+                cell_ref: "B2".into(),
+                text: "first".into(),
+                author: Some("Alice".into()),
+            },
+            PatchOp::SetCellComment {
+                sheet_name: "Data".into(),
+                cell_ref: "A1".into(),
+                text: "second".into(),
+                author: None,
+            },
+        ],
+        "cell_comment_batch",
+    );
+    let comments = part_text(&out, "xl/comments1.xml");
+    assert!(comments.contains("first"), "first comment missing");
+    assert!(comments.contains("second"), "second comment missing");
+    assert!(
+        comments.contains("<author>Alice</author>"),
+        "author not appended: {}",
+        comments
+    );
+    let sheet_rels = part_text(&out, "xl/worksheets/_rels/sheet1.xml.rels");
+    let hits = sheet_rels.matches("relationships/comments").count();
+    assert_eq!(hits, 1, "comments rel duplicated: {}", sheet_rels);
+}
+
+#[test]
+fn write_formula_replaces_cached_value_and_drops_t_attr() {
+    let data = sample_xlsx();
+    let out = apply_xlsx(
+        &data,
+        vec![PatchOp::WriteFormula {
+            cell_ref: "B2".into(),
+            formula: "=SUM(A1:A1)".into(),
+        }],
+        "write_formula",
+    );
+    let sheet = part_text(&out, "xl/worksheets/sheet1.xml");
+    assert!(
+        sheet.contains("<f>SUM(A1:A1)</f>"),
+        "formula child missing: {}",
+        sheet
+    );
+    assert!(
+        !sheet.contains("<v>42</v>"),
+        "cached value survived WriteFormula: {}",
+        sheet
+    );
+    assert!(
+        sheet.contains(r#"<c r="B2"><f>"#),
+        "formula cell shape wrong: {}",
+        sheet
+    );
+}
+
+#[test]
+fn write_formula_creates_missing_row_and_cell_in_order() {
+    let data = sample_xlsx();
+    let out = apply_xlsx(
+        &data,
+        vec![PatchOp::WriteFormula {
+            cell_ref: "C3".into(),
+            formula: "=1+1".into(),
+        }],
+        "write_formula_new_cell",
+    );
+    let sheet = part_text(&out, "xl/worksheets/sheet1.xml");
+    assert!(
+        sheet.contains(r#"<row r="3"><c r="C3"><f>1+1</f></c></row>"#),
+        "row/cell not created in order: {}",
+        sheet
+    );
+}
+
+#[test]
+fn write_formula_invalid_ref_refused() {
+    let data = sample_xlsx();
+    apply_xlsx_expect_err(
+        &data,
+        vec![PatchOp::WriteFormula {
+            cell_ref: "A1:B2".into(),
+            formula: "=1".into(),
+        }],
+        "OOX-E-049",
+        "formula_range_ref",
+    );
+    apply_xlsx_expect_err(
+        &data,
+        vec![PatchOp::WriteFormula {
+            cell_ref: "123".into(),
+            formula: "=1".into(),
+        }],
+        "OOX-E-049",
+        "formula_numeric_ref",
+    );
+}
+
+#[test]
+fn cf_formula_type_writes_formula_child() {
+    let data = sample_xlsx();
+    let out = apply_xlsx(
+        &data,
+        vec![PatchOp::SetConditionalFormat {
+            sheet_name: "Data".into(),
+            sqref: "B2:B10".into(),
+            cf_type: "formula".into(),
+            formula: Some("A1>5".into()),
+            priority: Some(1),
+            rank: None,
+            bottom: None,
+            operator: None,
+            text: None,
+            color: None,
+            min_type: None,
+            min_value: None,
+            mid_type: None,
+            mid_value: None,
+            max_type: None,
+            max_value: None,
+            icon_set: None,
+            reverse: None,
+        }],
+        "cf_formula",
+    );
+    let sheet = part_text(&out, "xl/worksheets/sheet1.xml");
+    // W4: the op-level cf_type "formula" is written as the OOXML ST_CfType
+    // "expression" (Excel/openpyxl both use "expression").
+    assert!(
+        sheet.contains(r#"type="expression""#),
+        "cf type missing: {}",
+        sheet
+    );
+    assert!(
+        sheet.contains("<formula>A1&gt;5</formula>"),
+        "escaped formula child missing: {}",
+        sheet
+    );
+}
+
+#[test]
+fn cf_top10_writes_rank_and_bottom_attributes() {
+    let data = sample_xlsx();
+    let out = apply_xlsx(
+        &data,
+        vec![PatchOp::SetConditionalFormat {
+            sheet_name: "Data".into(),
+            sqref: "B2:B10".into(),
+            cf_type: "top10".into(),
+            formula: None,
+            priority: Some(2),
+            rank: Some(3),
+            bottom: Some(true),
+            operator: None,
+            text: None,
+            color: None,
+            min_type: None,
+            min_value: None,
+            mid_type: None,
+            mid_value: None,
+            max_type: None,
+            max_value: None,
+            icon_set: None,
+            reverse: None,
+        }],
+        "cf_top10",
+    );
+    let sheet = part_text(&out, "xl/worksheets/sheet1.xml");
+    assert!(sheet.contains(r#"type="top10""#), "top10 type missing");
+    assert!(
+        sheet.contains(r#"rank="3""#),
+        "rank attr missing: {}",
+        sheet
+    );
+    assert!(
+        sheet.contains(r#"bottom="1""#),
+        "bottom attr missing: {}",
+        sheet
+    );
+    assert!(
+        !sheet.contains("<formula>"),
+        "top10 must not carry a formula child: {}",
+        sheet
+    );
+}
+
+#[test]
+fn cf_contains_text_writes_operator_text_and_formula() {
+    let data = sample_xlsx();
+    let out = apply_xlsx(
+        &data,
+        vec![PatchOp::SetConditionalFormat {
+            sheet_name: "Data".into(),
+            sqref: "A2:A10".into(),
+            cf_type: "containsText".into(),
+            formula: Some("NOT(ISERROR(SEARCH(\"x\",A2)))".into()),
+            priority: Some(1),
+            rank: None,
+            bottom: None,
+            operator: Some("containsText".into()),
+            text: Some("x".into()),
+            color: None,
+            min_type: None,
+            min_value: None,
+            mid_type: None,
+            mid_value: None,
+            max_type: None,
+            max_value: None,
+            icon_set: None,
+            reverse: None,
+        }],
+        "cf_contains_text",
+    );
+    let sheet = part_text(&out, "xl/worksheets/sheet1.xml");
+    assert!(
+        sheet.contains(r#"operator="containsText""#),
+        "operator attr missing: {}",
+        sheet
+    );
+    assert!(
+        sheet.contains(r#"text="x""#),
+        "text attr missing: {}",
+        sheet
+    );
+    assert!(
+        sheet.contains("SEARCH(\"x\",A2)"),
+        "formula child missing: {}",
+        sheet
+    );
+}
+
+#[test]
+fn cf_data_bar_writes_cfvo_children_and_color() {
+    let data = sample_xlsx();
+    let out = apply_xlsx(
+        &data,
+        vec![PatchOp::SetConditionalFormat {
+            sheet_name: "Data".into(),
+            sqref: "B2:B10".into(),
+            cf_type: "dataBar".into(),
+            formula: None,
+            priority: Some(1),
+            rank: None,
+            bottom: None,
+            operator: None,
+            text: None,
+            color: Some("638EC6".into()),
+            min_type: None,
+            min_value: None,
+            mid_type: None,
+            mid_value: None,
+            max_type: None,
+            max_value: None,
+            icon_set: None,
+            reverse: None,
+        }],
+        "cf_data_bar",
+    );
+    let sheet = part_text(&out, "xl/worksheets/sheet1.xml");
+    assert!(sheet.contains(r#"type="dataBar""#), "dataBar type missing");
+    // W4: CT_DataBar nests its cfvo children and carries color as a
+    // <color rgb="..."> child (the previous sibling-cfvo + color-attribute
+    // shape was invalid OOXML that openpyxl discarded).
+    let db = {
+        let start = sheet.find("<dataBar>").expect("dataBar child missing") + "<dataBar>".len();
+        let end = sheet[start..]
+            .find("</dataBar>")
+            .map(|i| start + i)
+            .expect("dataBar close missing");
+        &sheet[start..end]
+    };
+    assert!(
+        db.contains(r#"<cfvo type="min""#),
+        "min cfvo missing from dataBar: {}",
+        db
+    );
+    assert!(
+        db.contains(r#"<cfvo type="max""#),
+        "max cfvo missing from dataBar: {}",
+        db
+    );
+    assert!(
+        db.contains(r#"<color rgb="638EC6""#),
+        "dataBar color child missing: {}",
+        db
+    );
+}
+
+#[test]
+fn cf_icon_set_writes_cfvo_per_icon_and_iconset_child() {
+    let data = sample_xlsx();
+    let out = apply_xlsx(
+        &data,
+        vec![PatchOp::SetConditionalFormat {
+            sheet_name: "Data".into(),
+            sqref: "B2:B10".into(),
+            cf_type: "iconSet".into(),
+            formula: None,
+            priority: Some(1),
+            rank: None,
+            bottom: None,
+            operator: None,
+            text: None,
+            color: None,
+            min_type: None,
+            min_value: None,
+            mid_type: None,
+            mid_value: None,
+            max_type: None,
+            max_value: None,
+            icon_set: Some("3Arrows".into()),
+            reverse: Some(true),
+        }],
+        "cf_icon_set",
+    );
+    let sheet = part_text(&out, "xl/worksheets/sheet1.xml");
+    assert!(sheet.contains(r#"type="iconSet""#), "iconSet type missing");
+    let cfvo_count = sheet.matches("<cfvo ").count();
+    assert_eq!(cfvo_count, 3, "expected 3 cfvo children: {}", sheet);
+    // W4: CT_IconSet nests its cfvo children inside the <iconSet> element.
+    let is = {
+        let start = sheet
+            .find(r#"<iconSet iconSet="3Arrows""#)
+            .expect("iconSet child missing");
+        let end = sheet[start..]
+            .find("</iconSet>")
+            .map(|i| start + i)
+            .expect("iconSet close missing");
+        &sheet[start..end]
+    };
+    assert!(
+        is.contains("<cfvo "),
+        "cfvo not nested inside iconSet: {}",
+        is
+    );
+    assert!(
+        is.contains(r#"reverse="1""#),
+        "iconSet reverse attribute missing: {}",
+        is
+    );
+}
+
+#[test]
+fn cf_unknown_type_refused() {
+    let data = sample_xlsx();
+    apply_xlsx_expect_err(
+        &data,
+        vec![PatchOp::SetConditionalFormat {
+            sheet_name: "Data".into(),
+            sqref: "B2".into(),
+            cf_type: "slopes".into(),
+            formula: None,
+            priority: Some(1),
+            rank: None,
+            bottom: None,
+            operator: None,
+            text: None,
+            color: None,
+            min_type: None,
+            min_value: None,
+            mid_type: None,
+            mid_value: None,
+            max_type: None,
+            max_value: None,
+            icon_set: None,
+            reverse: None,
+        }],
+        "OOX-E-048",
+        "cf_unknown_type",
+    );
+}
+
+#[test]
+fn cf_icon_set_without_name_refused() {
+    let data = sample_xlsx();
+    apply_xlsx_expect_err(
+        &data,
+        vec![PatchOp::SetConditionalFormat {
+            sheet_name: "Data".into(),
+            sqref: "B2".into(),
+            cf_type: "iconSet".into(),
+            formula: None,
+            priority: Some(1),
+            rank: None,
+            bottom: None,
+            operator: None,
+            text: None,
+            color: None,
+            min_type: None,
+            min_value: None,
+            mid_type: None,
+            mid_value: None,
+            max_type: None,
+            max_value: None,
+            icon_set: None,
+            reverse: None,
+        }],
+        "OOX-E-050",
+        "cf_icon_set_noname",
+    );
+}
+
+#[test]
+fn dv_matrix_writes_all_validation_types() {
+    let data = sample_xlsx();
+    let mk = |cell: &str, ty: &str| PatchOp::SetDataValidation {
+        cell_ref: cell.into(),
+        validation_type: ty.into(),
+        formula1: None,
+        formula2: None,
+        operator: None,
+        allow_blank: None,
+        prompt: None,
+        prompt_title: None,
+        error: None,
+        error_title: None,
+        show_input_message: None,
+        show_error_message: None,
+        error_style: None,
+    };
+    let out = apply_xlsx(
+        &data,
+        vec![
+            mk("A1", "whole"),
+            mk("A2", "decimal"),
+            mk("A3", "list"),
+            mk("A4", "date"),
+            mk("A5", "time"),
+            mk("A6", "textLength"),
+            mk("A7", "custom"),
+        ],
+        "dv_matrix",
+    );
+    let sheet = part_text(&out, "xl/worksheets/sheet1.xml");
+    for ty in [
+        "whole",
+        "decimal",
+        "list",
+        "date",
+        "time",
+        "textLength",
+        "custom",
+    ] {
+        assert!(
+            sheet.contains(&format!(r#"type="{}""#, ty)),
+            "dv type {} missing: {}",
+            ty,
+            sheet
+        );
+    }
+    assert!(
+        sheet.contains("<dataValidations"),
+        "dataValidations container missing: {}",
+        sheet
+    );
+}
+
+#[test]
+fn dv_writes_prompt_and_error_attributes() {
+    let data = sample_xlsx();
+    let out = apply_xlsx(
+        &data,
+        vec![PatchOp::SetDataValidation {
+            cell_ref: "B2".into(),
+            validation_type: "whole".into(),
+            formula1: Some("1".into()),
+            formula2: Some("10".into()),
+            operator: Some("between".into()),
+            allow_blank: Some(true),
+            prompt: Some("Enter 1-10".into()),
+            prompt_title: Some("Range".into()),
+            error: Some("Out of range".into()),
+            error_title: Some("Bad value".into()),
+            show_input_message: Some(true),
+            show_error_message: Some(true),
+            error_style: Some("stop".into()),
+        }],
+        "dv_prompts",
+    );
+    let sheet = part_text(&out, "xl/worksheets/sheet1.xml");
+    for frag in [
+        r#"prompt="Enter 1-10""#,
+        r#"promptTitle="Range""#,
+        r#"error="Out of range""#,
+        r#"errorTitle="Bad value""#,
+        r#"showInputMessage="1""#,
+        r#"showErrorMessage="1""#,
+        r#"errorStyle="stop""#,
+        r#"allowBlank="1""#,
+    ] {
+        assert!(sheet.contains(frag), "{} missing: {}", frag, sheet);
+    }
+    assert!(
+        sheet.contains("<formula1>1</formula1>"),
+        "formula1 child missing: {}",
+        sheet
+    );
+    assert!(
+        sheet.contains("<formula2>10</formula2>"),
+        "formula2 child missing: {}",
+        sheet
+    );
 }

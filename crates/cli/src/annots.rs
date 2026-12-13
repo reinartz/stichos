@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-/// `stichos annots` subcommand — list/resolve PDF annotations.
+/// `stichos annots` subcommand — list/resolve/redact PDF annotations.
 ///
 /// Subcommands:
 /// - `list` — list annotations in a PDF document
 /// - `resolve` — resolve or reject annotations in a PDF document
+/// - `redact` — redact a page rectangle (content surgery + /Redaction marker)
 ///
 /// Options: `--id`, `--author`, `--all`, `--dry-run`, `--json`
 use anyhow::Result;
@@ -50,6 +51,31 @@ pub enum AnnotsCommand {
         #[arg(long)]
         session: Option<String>,
     },
+    /// Redact a rectangle on a page: remove intersecting text from the
+    /// content streams and add a /Redaction marker annotation (ADR-0013).
+    Redact {
+        /// Path to the PDF document.
+        #[arg(long)]
+        path: String,
+        /// 1-indexed page number.
+        #[arg(long)]
+        page: usize,
+        /// Redaction rectangle as x1,y1,x2,y2 in PDF points.
+        #[arg(long)]
+        rect: String,
+        /// Fill colour: name (e.g. Black) or #RRGGBB. Default: Black.
+        #[arg(long)]
+        fill: Option<String>,
+        /// Output path. Default: <stem>.redacted.pdf beside the source.
+        #[arg(long)]
+        output: Option<String>,
+        /// Preview without writing the output file.
+        #[arg(long)]
+        dry_run: bool,
+        /// Apply even if the document is signed (invalidates signatures).
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 /// Handle the `stichos annots` subcommand.
@@ -76,6 +102,37 @@ pub async fn handle_annots(cmd: AnnotsCommand) -> Result<()> {
                 &state,
                 dry_run,
                 session.as_deref(),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        AnnotsCommand::Redact {
+            path,
+            page,
+            rect,
+            fill,
+            output,
+            dry_run,
+            force,
+        } => {
+            let rect_vals: Vec<f64> = rect
+                .split(',')
+                .map(|s| {
+                    s.trim()
+                        .parse::<f64>()
+                        .map_err(|e| anyhow::anyhow!("invalid --rect value '{}': {}", s, e))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if rect_vals.len() != 4 {
+                anyhow::bail!("--rect requires exactly 4 numbers: x1,y1,x2,y2");
+            }
+            let result = redact_region(
+                &path,
+                page,
+                [rect_vals[0], rect_vals[1], rect_vals[2], rect_vals[3]],
+                fill.as_deref(),
+                output.as_deref(),
+                dry_run,
+                force,
             )?;
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
@@ -267,6 +324,110 @@ pub fn resolve_annotations(
         "dry_run": dry_run,
         "journal_id": journal_id,
         "session": session.map(String::from),
+        "diagnostics": result.diagnostics.iter().map(|d| {
+            json!({
+                "code": d.code,
+                "severity": format!("{:?}", d.severity),
+                "message": d.message
+            })
+        }).collect::<Vec<_>>()
+    }))
+}
+
+/// Redact a rectangle on a page of a PDF.
+///
+/// Policy core: `adapters_pdf::annot_write::redact_route` (shared with the
+/// MCP tool and the corpus sweep). Writes the output file unless `dry_run`;
+/// the default output path is `<stem>.redacted.pdf` beside the source.
+/// Refusals (PDF-E-007 signatures, PDF-E-008 encrypted) and unaccepted
+/// writes exit non-zero with the diagnostics in the error message.
+pub fn redact_region(
+    path: &str,
+    page: usize,
+    rect: [f64; 4],
+    fill: Option<&str>,
+    output: Option<&str>,
+    dry_run: bool,
+    force: bool,
+) -> Result<serde_json::Value> {
+    let bytes = read_document_bytes(path).with_context(|| format!("failed to read {}", path))?;
+
+    let result = adapters_pdf::annot_write::redact_route(
+        &bytes,
+        page,
+        rect,
+        fill.map(String::from),
+        dry_run,
+        force,
+    )
+    .map_err(|diags| {
+        anyhow::anyhow!(
+            "redaction refused: {}",
+            diags
+                .iter()
+                .map(|d| format!("[{}] {}", d.code, d.message))
+                .collect::<Vec<_>>()
+                .join("; ")
+        )
+    })?;
+
+    if !result.accepted {
+        anyhow::bail!(
+            "redaction not accepted: {}",
+            result
+                .diagnostics
+                .iter()
+                .map(|d| format!("[{}] {}", d.code, d.message))
+                .collect::<Vec<_>>()
+                .join("; ")
+        );
+    }
+
+    // Output path: explicit --output, else <stem>.redacted.pdf beside source.
+    let out_path: String = match output {
+        Some(o) => o.to_string(),
+        None => {
+            let p = std::path::Path::new(path);
+            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("document");
+            let parent = p
+                .parent()
+                .filter(|s| !s.as_os_str().is_empty())
+                .map(|s| s.to_path_buf())
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
+            let ext = p
+                .extension()
+                .map(|e| format!(".{}", e.to_string_lossy()))
+                .unwrap_or_default();
+            parent
+                .join(format!("{}.redacted{}", stem, ext))
+                .to_string_lossy()
+                .into_owned()
+        }
+    };
+
+    let mut wrote = false;
+    if !dry_run {
+        std::fs::write(&out_path, &result.output)
+            .with_context(|| format!("failed to write {}", out_path))?;
+        wrote = true;
+    }
+
+    Ok(json!({
+        "tool": "redact_region",
+        "path": path,
+        "output_path": if wrote { json!(out_path) } else { json!(null) },
+        "accepted": result.accepted,
+        "page": page,
+        "rect": rect,
+        "fill": fill,
+        "dry_run": dry_run,
+        "force": force,
+        "byte_diff": {
+            "original_size": result.byte_diff.original_size,
+            "output_size": result.byte_diff.output_size,
+            "byte_delta": result.byte_diff.byte_delta()
+        },
+        "signature_count": result.signature_count,
         "diagnostics": result.diagnostics.iter().map(|d| {
             json!({
                 "code": d.code,

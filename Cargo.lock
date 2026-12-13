@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "adapters-odf"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -15,7 +15,7 @@ dependencies = [
 
 [[package]]
 name = "adapters-ooxfuzz"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "adapters-odf",
  "adapters-ooxml",
@@ -31,7 +31,7 @@ dependencies = [
 
 [[package]]
 name = "adapters-ooxml"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -49,8 +49,9 @@ dependencies = [
 
 [[package]]
 name = "adapters-pdf"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
+ "flate2",
  "lopdf",
  "pdf-writer",
  "serde",
@@ -991,8 +992,9 @@ dependencies = [
 
 [[package]]
 name = "engines"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
+ "adapters-odf",
  "adapters-ooxml",
  "anyhow",
  "fastrand",
@@ -1009,6 +1011,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "zip",
 ]
 
 [[package]]
@@ -3129,7 +3132,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "stichos"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "adapters-odf",
  "adapters-ooxml",
@@ -3157,7 +3160,7 @@ dependencies = [
 
 [[package]]
 name = "stichos-core"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3198,7 +3201,7 @@ dependencies = [
 
 [[package]]
 name = "stichos-lint"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3212,7 +3215,7 @@ dependencies = [
 
 [[package]]
 name = "stichos-mcp"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",

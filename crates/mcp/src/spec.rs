@@ -577,9 +577,15 @@ pub const TOOLS: &[ToolSpec] = &[
         schema_version: "1.2.1",
     },
     // P3-24 Wave F: script_tool (C7 v1.2 additive)
+    // W8 (lib-parity): doc/output/direct/author params — the script's `doc`
+    // handle attaches to a document (doc.add_paragraph / ws.append /
+    // prs.add_slide / doc.xml_patch + doc.commit() applies one atomic batch).
+    // W8 follow-up (INV-2): with `doc` attached, `apply_patch` executes
+    // against the attached document (description-only change; params
+    // unchanged, schema_version stays 1.8.0).
     ToolSpec {
         name: "script_tool",
-        description: "Execute a sandboxed Rhai script against the document store.",
+        description: "Execute a sandboxed Rhai script against the document store. With `doc`, the script's `doc` handle operates on that document (add_paragraph/append/add_slide/xml_patch queue ops; doc.commit() applies them as one atomic batch and writes the result to `output`; `apply_patch` also executes against the attached document, its path argument being a consistency check).",
         params: &[
             ParamDef {
                 name: "script",
@@ -593,11 +599,35 @@ pub const TOOLS: &[ToolSpec] = &[
                 required: false,
                 description: "IR document as JSON (optional)",
             },
+            ParamDef {
+                name: "doc",
+                param_type: ParamType::String,
+                required: false,
+                description: "Path to the document file the script's `doc` handle operates on (W8 document API; OOXML docx/xlsx/pptx)",
+            },
+            ParamDef {
+                name: "output",
+                param_type: ParamType::String,
+                required: false,
+                description: "Output path for committed document bytes (default: <stem>.edited.<ext> beside the doc)",
+            },
+            ParamDef {
+                name: "direct",
+                param_type: ParamType::Boolean,
+                required: false,
+                description: "Apply committed docx edits without tracked revisions (default: tracked)",
+            },
+            ParamDef {
+                name: "author",
+                param_type: ParamType::String,
+                required: false,
+                description: "Author name for revision markup (default: agent)",
+            },
         ],
         idempotent: false,
         deprecated: false,
         deprecation_notice: None,
-        schema_version: "1.2.0",
+        schema_version: "1.8.0",
     },
     // P3-29 Wave G: check_update tool (C7 v1.2 additive)
     ToolSpec {
@@ -866,6 +896,128 @@ pub const TOOLS: &[ToolSpec] = &[
         deprecation_notice: None,
         schema_version: "1.6.0",
     },
+    // W7: redact_region tool (C7 v1.7.0 additive — PDF redaction, ADR-0013)
+    ToolSpec {
+        name: "redact_region",
+        description: "Redact a rectangle on a PDF page: remove text intersecting the rect from the content streams (incremental write-back) and add a /Redaction marker annotation. Refuses encrypted (PDF-E-008) and signed (PDF-E-007, override with force) documents.",
+        params: &[
+            ParamDef {
+                name: "path",
+                param_type: ParamType::String,
+                required: true,
+                description: "Path to the PDF document.",
+            },
+            ParamDef {
+                name: "page",
+                param_type: ParamType::Number,
+                required: true,
+                description: "1-indexed page number.",
+            },
+            ParamDef {
+                name: "rect",
+                param_type: ParamType::NumberArray,
+                required: true,
+                description: "Redaction rectangle [x1, y1, x2, y2] in PDF points.",
+            },
+            ParamDef {
+                name: "fill",
+                param_type: ParamType::String,
+                required: false,
+                description: "Fill colour: name (e.g. Black) or #RRGGBB (default: Black).",
+            },
+            ParamDef {
+                name: "output",
+                param_type: ParamType::String,
+                required: false,
+                description: "Output path (default: <stem>.redacted.pdf beside the source).",
+            },
+            ParamDef {
+                name: "dry_run",
+                param_type: ParamType::Boolean,
+                required: false,
+                description: "Preview without writing the output file (default false).",
+            },
+            ParamDef {
+                name: "force",
+                param_type: ParamType::Boolean,
+                required: false,
+                description: "Apply even if the document is signed, invalidating signatures (default false).",
+            },
+        ],
+        idempotent: false,
+        deprecated: false,
+        deprecation_notice: None,
+        schema_version: "1.7.0",
+    },
+    // W7: form tools (C7 v1.7.0 additive — PDF AcroForm read + fill)
+    ToolSpec {
+        name: "list_form_fields",
+        description: "List AcroForm fields in a PDF document: name, type, current value, object number, rect, and flags. Read-only; also surfaces form diagnostics (e.g. the PDF-W-004 XFA warning).",
+        params: &[
+            ParamDef {
+                name: "path",
+                param_type: ParamType::String,
+                required: true,
+                description: "Path to the PDF document.",
+            },
+        ],
+        idempotent: true,
+        deprecated: false,
+        deprecation_notice: None,
+        schema_version: "1.7.0",
+    },
+    ToolSpec {
+        name: "fill_form_field",
+        description: "Fill one AcroForm field in place: /V is replaced at the field's own object number and the stale /AP appearance reference is dropped (viewers re-render from /V; PDF-W-008 records this). Refuses encrypted (PDF-E-011) and signed (PDF-E-007, override with force) documents; signature/button/multi-select/readonly fields refuse with PDF-E-013 (readonly overridable with force, records PDF-W-009).",
+        params: &[
+            ParamDef {
+                name: "path",
+                param_type: ParamType::String,
+                required: true,
+                description: "Path to the PDF document.",
+            },
+            ParamDef {
+                name: "field",
+                param_type: ParamType::String,
+                required: true,
+                description: "Field name (/T). Ignored when obj_num is given.",
+            },
+            ParamDef {
+                name: "value",
+                param_type: ParamType::String,
+                required: true,
+                description: "New value for the field.",
+            },
+            ParamDef {
+                name: "obj_num",
+                param_type: ParamType::Number,
+                required: false,
+                description: "Alternative selector: field object number (from list_form_fields). When present, overrides field.",
+            },
+            ParamDef {
+                name: "output",
+                param_type: ParamType::String,
+                required: false,
+                description: "Output path (default: <stem>.filled.pdf beside the source).",
+            },
+            ParamDef {
+                name: "dry_run",
+                param_type: ParamType::Boolean,
+                required: false,
+                description: "Preview without writing the output file (default false).",
+            },
+            ParamDef {
+                name: "force",
+                param_type: ParamType::Boolean,
+                required: false,
+                description: "Proceed even if signed (invalidates signatures) or the field is readonly (records PDF-W-009) (default false).",
+            },
+        ],
+        idempotent: false,
+        deprecated: false,
+        deprecation_notice: None,
+        schema_version: "1.7.0",
+    },
 ];
 
 /// Check if a tool name is valid per C7.
@@ -898,12 +1050,13 @@ pub fn verify_c7_compliance() -> Result<Vec<&'static str>, String> {
                     errors.push(format!("tool '{}' (1.0.0) is not idempotent", tool.name));
                 }
             }
-            "1.1.0" | "1.2.0" | "1.2.1" | "1.3.0" | "1.4.0" | "1.5.0" | "1.6.0" | "1.7.0" => {
-                // v1.1/v1.2/v1.2.1/v1.3/v1.4/v1.5/v1.6/v1.7 additive: non-idempotent tools allowed
+            "1.1.0" | "1.2.0" | "1.2.1" | "1.3.0" | "1.4.0" | "1.5.0" | "1.6.0" | "1.7.0"
+            | "1.8.0" => {
+                // v1.1…v1.8 additive: non-idempotent tools allowed
             }
             ver => {
                 errors.push(format!(
-                    "tool '{}' has unexpected version '{}', expected '1.0.0', '1.1.0', '1.2.0', '1.2.1', '1.3.0', '1.4.0', '1.5.0', '1.6.0', or '1.7.0'",
+                    "tool '{}' has unexpected version '{}', expected '1.0.0', '1.1.0', '1.2.0', '1.2.1', '1.3.0', '1.4.0', '1.5.0', '1.6.0', '1.7.0', or '1.8.0'",
                     tool.name, ver
                 ));
             }
@@ -923,10 +1076,10 @@ mod tests {
     //! Breaking changes require a minor version bump.
     use super::*;
 
-    // test_all_tools_defined — all 24 tools present
+    // test_all_tools_defined — all 27 tools present
     #[test]
     fn test_all_tools_defined() {
-        assert_eq!(TOOLS.len(), 24, "expected exactly 24 tools");
+        assert_eq!(TOOLS.len(), 27, "expected exactly 27 tools");
         let names: Vec<_> = TOOLS.iter().map(|t| t.name).collect();
         assert!(names.contains(&"inspect_document"));
         assert!(names.contains(&"render_document"));
@@ -952,6 +1105,9 @@ mod tests {
         assert!(names.contains(&"resolve_annotations"));
         assert!(names.contains(&"sign_document"));
         assert!(names.contains(&"validate_package"));
+        assert!(names.contains(&"redact_region"));
+        assert!(names.contains(&"list_form_fields"));
+        assert!(names.contains(&"fill_form_field"));
     }
 
     // test_all_tools_idempotent — read-only tools are idempotent (apply_patch is not)
@@ -973,7 +1129,9 @@ mod tests {
                 | "apply_patch" | "edit_text" | "edit_cell" | "edit_structure"
                 | "annotate_pages" | "journal" => "1.6.0",
                 "revert_document" => "1.1.0",
-                "check_update" | "script_tool" => "1.2.0",
+                "check_update" => "1.2.0",
+                // W8 (lib-parity): script_tool gained doc/output/direct/author params.
+                "script_tool" => "1.8.0",
                 "create_document" => "1.2.1",
                 "list_revisions" | "accept_revisions" | "reject_revisions" | "add_comment" => {
                     "1.3.0"
@@ -981,6 +1139,7 @@ mod tests {
                 "list_annotations" | "resolve_annotations" => "1.4.0",
                 "sign_document" => "1.5.0",
                 "validate_package" => "1.6.0",
+                "redact_region" | "list_form_fields" | "fill_form_field" => "1.7.0",
                 _ => "1.0.0",
             };
             assert_eq!(
@@ -1018,6 +1177,9 @@ mod tests {
         assert!(is_valid_tool("resolve_annotations"));
         assert!(is_valid_tool("sign_document"));
         assert!(is_valid_tool("validate_package"));
+        assert!(is_valid_tool("redact_region"));
+        assert!(is_valid_tool("list_form_fields"));
+        assert!(is_valid_tool("fill_form_field"));
     }
 
     // test_invalid_tool_name — unknown tool returns false
@@ -1057,6 +1219,9 @@ mod tests {
         assert!(get_tool("resolve_annotations").is_some());
         assert!(get_tool("sign_document").is_some());
         assert!(get_tool("validate_package").is_some());
+        assert!(get_tool("redact_region").is_some());
+        assert!(get_tool("list_form_fields").is_some());
+        assert!(get_tool("fill_form_field").is_some());
     }
 
     // test_get_tool_not_found — unknown name returns None
@@ -1073,8 +1238,8 @@ mod tests {
         let active = active_tool_names();
         assert_eq!(
             active.len(),
-            24,
-            "all 24 tools should be active (none deprecated)"
+            27,
+            "all 27 tools should be active (none deprecated)"
         );
         for name in &active {
             assert!(
@@ -1097,8 +1262,8 @@ mod tests {
         let names = result.unwrap();
         assert_eq!(
             names.len(),
-            24,
-            "all 24 tools should be active after compliance check"
+            27,
+            "all 27 tools should be active after compliance check"
         );
     }
 
@@ -1167,14 +1332,24 @@ mod tests {
     }
 
     // test_script_tool_is_non_idempotent — verify script_tool is not idempotent (C7 v1.2)
+    // W8 (lib-parity): version bumped 1.2.0 → 1.8.0 with the additive
+    // doc/output/direct/author params.
     #[test]
     fn test_script_tool_is_non_idempotent() {
         let tool = get_tool("script_tool").expect("script_tool tool must exist");
         assert!(!tool.idempotent, "script_tool must not be idempotent");
-        assert_eq!(tool.schema_version, "1.2.0");
-        assert_eq!(tool.params.len(), 2);
+        assert_eq!(tool.schema_version, "1.8.0");
+        assert_eq!(tool.params.len(), 6);
         let param_names: Vec<_> = tool.params.iter().map(|p| p.name).collect();
         assert!(param_names.contains(&"script"));
         assert!(param_names.contains(&"ir"));
+        assert!(param_names.contains(&"doc"));
+        assert!(param_names.contains(&"output"));
+        assert!(param_names.contains(&"direct"));
+        assert!(param_names.contains(&"author"));
+        // the W8 additions are all optional
+        for p in tool.params.iter().filter(|p| p.name != "script") {
+            assert!(!p.required, "param '{}' must be optional", p.name);
+        }
     }
 }

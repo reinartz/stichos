@@ -16,7 +16,7 @@ pre-launch work done, P7-9 launch executed 2026-10-17 (v0.2.0). Track H code on
 branch `track-h-proposed` (Phase U unblock); main is clean.
 Decision **D27**, contract [`docs/contracts/C14-context-budget.md`](docs/contracts/C14-context-budget.md) +
 guide [`docs/implementation-guide-context-budget.md`](docs/implementation-guide-context-budget.md).
-**Last updated:** 2026-10-17 (v0.2.0 released; D18/D26 executed; D18 repo public; D29 Word tier = honest-absent; m6 re-anchored; 2350/0 tests; Phase-7 B/C/D complete; surface at HEAD: **24 verbs** / **24 tools**, C7 v1.7.0)
+**Last updated:** 2026-12-13 (lib-parity track W1–W10 complete; version **0.3.0** bumped in-tree — tag/publish pending owner action per `docs/release-playbook.md`; D30 xml_patch escape hatch added; release gate `tools/parity_gate.sh` green 9/9; surface: **25 verbs** / **27 tools**, schema 1.8.0. Prior: 2026-10-17 v0.2.0 released; D18/D26 executed; D29 Word tier = honest-absent)
 **Project root:** `/localdata/workspace/stichos`
 **Related:** [`brand.md`](brand.md) — identity, colour, typography, logo usage
 
@@ -471,6 +471,7 @@ Crate layout: `core` (IR + patch engine, dep-free) · `adapters-ooxml` · `adapt
 | D27 | **Context budget adopted as contract C14** (Phase 6 / M6, track CTX): summary-first responses (`inspect_document detail="summary"` default), URL-first images (`output="urls"` default → temp dir, 1 h TTL + startup sweep, `expiresAt`), caps `max_elements=100` / `max_pages=3` (5 for `annotate_pages`) / `max_ops=20` / `max_entries=10`, `dry_run` defaults to `true` with a ≤20-op preview on `apply_patch`/`edit_*`, `__budget { tokens_est, elements_count, image_count }` on every response; shipped as **C7 additive v1.6** | response bloat starves the reasoning turn — full inspect of a 50-page doc exceeds 50k tokens, a 150-DPI base64 page ≈1.5k vision tokens (§10); C14 targets one turn (≈4–8k); the context-side twin of P2/D6; schema changes additive-only, the **default flips are versioned at v1.6 with migration notes** | client feedback shows a default flip hurting real workflows, or an MCP-native pagination/streaming story supersedes C14 |
 | D28 | **Word tier = honest-absent** (Option D) — no commercial Word library; non-Windows uses LibreOffice fallback | zero added cost; no licensing complexity; preserves D2/D4 (pure-Rust, no C deps); shipping simplicity > feature parity at this stage | commercial productization requires consistent Word fidelity across platforms |
 | D29 | Word fidelity: Windows = MS Office COM (high-fidelity, COM-2..6); non-Windows = LibreOffice (best-effort) | honest baseline; no false marketing claims; users on non-Windows can self-host a Windows worker VM | — |
+| D30 | **`xml_patch` escape hatch accepted** (lib-parity W8; owner decision 2026-11-29) — additive `PatchOp::XmlPatch` (set_attr / append_child / remove) through a strict hand-rolled XPath subset, **zero new deps**; C10 policy-gated (MacroPartWrite → OOX-E-079), journaled, atomic all-or-nothing executor pre-pass, `validate` post-condition; unsupported XPath syntax refuses (OOX-E-077, never silently mis-evaluated), zero-match refuses (OOX-E-076, INV-2 no-silent-no-op); ODF refuses honestly (ODF-E-020) | D5's surgical doctrine cannot type every schema corner; a bounded, refused-by-default escape hatch keeps the op surface small while giving advanced users a byte-faithful route; D2/D4/D8 preserved (no new deps, pure Rust) | typed op families cover the long tail, or a real ODF raw-XML requirement forces the ODF route |
 
 ---
 
@@ -487,6 +488,7 @@ Crate layout: `core` (IR + patch engine, dep-free) · `adapters-ooxml` · `adapt
 | Vision cost model | current Claude vision docs | `⌈w/28⌉×⌈h/28⌉`; standard 1568 px / 1568 tokens; 4.7+ 2576 px / 4784; >20 images → stricter limits |
 | Icon survives 16px | librsvg raster, sizes 16–256, plus 12× nearest-neighbour zoom | full detail fails at 16px; tight tier legible → tiers adopted |
 | Wordmark geometry | PIL font metrics, Inter Medium | `y` span x 501.4–627.8, cap 168.0, descender 46.0 |
+| lib-parity release gate green on the 0.3.0 tree (W10, 2026-12-13) | `bash tools/parity_gate.sh` — capability-matrix two-way projection (CAPABILITIES ↔ support-matrix.md), 3 capability guards, 2 op-coverage nets, pyoracle vs built binary, corpus duplicate-part scan | 9/9 checks PASS (matrix 78↔78; guards ooxml 4 / odf 4 / pdf 5; pyoracle 115; 157 zip blobs, 0 duplicate entries). Full battery same day: workspace lib 2 784/0/2, all-targets 3 314/0/3, fmt + clippy clean, check-deps 0 errors, goldens 12/12 after re-bless for `rendered_by` 0.3.0 + stale W1 theme nodes |
 
 ---
 

@@ -117,7 +117,8 @@ pub fn gp_f_code_str(code: GpFCode) -> &'static str {
     }
 }
 
-/// Return the list of supported function names (v1.0.0 + P7-3 Tranche A).
+/// Return the list of supported function names
+/// (v1.0.0 + P7-3 Tranches A/B + F1–F4 + W4 formula-eval tranche).
 pub fn supported_functions() -> &'static [&'static str] {
     &[
         "SUM",
@@ -204,6 +205,10 @@ pub fn supported_functions() -> &'static [&'static str] {
         "HLOOKUP",
         "MATCH",
         "INDEX",
+        // W4 formula-eval tranche (0.3.0)
+        "COUNTIF",
+        "XIRR",
+        "XNPV",
     ]
 }
 
@@ -297,6 +302,21 @@ mod tests {
         assert!(is_supported_function("MATCH"));
         assert!(is_supported_function("HLOOKUP"));
         assert!(!is_supported_function("RANDBETWEEN"));
+    }
+
+    #[test]
+    fn test_w4_tranche_functions_supported() {
+        // W4 formula-eval tranche: COUNTIF, XIRR, XNPV
+        assert!(is_supported_function("COUNTIF"));
+        assert!(is_supported_function("countif"));
+        assert!(is_supported_function("XIRR"));
+        assert!(is_supported_function("xirr"));
+        assert!(is_supported_function("XNPV"));
+        assert!(is_supported_function("xnpv"));
+        // near-misses stay unsupported (exact-name matching)
+        assert!(!is_supported_function("COUNTIFS"));
+        assert!(!is_supported_function("XIRR2"));
+        assert!(!is_supported_function("XNPPV"));
     }
 
     #[test]

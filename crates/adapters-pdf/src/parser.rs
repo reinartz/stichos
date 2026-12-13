@@ -77,6 +77,11 @@ pub struct PdfDocumentData {
 impl PdfDocumentData {
     fn to_pdf_document(&self) -> PdfDocument {
         let (annotations, outlines, tagged) = self.extract_all();
+        // W7 A2: AcroForm fields + their diagnostics are part of the document
+        // pipeline now.  The XFA warning (PDF-W-004) rides along in
+        // `form_diagnostics` so it can never vanish: PdfReader::read surfaces
+        // it as a "diagnostic" node in the inspect IR tree.
+        let (form_fields, form_diagnostics) = crate::form::parse_acroform(self);
         PdfDocument {
             id: ElementId::content_anchored(
                 "pdf",
@@ -87,7 +92,8 @@ impl PdfDocumentData {
             metadata: self.metadata.clone(),
             annotations,
             outlines,
-            form_fields: vec![],
+            form_fields,
+            form_diagnostics,
             tagged_structure: tagged,
             signatures: self.signatures.clone(),
         }
@@ -1079,6 +1085,7 @@ fn mk_page(om: u32, pn: usize, dict: &BTreeMap<PdfName, PdfObject>) -> PdfPage {
             ),
         ),
         number: pn,
+        obj_num: om,
         width_pt: w,
         height_pt: h,
         text_with_bbox: vec![],
@@ -1149,8 +1156,61 @@ pub(crate) fn find_root_object(doc: &PdfDocumentData) -> Option<&PdfObject> {
     None
 }
 
-fn try_decompress(_d: &BTreeMap<PdfName, PdfObject>, data: &[u8]) -> Vec<u8> {
-    data.to_vec()
+/// Decompress a stream payload when — and only when — we can do so honestly.
+///
+/// Rules (ADR-0013 pre-approved `flate2` for this):
+/// - Only single-filter `FlateDecode` (zlib/RFC1950) is decoded: a `/Filter`
+///   that is `Name("FlateDecode")`, or an Array whose sole element is that
+///   name. Multi-filter chains and the legacy `/F` key are NOT supported —
+///   raw bytes are returned (limitation).
+/// - Image streams (`/Subtype /Image`) are never decompressed: text,
+///   redaction, and metadata paths never need image payloads.
+/// - Streams carrying `/DecodeParms` are skipped: predictor handling is out
+///   of scope, so decoding could produce garbage (limitation).
+/// - Decoded output is capped at 64 MiB; exceeding the cap (decompression
+///   bomb) or any inflate error returns the RAW bytes — never a panic, never
+///   a truncated result.
+///
+/// NOTE: on success the returned `PdfObject::Stream.data` holds DECOMPRESSED
+/// bytes while `dict` still advertises `/Filter /FlateDecode`. Consumers that
+/// WRITE streams back must re-compress (see redaction write path).
+fn try_decompress(dict: &BTreeMap<PdfName, PdfObject>, data: &[u8]) -> Vec<u8> {
+    use std::io::Read as _;
+
+    // Never decompress image payloads.
+    if let Some(PdfObject::Name(n)) = dict.get("Subtype") {
+        if n == "Image" {
+            return data.to_vec();
+        }
+    }
+    // Predictor / columns handling is out of scope: refuse to guess.
+    if dict.contains_key("DecodeParms") {
+        return data.to_vec();
+    }
+    // Single-filter FlateDecode only (Name form or one-element Array form).
+    let is_flate = match dict.get("Filter") {
+        Some(PdfObject::Name(n)) => n == "FlateDecode",
+        Some(PdfObject::Array(a)) => {
+            a.len() == 1 && matches!(&a[0], PdfObject::Name(n) if n == "FlateDecode")
+        }
+        _ => false,
+    };
+    if !is_flate {
+        return data.to_vec();
+    }
+
+    const MAX_DECODED: usize = 64 * 1024 * 1024;
+    let mut decoder = flate2::read::ZlibDecoder::new(data);
+    let mut out = Vec::new();
+    // Read cap+1 bytes: hitting cap+1 means the decoded stream exceeds the
+    // cap (bomb) -> fall back to raw instead of handing back truncated data.
+    let read_result = (&mut decoder)
+        .take(MAX_DECODED as u64 + 1)
+        .read_to_end(&mut out);
+    if read_result.is_err() || out.len() > MAX_DECODED {
+        return data.to_vec();
+    }
+    out
 }
 
 fn skip_ws(data: &[u8], pos: &mut usize) {
@@ -1190,41 +1250,125 @@ impl PdfReader {
         let text_by_page: std::collections::HashMap<usize, Vec<gp_core::ir::TextWithBbox>> =
             crate::text::extract_text_grouped_by_page(&doc_data);
 
+        // W7 D1: per-page annotation nodes, grouped by the annotation's own
+        // page attribution (PdfAnnotation.page_number, minted from the page
+        // tree walk).  Pages without annotations simply carry no such children.
+        let mut annots_by_page: HashMap<usize, Vec<&gp_core::ir::PdfAnnotation>> = HashMap::new();
+        for annot in &pd.annotations {
+            annots_by_page
+                .entry(annot.page_number)
+                .or_default()
+                .push(annot);
+        }
+
+        // W7 D2/D3: document-level form-field and outline nodes.  Fields have
+        // no reliable page attribution, so they hang off the root; outlines
+        // nest faithfully (PdfOutlineItem.children).  Empty vectors emit no
+        // nodes — no empty shells.
+        let form_field_nodes: Vec<TaggedNode> = pd
+            .form_fields
+            .iter()
+            .map(|f| TaggedNode {
+                id: f.id.clone(),
+                tag: "form_field".to_string(),
+                alt_text: Some(format!("{}:{}", f.name, f.field_type)),
+                bbox: f.rect,
+                children: vec![],
+            })
+            .collect();
+        let outline_nodes: Vec<TaggedNode> = pd.outlines.iter().map(outline_item_to_node).collect();
+
+        // W7 A2: form diagnostics (today only the PDF-W-004 XFA warning)
+        // surface as nodes — the honest minimum so an unsupported XFA form
+        // reaches the inspect output instead of vanishing.
+        let diagnostic_nodes: Vec<TaggedNode> = pd
+            .form_diagnostics
+            .iter()
+            .map(|d| TaggedNode {
+                id: ElementId::content_anchored(
+                    "pdf_diagnostic",
+                    &["diagnostic", &d.code],
+                    &d.message,
+                ),
+                tag: "diagnostic".to_string(),
+                alt_text: Some(format!("[{}] {}", d.code, d.message)),
+                bbox: None,
+                children: vec![],
+            })
+            .collect();
+
+        let mut root_children: Vec<TaggedNode> = pd
+            .pages
+            .iter()
+            .map(|pg| {
+                let mut children: Vec<TaggedNode> = text_by_page
+                    .get(&pg.number)
+                    .into_iter()
+                    .flatten()
+                    .map(|t| TaggedNode {
+                        id: t.id.clone(),
+                        tag: "text".to_string(),
+                        alt_text: Some(t.text.clone()),
+                        bbox: Some(t.bbox),
+                        children: vec![],
+                    })
+                    .collect();
+                for annot in annots_by_page.get(&pg.number).into_iter().flatten() {
+                    children.push(annotation_to_node(annot));
+                }
+                TaggedNode {
+                    id: pg.id.clone(),
+                    tag: "page".to_string(),
+                    alt_text: Some(format!(
+                        "Page {}: {:.0}x{:.0}pt",
+                        pg.number, pg.width_pt, pg.height_pt
+                    )),
+                    bbox: Some([0.0, 0.0, pg.width_pt, pg.height_pt]),
+                    children,
+                }
+            })
+            .collect();
+        root_children.extend(form_field_nodes);
+        root_children.extend(outline_nodes);
+        root_children.extend(diagnostic_nodes);
+
         Ok(gp_core::ir::IRDocument {
             ir_version: gp_core::ir::IR_VERSION.to_string(),
-            root: gp_core::ir::TaggedNode {
-                id: id.clone(),
+            root: TaggedNode {
+                id,
                 tag: "pdf".to_string(),
                 alt_text: None,
                 bbox: None,
-                children: pd
-                    .pages
-                    .iter()
-                    .map(|pg| gp_core::ir::TaggedNode {
-                        id: pg.id.clone(),
-                        tag: "page".to_string(),
-                        alt_text: Some(format!(
-                            "Page {}: {:.0}x{:.0}pt",
-                            pg.number, pg.width_pt, pg.height_pt
-                        )),
-                        bbox: Some([0.0, 0.0, pg.width_pt, pg.height_pt]),
-                        children: text_by_page
-                            .get(&pg.number)
-                            .into_iter()
-                            .flatten()
-                            .map(|t| gp_core::ir::TaggedNode {
-                                id: t.id.clone(),
-                                tag: "text".to_string(),
-                                alt_text: Some(t.text.clone()),
-                                bbox: Some(t.bbox),
-                                children: vec![],
-                            })
-                            .collect(),
-                    })
-                    .collect(),
+                children: root_children,
             },
             resolved_styles: None,
         })
+    }
+}
+
+/// W7 D1: an annotation as an inspect tree node (child of its page).
+fn annotation_to_node(a: &gp_core::ir::PdfAnnotation) -> TaggedNode {
+    let alt_text = match &a.contents {
+        Some(c) if !c.is_empty() => format!("{}: {}", a.annotation_type, c),
+        _ => a.annotation_type.clone(),
+    };
+    TaggedNode {
+        id: a.id.clone(),
+        tag: "annotation".to_string(),
+        alt_text: Some(alt_text),
+        bbox: a.rect,
+        children: vec![],
+    }
+}
+
+/// W7 D3: an outline item as an inspect tree node; children nest faithfully.
+fn outline_item_to_node(item: &gp_core::ir::PdfOutlineItem) -> TaggedNode {
+    TaggedNode {
+        id: item.id.clone(),
+        tag: "outline".to_string(),
+        alt_text: Some(item.title.clone()),
+        bbox: None,
+        children: item.children.iter().map(outline_item_to_node).collect(),
     }
 }
 impl Default for PdfReader {
@@ -1239,28 +1383,35 @@ impl Default for PdfReader {
 
 fn extract_annotations_from_doc(doc: &PdfDocumentData) -> Vec<PdfAnnotation> {
     let mut annotations = Vec::new();
+    // Page attribution goes through the page tree (PdfPage.obj_num): each
+    // annotation is credited to the one page whose dict references it.
+    //
+    // Ids carry the same (type, page, occurrence-ordinal) scheme as
+    // `annot::extract_annotations` (A2): every /Annots entry that resolves to
+    // a dictionary consumes the next ordinal for its (type, page) group, in
+    // array order, so both readers mint identical ids.
+    let mut ordinals: std::collections::HashMap<(String, usize), usize> =
+        std::collections::HashMap::new();
     for page in &doc.pages {
         let page_num = page.number;
-        for obj in doc.objects.values() {
-            if let Some(dict) = obj.as_stream_dict().or_else(|| obj.as_dict()) {
-                // Only process page objects that have MediaBox (leaf pages)
-                if !dict.contains_key("MediaBox") {
+        if let Some(annot_arr) = crate::annot::page_annots(doc, page) {
+            for annot_ref in annot_arr {
+                let annot_obj = resolve_reference(annot_ref, &doc.objects);
+                if annot_obj
+                    .as_stream_dict()
+                    .or_else(|| annot_obj.as_dict())
+                    .is_none()
+                {
                     continue;
                 }
-                if let Some(PdfObject::Name(name)) = dict.get("Type") {
-                    if name != "Page" {
-                        continue;
-                    }
-                } else {
-                    continue;
-                }
-                if let Some(PdfObject::Array(annot_arr)) = dict.get("Annots") {
-                    for annot_ref in annot_arr {
-                        let annot_obj = resolve_reference(annot_ref, &doc.objects);
-                        if let Some(a) = parse_single_annotation(annot_obj, page_num) {
-                            annotations.push(a);
-                        }
-                    }
+                let annot_type = crate::annot::annotation_type_of(annot_obj);
+                let ordinal = {
+                    let entry = ordinals.entry((annot_type, page_num)).or_insert(0);
+                    *entry += 1;
+                    *entry
+                };
+                if let Some(a) = parse_single_annotation(annot_obj, page_num, ordinal) {
+                    annotations.push(a);
                 }
             }
         }
@@ -1268,13 +1419,14 @@ fn extract_annotations_from_doc(doc: &PdfDocumentData) -> Vec<PdfAnnotation> {
     annotations
 }
 
-fn parse_single_annotation(obj: &PdfObject, page_num: usize) -> Option<PdfAnnotation> {
+fn parse_single_annotation(
+    obj: &PdfObject,
+    page_num: usize,
+    ordinal: usize,
+) -> Option<PdfAnnotation> {
     let dict = obj.as_stream_dict().or_else(|| obj.as_dict())?;
-    let annotation_type = match dict.get("Subtype") {
-        Some(PdfObject::Name(n)) => n.clone(),
-        Some(_) => "Unknown".to_string(),
-        None => "Unknown".to_string(),
-    };
+    // /Subtype may be a Name (/Highlight) or a literal String ((/Highlight)).
+    let annotation_type = crate::annot::annotation_type_of(obj);
     let rect = match dict.get("Rect") {
         Some(PdfObject::Array(arr)) => {
             if arr.len() >= 4 {
@@ -1295,10 +1447,18 @@ fn parse_single_annotation(obj: &PdfObject, page_num: usize) -> Option<PdfAnnota
         Some(PdfObject::Name(n)) => Some(n.clone()),
         _ => None,
     };
+    // A2b: same subtype→kind mapping as the annot reader, so `kind`
+    // never diverges between the two extraction paths.
+    let kind = crate::annot::subtype_to_kind(&annotation_type);
     let id = ElementId::content_anchored(
         "pdf_annotation",
-        &["annotation", &annotation_type, &page_num.to_string()],
-        &format!("page:{}:type:{}", page_num, annotation_type),
+        &[
+            "annotation",
+            &annotation_type,
+            &page_num.to_string(),
+            &ordinal.to_string(),
+        ],
+        &format!("page:{}:type:{}:{}", page_num, annotation_type, ordinal),
     );
     Some(PdfAnnotation {
         id,
@@ -1306,7 +1466,7 @@ fn parse_single_annotation(obj: &PdfObject, page_num: usize) -> Option<PdfAnnota
         page_number: page_num,
         rect,
         contents,
-        kind: None,
+        kind,
         author: None,
         date: None,
         quote: None,
@@ -1340,33 +1500,10 @@ fn extract_outline_from_doc(doc: &PdfDocumentData) -> Vec<PdfOutlineItem> {
         None => return Vec::new(),
     };
 
-    // Build a page number map: object_number -> page_number
-    let page_map: HashMap<u32, usize> = doc
-        .pages
-        .iter()
-        .flat_map(|p| {
-            // Find the object number for this page by matching MediaBox
-            for (num, obj) in &doc.objects {
-                if let Some(dict) = obj.as_stream_dict().or_else(|| obj.as_dict()) {
-                    if let Some(PdfObject::Name(name)) = dict.get("Type") {
-                        if name == "Page" {
-                            if let Some(PdfObject::Array(mb)) = dict.get("MediaBox") {
-                                if mb.len() >= 4
-                                    && (pdf_num(&mb[0]) - 0.0).abs() < 1.0
-                                    && (pdf_num(&mb[1]) - 0.0).abs() < 1.0
-                                    && (pdf_num(&mb[2]) - p.width_pt).abs() < 0.1
-                                    && (pdf_num(&mb[3]) - p.height_pt).abs() < 0.1
-                                {
-                                    return Some((*num, p.number));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            None
-        })
-        .collect();
+    // Build a page number map: object_number -> page_number. Exact mapping
+    // from the page tree (PdfPage.obj_num); the old MediaBox-dimension
+    // matching crossed pages of equal size.
+    let page_map: HashMap<u32, usize> = doc.pages.iter().map(|p| (p.obj_num, p.number)).collect();
 
     // Walk the outline tree from /First
     let mut result = Vec::new();
@@ -2180,5 +2317,449 @@ mod tests {
         // Data shorter than 6 bytes would previously cause saturating subtraction
         let short = b"1 0 obj";
         let _result = scan_indirect_objects(short);
+    }
+
+    // ------------------------------------------------------------------
+    // Stream decompression (W7 prerequisite D1)
+    // ------------------------------------------------------------------
+
+    /// Build a minimal 4-object PDF whose object 4 is a stream with the given
+    /// dict extras and raw payload. The parser retains the newline written
+    /// before `endstream` as part of the stream data, so tests compare
+    /// against `payload + b"\n"` for raw-fallback cases.
+    fn stream_obj_pdf(dict_extra: &str, payload: &[u8]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+        let o1 = b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_vec();
+        let o2 = b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_vec();
+        let o3 = b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>\nendobj\n".to_vec();
+        let mut o4 = format!(
+            "4 0 obj\n<< /Length {} {} >>\nstream\n",
+            payload.len(),
+            dict_extra
+        )
+        .into_bytes();
+        o4.extend_from_slice(payload);
+        o4.extend_from_slice(b"\nendstream\nendobj\n");
+        let mut offsets = Vec::new();
+        for o in [&o1, &o2, &o3, &o4] {
+            offsets.push(b.len());
+            b.extend_from_slice(o);
+        }
+        let xref_off = b.len();
+        b.extend_from_slice(b"xref\n0 5\n0000000000 65535 f \n");
+        for off in &offsets {
+            b.extend_from_slice(format!("{:010} 00000 n \n", off).as_bytes());
+        }
+        b.extend_from_slice(b"trailer\n<< /Size 5 /Root 1 0 R >>\n");
+        b.extend_from_slice(b"startxref\n");
+        b.extend_from_slice(format!("{}", xref_off).as_bytes());
+        b.extend_from_slice(b"\n%%EOF\n");
+        b
+    }
+
+    fn zlib_compress(data: &[u8]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    }
+
+    /// Fixture hygiene: a compressed payload containing object-boundary
+    /// keywords would fragment the byte scanner / xref re-parse, so the
+    /// round-trip and fallback tests refuse such payloads up front.
+    fn assert_scan_safe(compressed: &[u8]) {
+        assert!(
+            !compressed.windows(6).any(|w| w == b"endobj"),
+            "test fixture: compressed payload must not contain \"endobj\""
+        );
+        assert!(
+            !compressed.windows(9).any(|w| w == b"endstream"),
+            "test fixture: compressed payload must not contain \"endstream\""
+        );
+    }
+
+    #[test]
+    fn test_try_decompress_flate_roundtrip() {
+        let plaintext = b"BT /F1 12 Tf 72 740 Td (Page 1: stichos PDF fixture) Tj ET";
+        let compressed = zlib_compress(plaintext);
+        assert_scan_safe(&compressed);
+
+        // Name form: /Filter /FlateDecode
+        let doc = parse_pdf_data(&stream_obj_pdf("/Filter /FlateDecode", &compressed))
+            .expect("parse flate pdf");
+        match doc.objects.get(&4) {
+            Some(PdfObject::Stream { data, dict }) => {
+                assert_eq!(data, plaintext, "FlateDecode stream must round-trip");
+                assert!(
+                    matches!(dict.get("Filter"), Some(PdfObject::Name(n)) if n == "FlateDecode"),
+                    "dict must still advertise the filter"
+                );
+            }
+            other => panic!("expected stream object 4, got {:?}", other.is_some()),
+        }
+
+        // One-element Array form: /Filter [/FlateDecode]
+        let doc = parse_pdf_data(&stream_obj_pdf("/Filter [/FlateDecode]", &compressed))
+            .expect("parse array-filter flate pdf");
+        match doc.objects.get(&4) {
+            Some(PdfObject::Stream { data, .. }) => {
+                assert_eq!(data, plaintext, "array-form FlateDecode must round-trip");
+            }
+            other => panic!("expected stream object 4, got {:?}", other.is_some()),
+        }
+    }
+
+    #[test]
+    fn test_try_decompress_skips_image_streams() {
+        let plaintext = b"image payload that must stay compressed";
+        let compressed = zlib_compress(plaintext);
+        assert_scan_safe(&compressed);
+        let doc = parse_pdf_data(&stream_obj_pdf(
+            "/Subtype /Image /Filter /FlateDecode",
+            &compressed,
+        ))
+        .expect("parse image stream pdf");
+        match doc.objects.get(&4) {
+            Some(PdfObject::Stream { data, .. }) => {
+                let mut expected = compressed.clone();
+                expected.push(b'\n');
+                assert_eq!(
+                    *data, expected,
+                    "/Subtype /Image streams must NOT be decompressed"
+                );
+            }
+            other => panic!("expected stream object 4, got {:?}", other.is_some()),
+        }
+    }
+
+    #[test]
+    fn test_try_decompress_corrupt_flate_falls_back_to_raw() {
+        // Valid zlib header (0x78 0x9c) then an invalid deflate block type
+        // (BTYPE=11) — inflate must error and the raw bytes come back.
+        let corrupt: Vec<u8> = b"\x78\x9c\xff\xff\xff\xff".to_vec();
+        let doc =
+            parse_pdf_data(&stream_obj_pdf("/Filter /FlateDecode", &corrupt)).expect("parse ok");
+        match doc.objects.get(&4) {
+            Some(PdfObject::Stream { data, .. }) => {
+                let mut expected = corrupt.clone();
+                expected.push(b'\n');
+                assert_eq!(
+                    *data, expected,
+                    "corrupt flate must fall back to raw bytes, no panic"
+                );
+            }
+            other => panic!("expected stream object 4, got {:?}", other.is_some()),
+        }
+    }
+
+    #[test]
+    fn test_try_decompress_bomb_falls_back_to_raw() {
+        // > 64 MiB of zeros compresses to a tiny payload; the decoded-output
+        // cap must kick in and return the RAW bytes (no panic, no truncation).
+        let plaintext = vec![0u8; 65 * 1024 * 1024];
+        let compressed = zlib_compress(&plaintext);
+        assert!(
+            compressed.len() < 1024 * 1024,
+            "bomb payload must compress tiny, got {} bytes",
+            compressed.len()
+        );
+        assert_scan_safe(&compressed);
+        let doc =
+            parse_pdf_data(&stream_obj_pdf("/Filter /FlateDecode", &compressed)).expect("parse ok");
+        match doc.objects.get(&4) {
+            Some(PdfObject::Stream { data, .. }) => {
+                let mut expected = compressed.clone();
+                expected.push(b'\n');
+                assert_eq!(
+                    *data, expected,
+                    "decoded output over the 64 MiB cap must fall back to raw bytes"
+                );
+            }
+            other => panic!("expected stream object 4, got {:?}", other.is_some()),
+        }
+    }
+
+    #[test]
+    fn test_try_decompress_unsupported_filters_stay_raw() {
+        // Legacy /F key, multi-filter chains, and /DecodeParms (predictor)
+        // are out of scope: raw bytes must come back untouched.
+        let plaintext = b"payload behind an unsupported filter configuration";
+        let compressed = zlib_compress(plaintext);
+        assert_scan_safe(&compressed);
+        let mut expected = compressed.clone();
+        expected.push(b'\n');
+
+        let cases = [
+            stream_obj_pdf("/F /FlateDecode", &compressed),
+            stream_obj_pdf("/Filter [/FlateDecode /ASCIIHexDecode]", &compressed),
+            stream_obj_pdf(
+                "/Filter /FlateDecode /DecodeParms << /Predictor 12 >>",
+                &compressed,
+            ),
+        ];
+        for (i, pdf) in cases.into_iter().enumerate() {
+            let doc = parse_pdf_data(&pdf).unwrap_or_else(|e| panic!("parse case {i}: {e:?}"));
+            match doc.objects.get(&4) {
+                Some(PdfObject::Stream { data, .. }) => assert_eq!(
+                    data, &expected,
+                    "case {i}: unsupported filter config must stay raw"
+                ),
+                other => panic!(
+                    "case {i}: expected stream object 4, got {:?}",
+                    other.is_some()
+                ),
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // PdfPage.obj_num (W7 prerequisite D2b)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn test_page_obj_num_follows_page_tree() {
+        // Kids order [5 0 R 4 0 R]: page-tree order deliberately differs
+        // from object-number order, so obj_num must come from the tree walk.
+        let mut b = Vec::new();
+        b.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+        let o1 = b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n";
+        let o2 = b"2 0 obj\n<< /Type /Pages /Kids [5 0 R 4 0 R] /Count 2 >>\nendobj\n";
+        let o4 = b"4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n";
+        let o5 = b"5 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] >>\nendobj\n";
+        let mut offsets = Vec::new();
+        for o in [o1.as_slice(), o2.as_slice(), o4.as_slice(), o5.as_slice()] {
+            offsets.push(b.len());
+            b.extend_from_slice(o);
+        }
+        let xref_off = b.len();
+        b.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+        // entries for 1, 2, 3 (free), 4, 5
+        b.extend_from_slice(format!("{:010} 00000 n \n", offsets[0]).as_bytes());
+        b.extend_from_slice(format!("{:010} 00000 n \n", offsets[1]).as_bytes());
+        b.extend_from_slice(b"0000000000 65535 f \n");
+        b.extend_from_slice(format!("{:010} 00000 n \n", offsets[2]).as_bytes());
+        b.extend_from_slice(format!("{:010} 00000 n \n", offsets[3]).as_bytes());
+        b.extend_from_slice(b"trailer\n<< /Size 6 /Root 1 0 R >>\n");
+        b.extend_from_slice(b"startxref\n");
+        b.extend_from_slice(format!("{}", xref_off).as_bytes());
+        b.extend_from_slice(b"\n%%EOF\n");
+
+        let doc = parse_pdf_data(&b).expect("parse reversed-kids pdf");
+        assert_eq!(doc.pages.len(), 2);
+        assert_eq!(
+            (doc.pages[0].number, doc.pages[0].obj_num),
+            (1, 5),
+            "first page in tree order is object 5"
+        );
+        assert_eq!(
+            (doc.pages[1].number, doc.pages[1].obj_num),
+            (2, 4),
+            "second page in tree order is object 4"
+        );
+        assert!(
+            (doc.pages[0].width_pt - 595.0).abs() < 0.01,
+            "page 1 width comes from object 5"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Outline page map (W7 prerequisite D2: no MediaBox heuristic)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn test_outline_page_map_exact_obj_num_via_parser() {
+        // Two same-dimension pages with an outline item desting each: the
+        // parser-level page map must come from the page tree, not from
+        // MediaBox-dimension matching (which crosses same-size pages).
+        let mut b = Vec::new();
+        b.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+        let o1 = b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R >>\nendobj\n";
+        let o2 = b"2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>\nendobj\n";
+        let o3 = b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n";
+        let o4 = b"4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n";
+        let o5 = b"5 0 obj\n<< /Type /Outlines /First 6 0 R >>\nendobj\n";
+        let o6 = b"6 0 obj\n<< /Title (One) /Dest [3 0 R /Fit] /Next 7 0 R >>\nendobj\n";
+        let o7 = b"7 0 obj\n<< /Title (Two) /Dest [4 0 R /Fit] >>\nendobj\n";
+        let objs = [
+            o1.as_slice(),
+            o2.as_slice(),
+            o3.as_slice(),
+            o4.as_slice(),
+            o5.as_slice(),
+            o6.as_slice(),
+            o7.as_slice(),
+        ];
+        let mut offsets = Vec::new();
+        for o in objs {
+            offsets.push(b.len());
+            b.extend_from_slice(o);
+        }
+        let xref_off = b.len();
+        b.extend_from_slice(b"xref\n0 8\n0000000000 65535 f \n");
+        for off in &offsets {
+            b.extend_from_slice(format!("{:010} 00000 n \n", off).as_bytes());
+        }
+        b.extend_from_slice(b"trailer\n<< /Size 8 /Root 1 0 R >>\n");
+        b.extend_from_slice(b"startxref\n");
+        b.extend_from_slice(format!("{}", xref_off).as_bytes());
+        b.extend_from_slice(b"\n%%EOF\n");
+
+        let pd = parse_pdf(&b).expect("parse outline pdf");
+        assert_eq!(pd.outlines.len(), 2, "two top-level outline items");
+        assert_eq!(pd.outlines[0].title, "One");
+        assert_eq!(pd.outlines[0].page_number, 1, "dest obj 3 is page 1");
+        assert_eq!(pd.outlines[1].title, "Two");
+        assert_eq!(pd.outlines[1].page_number, 2, "dest obj 4 is page 2");
+    }
+
+    // ------------------------------------------------------------------
+    // W7 D: inspect tree nodes — annotations under pages, form fields /
+    // outlines / form diagnostics under the root.
+    // ------------------------------------------------------------------
+
+    /// Fixture PDF: one page carrying a Highlight annotation, a catalog with
+    /// /AcroForm (one text field) and /Outlines (one item titled "Chapter").
+    /// `xfa` adds /XFA to the AcroForm dict (diagnostic-node test).
+    fn annotated_form_outline_pdf(xfa: bool) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+        let acroform = if xfa {
+            b"8 0 obj\n<< /Fields [7 0 R] /XFA /xfa >>\nendobj\n".to_vec()
+        } else {
+            b"8 0 obj\n<< /Fields [7 0 R] >>\nendobj\n".to_vec()
+        };
+        let objs: [Vec<u8>; 8] = [
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R /AcroForm 8 0 R /Outlines 5 0 R >>\nendobj\n"
+                .to_vec(),
+            b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_vec(),
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [4 0 R] >>\nendobj\n".to_vec(),
+            b"4 0 obj\n<< /Type /Annot /Subtype /Highlight /Rect [10 700 200 720] /Contents (a note) /P 3 0 R >>\nendobj\n".to_vec(),
+            b"5 0 obj\n<< /Type /Outlines /First 6 0 R >>\nendobj\n".to_vec(),
+            b"6 0 obj\n<< /Title (Chapter) /Dest [3 0 R /Fit] >>\nendobj\n".to_vec(),
+            b"7 0 obj\n<< /FT /Tx /T (Name) /V () >>\nendobj\n".to_vec(),
+            acroform,
+        ];
+        let mut offsets = Vec::new();
+        for o in objs.iter() {
+            offsets.push(b.len());
+            b.extend_from_slice(o);
+        }
+        let xref_off = b.len();
+        b.extend_from_slice(b"xref\n0 9\n0000000000 65535 f \n");
+        for off in &offsets {
+            b.extend_from_slice(format!("{:010} 00000 n \n", off).as_bytes());
+        }
+        b.extend_from_slice(b"trailer\n<< /Size 9 /Root 1 0 R >>\n");
+        b.extend_from_slice(b"startxref\n");
+        b.extend_from_slice(format!("{}", xref_off).as_bytes());
+        b.extend_from_slice(b"\n%%EOF\n");
+        b
+    }
+
+    #[test]
+    fn test_pdf_reader_tree_has_annotation_form_and_outline_nodes() {
+        let ir = PdfReader::new()
+            .read(&annotated_form_outline_pdf(false))
+            .expect("fixture must parse");
+        assert_eq!(ir.root.tag, "pdf");
+
+        // Root children: 1 page + 1 form_field + 1 outline (no diagnostics —
+        // no XFA in this fixture; no empty shells for absent node kinds).
+        assert_eq!(
+            ir.root.children.len(),
+            3,
+            "root children: {:?}",
+            ir.root
+                .children
+                .iter()
+                .map(|c| c.tag.clone())
+                .collect::<Vec<_>>()
+        );
+        let page = ir
+            .root
+            .children
+            .iter()
+            .find(|c| c.tag == "page")
+            .expect("page");
+        let form_field = ir
+            .root
+            .children
+            .iter()
+            .find(|c| c.tag == "form_field")
+            .expect("form_field node");
+        let outline = ir
+            .root
+            .children
+            .iter()
+            .find(|c| c.tag == "outline")
+            .expect("outline node");
+        assert!(!ir.root.children.iter().any(|c| c.tag == "diagnostic"));
+
+        // The annotation hangs under its page, with type + contents in alt_text.
+        let annots: Vec<_> = page
+            .children
+            .iter()
+            .filter(|c| c.tag == "annotation")
+            .collect();
+        assert_eq!(annots.len(), 1, "page carries its annotation");
+        let alt = annots[0].alt_text.as_deref().unwrap_or("");
+        assert!(alt.contains("Highlight"), "alt_text has type: {}", alt);
+        assert!(alt.contains("a note"), "alt_text has contents: {}", alt);
+        assert_eq!(annots[0].bbox, Some([10.0, 700.0, 200.0, 720.0]));
+
+        // Form field node: name:type in alt_text, rect from the field.
+        assert_eq!(
+            form_field.alt_text.as_deref(),
+            Some("Name:text"),
+            "form_field alt_text is name:type"
+        );
+
+        // Outline node: faithful title.
+        assert_eq!(outline.alt_text.as_deref(), Some("Chapter"));
+        assert!(outline.children.is_empty());
+    }
+
+    /// XFA forms surface as "diagnostic" root nodes (A2: the PDF-W-004
+    /// warning must never vanish from the inspect output).
+    #[test]
+    fn test_pdf_reader_tree_has_xfa_diagnostic_node() {
+        let ir = PdfReader::new()
+            .read(&annotated_form_outline_pdf(true))
+            .expect("fixture must parse");
+        let diags: Vec<_> = ir
+            .root
+            .children
+            .iter()
+            .filter(|c| c.tag == "diagnostic")
+            .collect();
+        assert_eq!(diags.len(), 1, "XFA warning surfaces as a diagnostic node");
+        let alt = diags[0].alt_text.as_deref().unwrap_or("");
+        assert!(
+            alt.contains("PDF-W-004"),
+            "diagnostic carries the code: {}",
+            alt
+        );
+        // The page + form_field + outline nodes are still present.
+        assert!(ir.root.children.iter().any(|c| c.tag == "page"));
+        assert!(ir.root.children.iter().any(|c| c.tag == "form_field"));
+    }
+
+    /// A PDF without annotations / forms / outlines emits NO empty shells:
+    /// root children are pages only (the pre-W7 shape).
+    #[test]
+    fn test_pdf_reader_tree_no_empty_shells() {
+        let ir = PdfReader::new()
+            .read(&minimal_pdf())
+            .expect("minimal must parse");
+        assert!(
+            ir.root.children.iter().all(|c| c.tag == "page"),
+            "no form/outline/diagnostic shells: {:?}",
+            ir.root
+                .children
+                .iter()
+                .map(|c| c.tag.clone())
+                .collect::<Vec<_>>()
+        );
     }
 }

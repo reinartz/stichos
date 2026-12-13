@@ -71,19 +71,20 @@ so the feature-count comparison (C9 §6) does not apply.
    tracked features are preserved in the created documents.
 5. **chromium** has significantly higher latency (~800ms) due to Chromium process startup.
 
-## Native Path Limitation
+## Native Path Limitation (resolved 2026-12-05)
 
 The native IR→OOXML creation path (stichos create with --target / create-as-revisions)
-could not be measured via CLI in this run. The `create-as-revisions` path produces
+could not be measured via CLI at measurement time: the `create-as-revisions` path produced
 output documents with an empty `_rels/.rels` OPC relationships file, making them unreadable
 by LibreOffice for PDF rendering.
 
-**Root cause:** The `create_as_revisions` function in `engines/creation.rs` writes a new
-OOXML package but does not properly copy or generate the root `_rels/.rels` file that
-references the main document part.
+**Root cause (historical):** the create-as-revisions path wrote a new OOXML package without
+generating the root `_rels/.rels` relationships that reference the main document part.
 
-**Mitigation:** This is measured via unit tests in the `engines` crate. The `create_as_revisions`
-path is verified in P3-22 (create-as-revisions read-back) and P3-23 (create_document tool).
+**Resolution (W2.3):** `_rels/.rels` now carries officeDocument/core/app/thumbnail
+relationships. CLI probe confirmed LibreOffice converts create-as-revisions output to PDF.
+Unit tests remain in the `engines` crate (P3-22 create-as-revisions read-back, P3-23
+`create_document` tool), and W2 is recorded complete in `docs/lib-parity-plan.md`.
 
 ## OPS-02 Verification
 

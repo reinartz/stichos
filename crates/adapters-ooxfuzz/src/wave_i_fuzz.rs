@@ -257,6 +257,7 @@ pub fn presentation_inspect_empty() -> Presentation {
         slides: vec![],
         layouts: vec![],
         masters: vec![],
+        ..Default::default()
     }
 }
 
@@ -265,6 +266,7 @@ pub fn presentation_inspect_empty_slide() -> Presentation {
     let slide = Slide {
         id: ElementId::content_anchored("slide", &["s0"], ""),
         elements: vec![],
+        ..Default::default()
     };
     Presentation {
         ir_version: IR_VERSION.to_string(),
@@ -272,6 +274,7 @@ pub fn presentation_inspect_empty_slide() -> Presentation {
         slides: vec![slide],
         layouts: vec![],
         masters: vec![],
+        ..Default::default()
     }
 }
 
@@ -296,11 +299,13 @@ pub fn presentation_inspect_10k_shapes() -> Presentation {
             preset: None,
             fill_color: None,
             line_color: None,
+            ..Default::default()
         })
         .collect();
     let slide = Slide {
         id: ElementId::content_anchored("slide", &["s0"], ""),
         elements,
+        ..Default::default()
     };
     Presentation {
         ir_version: IR_VERSION.to_string(),
@@ -308,6 +313,7 @@ pub fn presentation_inspect_10k_shapes() -> Presentation {
         slides: vec![slide],
         layouts: vec![],
         masters: vec![],
+        ..Default::default()
     }
 }
 
@@ -316,6 +322,7 @@ pub fn presentation_inspect_shape_chain_500() -> Presentation {
     let mut slide = Slide {
         id: ElementId::content_anchored("slide", &["s0"], ""),
         elements: vec![],
+        ..Default::default()
     };
 
     // Build a chain: slide element -> shape0 -> shape1 -> ... -> shape499
@@ -348,6 +355,7 @@ pub fn presentation_inspect_shape_chain_500() -> Presentation {
             preset: None,
             fill_color: None,
             line_color: None,
+            ..Default::default()
         })
         .collect();
 
@@ -357,6 +365,7 @@ pub fn presentation_inspect_shape_chain_500() -> Presentation {
         slides: vec![slide],
         layouts: vec![],
         masters: vec![],
+        ..Default::default()
     }
 }
 
@@ -381,11 +390,13 @@ pub fn presentation_inspect_empty_text_shapes() -> Presentation {
             preset: None,
             fill_color: None,
             line_color: None,
+            ..Default::default()
         })
         .collect();
     let slide = Slide {
         id: ElementId::content_anchored("slide", &["s0"], ""),
         elements,
+        ..Default::default()
     };
     Presentation {
         ir_version: IR_VERSION.to_string(),
@@ -393,6 +404,7 @@ pub fn presentation_inspect_empty_text_shapes() -> Presentation {
         slides: vec![slide],
         layouts: vec![],
         masters: vec![],
+        ..Default::default()
     }
 }
 
@@ -419,6 +431,7 @@ pub fn presentation_inspect_many_layouts_masters() -> Presentation {
         slides: vec![],
         layouts,
         masters,
+        ..Default::default()
     }
 }
 
@@ -449,11 +462,13 @@ pub fn presentation_inspect_100_slides() -> Presentation {
                     preset: None,
                     fill_color: None,
                     line_color: None,
+                    ..Default::default()
                 })
                 .collect();
             Slide {
                 id: ElementId::content_anchored("slide", &[&format!("slide:{}", si)], ""),
                 elements,
+                ..Default::default()
             }
         })
         .collect();
@@ -463,6 +478,7 @@ pub fn presentation_inspect_100_slides() -> Presentation {
         slides,
         layouts: vec![],
         masters: vec![],
+        ..Default::default()
     }
 }
 
@@ -743,11 +759,13 @@ pub fn presentation_inspect_50_varied_slides() -> Presentation {
                     preset: None,
                     fill_color: None,
                     line_color: None,
+                    ..Default::default()
                 })
                 .collect();
             Slide {
                 id: ElementId::content_anchored("slide", &[&format!("slide:{}", si)], ""),
                 elements,
+                ..Default::default()
             }
         })
         .collect();
@@ -757,6 +775,7 @@ pub fn presentation_inspect_50_varied_slides() -> Presentation {
         slides,
         layouts: vec![],
         masters: vec![],
+        ..Default::default()
     }
 }
 

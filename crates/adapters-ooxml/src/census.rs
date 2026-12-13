@@ -1003,6 +1003,7 @@ mod tests {
                     preset: None,
                     fill_color: None,
                     line_color: None,
+                    ..Default::default()
                 },
                 SlideElement {
                     id: ElementId::content_anchored("e", &["text:1"], "World"),
@@ -1022,6 +1023,7 @@ mod tests {
                     preset: None,
                     fill_color: None,
                     line_color: None,
+                    ..Default::default()
                 },
                 SlideElement {
                     id: ElementId::content_anchored("e", &["ph:0"], "Title"),
@@ -1041,6 +1043,7 @@ mod tests {
                     preset: None,
                     fill_color: None,
                     line_color: None,
+                    ..Default::default()
                 },
                 SlideElement {
                     id: ElementId::content_anchored("e", &["draw:0"], "chart"),
@@ -1060,8 +1063,10 @@ mod tests {
                     preset: None,
                     fill_color: None,
                     line_color: None,
+                    ..Default::default()
                 },
             ],
+            ..Default::default()
         };
         let pres = Presentation {
             ir_version: IR_VERSION.to_string(),
@@ -1078,6 +1083,7 @@ mod tests {
                 name: "Office Theme".into(),
                 background_color: None,
             }],
+            ..Default::default()
         };
         let counts = census_presentation(&pres);
         assert_eq!(counts.presentation_slides, 1);
@@ -1116,7 +1122,9 @@ mod tests {
                         preset: None,
                         fill_color: None,
                         line_color: None,
+                        ..Default::default()
                     }],
+                    ..Default::default()
                 },
                 Slide {
                     id: ElementId::content_anchored("slide", &["s1"], "slide2.xml"),
@@ -1139,6 +1147,7 @@ mod tests {
                             preset: None,
                             fill_color: None,
                             line_color: None,
+                            ..Default::default()
                         },
                         SlideElement {
                             id: ElementId::content_anchored("e", &["tb:0"], "tbl"),
@@ -1158,12 +1167,15 @@ mod tests {
                             preset: None,
                             fill_color: None,
                             line_color: None,
+                            ..Default::default()
                         },
                     ],
+                    ..Default::default()
                 },
             ],
             layouts: vec![],
             masters: vec![],
+            ..Default::default()
         };
         let counts = census_presentation(&pres);
         assert_eq!(counts.presentation_slides, 2);
@@ -1375,10 +1387,13 @@ mod tests {
                     preset: None,
                     fill_color: None,
                     line_color: None,
+                    ..Default::default()
                 }],
+                ..Default::default()
             }],
             layouts: vec![],
             masters: vec![],
+            ..Default::default()
         };
         let budget = budget_from_presentation(&pres, &[]);
         assert_eq!(budget.confidence, 1.0);

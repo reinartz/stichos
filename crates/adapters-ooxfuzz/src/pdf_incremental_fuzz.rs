@@ -258,10 +258,16 @@ fn pdf_increment_annotation_injection() {
 fn pdf_increment_form_field_overflow() {
     let pdf = make_minimal_pdf();
 
-    // Create form field mutation with oversized value using the helper
+    // Create form field mutation with oversized value using the helper.
+    // W7: the helper now takes the field's original lopdf dict (Replace
+    // semantics); an empty base dict keeps this overflow probe focused on
+    // value size.
     let large_value = "X".repeat(10_000);
-    let form_field =
-        adapters_pdf::incremental::set_form_field_value((10, 0), large_value.clone(), "Tx");
+    let form_field = adapters_pdf::incremental::set_form_field_value(
+        (10, 0),
+        &adapters_pdf::incremental::BTreeVec::new(),
+        &large_value,
+    );
 
     let mutations = PdfMutationSet {
         mutations: vec![form_field],

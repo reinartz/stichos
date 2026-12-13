@@ -38,7 +38,7 @@ use crate::incremental::{
     detect_signatures, BTreeVec, IncrementalError, IncrementalWriter, PdfMutation, PdfMutationSet,
     PdfObjNum, WriteResult,
 };
-use crate::parser::PdfObject;
+use crate::parser::{PdfName, PdfObject};
 use crate::redact::RedactionOp;
 
 // ---------------------------------------------------------------------------
@@ -202,6 +202,10 @@ pub fn apply_annot_ops(
 ) -> Result<AnnotWriteResult, Vec<Diagnostic>> {
     // Step 1: Check writability.
     let writer = IncrementalWriter::new(source_bytes);
+    // Diagnostics recorded when a forced write proceeds over detected
+    // signatures (C13 policy override), merged into the final result.
+    let mut override_diags: Vec<Diagnostic> = Vec::new();
+    let mut override_sig_count = 0usize;
     if let Err(e) = writer.check_writable() {
         let diags: Vec<Diagnostic> = match e {
             IncrementalError::ParseError(d) => vec![d],
@@ -216,8 +220,11 @@ pub fn apply_annot_ops(
                     .collect::<Vec<_>>()
                     .join(", ");
                 if force {
-                    // C13: policy override — proceed but record GP-S-002
-                    vec![
+                    // C13: policy override — proceed with the mutation but
+                    // record GP-S-002 (do NOT refuse: the caller explicitly
+                    // accepted invalidating the signatures).
+                    override_sig_count = sig_count;
+                    override_diags = vec![
                         Diagnostic::new(
                             "GP-S-002",
                             Severity::Warning,
@@ -231,7 +238,9 @@ pub fn apply_annot_ops(
                             Severity::Info,
                             format!("{} signature(s) will be invalidated", sig_count),
                         ),
-                    ]
+                    ];
+                    // Fall through to mutation execution.
+                    Vec::new()
                 } else {
                     vec![Diagnostic::new(
                         "PDF-E-006",
@@ -245,7 +254,9 @@ pub fn apply_annot_ops(
             }
             IncrementalError::WriteError(d) => vec![d],
         };
-        return Ok(AnnotWriteResult::refused(diags, 0));
+        if !diags.is_empty() {
+            return Ok(AnnotWriteResult::refused(diags, 0));
+        }
     }
 
     // Step 2: Check for digital signatures (secondary check, GP-S-001).
@@ -292,8 +303,12 @@ pub fn apply_annot_ops(
         }
     }
 
-    // Step 3: Convert ops to PdfMutationSet.
-    let mutation_set = ops_to_mutations(source_bytes, existing_annotations, ops);
+    // Step 3: Convert ops to PdfMutationSet (plus diagnostics the ops
+    // produced — e.g. PDF-W-006 from a redaction that removed nothing).
+    let (mutation_set, mut op_diags) = ops_to_mutations(source_bytes, existing_annotations, ops);
+    // Forced-overwrite signature diagnostics precede op diagnostics.
+    let mut result_diags = override_diags;
+    result_diags.append(&mut op_diags);
 
     // Step 4: Compute IR diff preview (always computed for reporting).
     let ir_diff = if dry_run {
@@ -349,7 +364,11 @@ pub fn apply_annot_ops(
                 return Ok(AnnotWriteResult {
                     output: Vec::new(),
                     accepted: false,
-                    diagnostics: diags,
+                    diagnostics: {
+                        let mut all = result_diags;
+                        all.extend(diags);
+                        all
+                    },
                     annotations_changed: Vec::new(),
                     annotations_added: Vec::new(),
                     byte_diff: ByteDiffSummary {
@@ -357,7 +376,7 @@ pub fn apply_annot_ops(
                         output_size: 0,
                     },
                     ir_diff,
-                    signature_count: detected_sig_count,
+                    signature_count: detected_sig_count.max(override_sig_count),
                 });
             }
         }
@@ -368,7 +387,7 @@ pub fn apply_annot_ops(
     Ok(AnnotWriteResult {
         output,
         accepted: true,
-        diagnostics: Vec::new(),
+        diagnostics: result_diags,
         annotations_changed: changed_ids,
         annotations_added: added_ids,
         byte_diff: ByteDiffSummary {
@@ -376,8 +395,60 @@ pub fn apply_annot_ops(
             output_size,
         },
         ir_diff,
-        signature_count: detected_sig_count,
+        signature_count: detected_sig_count.max(override_sig_count),
     })
+}
+
+// ---------------------------------------------------------------------------
+// Redaction policy core
+// ---------------------------------------------------------------------------
+
+/// Redaction policy core shared by the CLI verb, the MCP tool, and the
+/// corpus sweep (INV-2: one policy, every entry point).
+///
+/// Policy order (ADR-0013):
+/// 1. The source must parse (`parse_pdf_data`); parse diagnostics propagate.
+/// 2. Encrypted PDFs refuse with PDF-E-008.
+/// 3. Signed PDFs refuse with PDF-E-007 unless `force` is set — with
+///    `force`, `apply_annot_ops` proceeds and records GP-S-002.
+/// 4. A single `AnnotOp::Redact` is applied; honest partial-failure
+///    diagnostics (PDF-W-006) ride along in the result.
+///
+/// `Err(diags)` is a hard refusal: no output bytes are produced.
+pub fn redact_route(
+    source_bytes: &[u8],
+    page: usize,
+    rect: [f64; 4],
+    fill: Option<String>,
+    dry_run: bool,
+    force: bool,
+) -> Result<AnnotWriteResult, Vec<Diagnostic>> {
+    // 1. Parse — also gives has_encryption and the annotation list.
+    let mut doc = crate::parser::parse_pdf_data(source_bytes)?;
+
+    // 2. Encryption refusal (redaction-specific code, not the writer's
+    //    PDF-E-003: the refusal happens before any incremental write).
+    if doc.has_encryption {
+        return Err(vec![Diagnostic::new(
+            "PDF-E-008",
+            Severity::Error,
+            "Redaction refused: PDF is encrypted".to_string(),
+        )]);
+    }
+
+    // 3. Signature refusal unless the caller explicitly overrides.
+    if !force && detect_signatures(source_bytes).is_some() {
+        return Err(vec![Diagnostic::new(
+            "PDF-E-007",
+            Severity::Error,
+            "Redaction refused: document has digital signatures (override with force)".to_string(),
+        )]);
+    }
+
+    // 4. Apply the redaction (content surgery + /Redaction marker).
+    let annotations = crate::annot::extract_annotations(&mut doc);
+    let ops = vec![AnnotOp::Redact { page, rect, fill }];
+    apply_annot_ops(source_bytes, &annotations, &ops, dry_run, force)
 }
 
 // ---------------------------------------------------------------------------
@@ -389,11 +460,17 @@ pub fn apply_annot_ops(
 /// For state changes (Resolve/Reject/Reopen), this finds the existing annotation
 /// in the PDF by matching its properties and creates a Replace mutation.
 /// For Add operations, this creates a new annotation object via `add_annotation`.
+/// For Redact operations, this performs content stream surgery (Replace on the
+/// page's content streams) plus a /Redaction annotation Add, and reports
+/// honest partial-failure diagnostics (PDF-W-006) alongside the mutations.
+///
+/// Returns the mutation set plus any diagnostics the ops produced; both are
+/// merged into the final `AnnotWriteResult`.
 fn ops_to_mutations(
-    _source_bytes: &[u8],
+    source_bytes: &[u8],
     existing_annotations: &[PdfAnnotation],
     ops: &[AnnotOp],
-) -> PdfMutationSet {
+) -> (PdfMutationSet, Vec<Diagnostic>) {
     // For state changes, we need to find the PDF object numbers of existing
     // annotations. Since the annot enumeration doesn't track PDF object numbers,
     // we use a simple matching approach: for now, create placeholder mutations
@@ -408,7 +485,8 @@ fn ops_to_mutations(
     // and track state-change ops for future object-number matching.
 
     let mut mutations = Vec::new();
-    let mut next_obj_num = compute_next_object_number(_source_bytes);
+    let mut diags: Vec<Diagnostic> = Vec::new();
+    let mut next_obj_num = compute_next_object_number(source_bytes);
 
     for op in ops {
         match op {
@@ -418,7 +496,7 @@ fn ops_to_mutations(
                 // we have the parsed PDF structure. For now, we use a
                 // placeholder approach and track what changed.
                 if let Some(obj_id) =
-                    find_annotation_object_id(_source_bytes, existing_annotations, op)
+                    find_annotation_object_id(source_bytes, existing_annotations, op)
                 {
                     let state = op.target_state().unwrap();
                     let dict = build_annotation_state_dict(state);
@@ -492,103 +570,130 @@ fn ops_to_mutations(
                 });
             }
             AnnotOp::Redact { page, rect, fill } => {
-                // Layer 2: content stream surgery using the internal parser
                 let redact_op = RedactionOp {
                     page: *page,
                     rect: *rect,
                     fill: fill.clone(),
                 };
 
-                // Use the internal parser to get raw stream data
-                if let Ok(doc_data) = crate::parser::parse_pdf_data(_source_bytes) {
-                    // Find content streams for the target page
-                    // Build page_num -> content_objnum map
-                    let mut page_content_map: std::collections::HashMap<usize, u32> =
-                        std::collections::HashMap::new();
-                    let mut page_order: Vec<(usize, u32)> = Vec::new();
+                let doc_data = match crate::parser::parse_pdf_data(source_bytes) {
+                    Ok(d) => d,
+                    Err(parse_diags) => {
+                        // Honest rejection: without a parsed document there is
+                        // no page to resolve and no stream to operate on.
+                        let detail: Vec<String> =
+                            parse_diags.iter().map(|d| d.message.clone()).collect();
+                        diags.push(Diagnostic::new(
+                            "PDF-W-006",
+                            Severity::Warning,
+                            format!(
+                                "Redaction on page {}: source PDF could not be parsed for content surgery ({}) — nothing applied",
+                                page,
+                                detail.join("; ")
+                            ),
+                        ));
+                        continue;
+                    }
+                };
 
-                    for (objnum, obj) in &doc_data.objects {
-                        if let Some(dict) = obj.as_stream_dict().or_else(|| obj.as_dict()) {
-                            if dict.contains_key("MediaBox") {
-                                if let Some(PdfObject::Name(name)) = dict.get("Type") {
-                                    if name == "Page" {
-                                        // Get /Contents reference
-                                        if let Some(contents) = dict.get("Contents") {
-                                            let content_num = match contents {
-                                                PdfObject::Reference { object_number, .. } => {
-                                                    *object_number
-                                                }
-                                                _ => continue,
-                                            };
-                                            page_order.push((*objnum as usize, content_num));
-                                        }
-                                    }
-                                }
+                // Resolve the page through the page tree (document order).
+                let pdf_page = doc_data.pages.iter().find(|p| p.number == *page);
+                let Some(pdf_page) = pdf_page else {
+                    // No annotation either: /P would reference a page that
+                    // does not exist in the tree.
+                    diags.push(Diagnostic::new(
+                        "PDF-W-006",
+                        Severity::Warning,
+                        format!(
+                            "Redaction page {} not found in the page tree (document has {} page(s)) — nothing applied",
+                            page,
+                            doc_data.pages.len()
+                        ),
+                    ));
+                    continue;
+                };
+                // Real /P target: the page dictionary's object number when
+                // known, with the legacy positional fallback for pages whose
+                // /Page dict could not be resolved during the walk.
+                let page_obj_num = if pdf_page.obj_num > 0 {
+                    pdf_page.obj_num
+                } else {
+                    (*page as u32) + 1
+                };
+
+                // Layer 2: content stream surgery.
+                let content_objs = crate::redact::page_content_streams(&doc_data, *page);
+                if content_objs.is_empty() {
+                    diags.push(Diagnostic::new(
+                        "PDF-W-006",
+                        Severity::Warning,
+                        format!(
+                            "Redaction page {} has no resolvable /Contents stream — annotation added as marker, no content surgery",
+                            page
+                        ),
+                    ));
+                } else {
+                    let mut total_removed = 0usize;
+                    for &content_obj in &content_objs {
+                        let (dict_src, data) = match doc_data.objects.get(&content_obj) {
+                            Some(PdfObject::Stream { dict, data }) => (dict, data),
+                            _ => continue,
+                        };
+                        let (redacted, removed) =
+                            crate::redact::redact_stream_with_report(data, &redact_op);
+                        total_removed += removed;
+                        let Some(mut new_data) = redacted else {
+                            continue;
+                        };
+                        // Normalise the payload to end with exactly one \n:
+                        // the incremental writer frames streams as
+                        // `stream\n<data>\nendstream`, and /Length must count
+                        // the data bytes only so strict readers (lopdf takes
+                        // /Length bytes, then an optional EOL, then
+                        // `endstream`) parse the replacement exactly.
+                        while matches!(new_data.last(), Some(b'\n') | Some(b'\r')) {
+                            new_data.pop();
+                        }
+                        new_data.push(b'\n');
+                        match pdf_stream_dict_to_lopdf(dict_src, new_data.len()) {
+                            Ok(lopdf_dict) => {
+                                mutations.push(PdfMutation::Replace {
+                                    object_id: (content_obj, 0),
+                                    dict: lopdf_dict,
+                                    data: Some(new_data),
+                                });
+                            }
+                            Err(what) => {
+                                diags.push(Diagnostic::new(
+                                    "PDF-W-006",
+                                    Severity::Warning,
+                                    format!(
+                                        "Redaction page {}: content stream {} left unchanged ({})",
+                                        page, content_obj, what
+                                    ),
+                                ));
                             }
                         }
                     }
-
-                    // Sort by object number to get consistent page numbering
-                    page_order.sort_by_key(|(pn, _)| *pn);
-
-                    // Map page numbers from doc.pages to content stream numbers
-                    for (idx, page) in doc_data.pages.iter().enumerate() {
-                        if idx < page_order.len() {
-                            page_content_map.insert(page.number, page_order[idx].1);
-                        }
-                    }
-
-                    // Apply redaction to matching content streams
-                    if let Some(&content_objnum) = page_content_map.get(&redact_op.page) {
-                        if let Some(PdfObject::Stream { data, .. }) =
-                            doc_data.objects.get(&content_objnum)
-                        {
-                            if let Ok(redacted) =
-                                crate::redact::redact_stream_data(data, &redact_op)
-                            {
-                                if redacted != *data {
-                                    let old_obj = (content_objnum, 0);
-                                    mutations.push(PdfMutation::Replace {
-                                        object_id: old_obj,
-                                        dict: BTreeMap::new(),
-                                        data: Some(redacted),
-                                    });
-                                    mutations.push(PdfMutation::Delete { object_id: old_obj });
-                                }
-                            }
-                        } else if let Some(PdfObject::Reference {
-                            object_number,
-                            generation,
-                        }) = doc_data.objects.get(&content_objnum)
-                        {
-                            if let Some(PdfObject::Stream { data, .. }) =
-                                doc_data.objects.get(object_number)
-                            {
-                                if let Ok(redacted) =
-                                    crate::redact::redact_stream_data(data, &redact_op)
-                                {
-                                    if redacted != *data {
-                                        let old_obj = (*object_number, *generation);
-                                        mutations.push(PdfMutation::Replace {
-                                            object_id: old_obj,
-                                            dict: BTreeMap::new(),
-                                            data: Some(redacted),
-                                        });
-                                        mutations.push(PdfMutation::Delete { object_id: old_obj });
-                                    }
-                                }
-                            }
-                        }
+                    if total_removed == 0 {
+                        diags.push(Diagnostic::new(
+                            "PDF-W-006",
+                            Severity::Warning,
+                            format!(
+                                "Redaction rect [{}, {}, {}, {}] on page {} matched no text — content unchanged, annotation added as marker",
+                                rect[0], rect[1], rect[2], rect[3], page
+                            ),
+                        ));
                     }
                 }
 
-                // Layer 1: add /Redaction annotation
-
-                // Layer 1: add /Redaction annotation
+                // Layer 1: /Redaction annotation (visual marker), added
+                // whenever the page resolved.
                 let annot_obj_id = next_obj_num;
                 next_obj_num.0 += 1;
 
                 let mut dict = BTreeMap::new();
+                dict.insert(b"Type".to_vec(), Object::Name(b"Annot".to_vec()));
                 dict.insert(b"Subtype".to_vec(), Object::Name(b"Redaction".to_vec()));
                 dict.insert(
                     b"Rect".to_vec(),
@@ -599,33 +704,14 @@ fn ops_to_mutations(
                         Object::Real(rect[3] as f32),
                     ]),
                 );
-                dict.insert(b"P".to_vec(), Object::Reference(((*page) as u32 + 1, 0)));
-
-                // /Contents
+                dict.insert(b"P".to_vec(), Object::Reference((page_obj_num, 0)));
                 dict.insert(
                     b"Contents".to_vec(),
                     Object::String(b"Redacted".to_vec(), lopdf::StringFormat::Literal),
                 );
-
-                // /Color (fill colour)
                 let color = fill.as_deref().unwrap_or("Black");
-                // Parse color — support "Black" -> [0, 0, 0], "#RRGGBB", etc.
                 let color_array = parse_color_to_array(color);
                 dict.insert(b"Color".to_vec(), Object::Array(color_array));
-
-                // /IM (ink annotations for redaction appearance)
-                // Default appearance: fill the rect with the color
-                let da = format!("/{} Do", color);
-                dict.insert(
-                    b"DA".to_vec(),
-                    Object::String(da.into_bytes(), lopdf::StringFormat::Literal),
-                );
-
-                // /OP (opaque — covers underlying content)
-                dict.insert(b"OP".to_vec(), Object::Boolean(true));
-
-                // /OPm (opacity)
-                dict.insert(b"OP".to_vec(), Object::Boolean(true));
 
                 mutations.push(PdfMutation::Add {
                     object_id: annot_obj_id,
@@ -636,7 +722,67 @@ fn ops_to_mutations(
         }
     }
 
-    PdfMutationSet { mutations }
+    (PdfMutationSet { mutations }, diags)
+}
+
+/// Convert an internal parsed stream dictionary to the lopdf representation
+/// used by incremental mutations.
+///
+/// Drops `/Filter`, `/DecodeParms` and any stale `/Length`: the internal
+/// parser hands back *decompressed* stream bytes, so keeping the filter would
+/// make readers try to inflate uncompressed data. `/Length` is set to the
+/// exact byte count of the new payload.
+fn pdf_stream_dict_to_lopdf(
+    dict: &BTreeMap<PdfName, PdfObject>,
+    length: usize,
+) -> Result<BTreeVec, String> {
+    let mut out: BTreeVec = BTreeMap::new();
+    for (key, value) in dict {
+        if key == "Filter" || key == "DecodeParms" || key == "Length" {
+            continue;
+        }
+        out.insert(key.clone().into_bytes(), pdf_object_to_lopdf(value)?);
+    }
+    out.insert(b"Length".to_vec(), Object::Integer(length as i64));
+    Ok(out)
+}
+
+/// Convert one internal [`PdfObject`] to `lopdf::Object`.
+///
+/// Inline dictionaries map to `lopdf::Object::Dictionary` (the incremental
+/// writer renders those back as inline `<<...>>` dicts).  Nested streams have
+/// no faithful `lopdf::Object` representation here — the writer would render
+/// their dict without the payload — so they are rejected with an honest error
+/// rather than silently dropped.
+pub(crate) fn pdf_object_to_lopdf(obj: &PdfObject) -> Result<Object, String> {
+    Ok(match obj {
+        PdfObject::Null => Object::Null,
+        PdfObject::Boolean(b) => Object::Boolean(*b),
+        PdfObject::Integer(i) => Object::Integer(*i),
+        PdfObject::Real(f) => Object::Real(*f as f32),
+        PdfObject::Name(n) => Object::Name(n.clone().into_bytes()),
+        PdfObject::String(s) => Object::String(s.clone(), lopdf::StringFormat::Literal),
+        PdfObject::Array(items) => Object::Array(
+            items
+                .iter()
+                .map(pdf_object_to_lopdf)
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        PdfObject::Reference {
+            object_number,
+            generation,
+        } => Object::Reference((*object_number, *generation as u16)),
+        PdfObject::Dict(entries) => {
+            let mut out = lopdf::Dictionary::new();
+            for (key, value) in entries {
+                out.set(key.clone(), pdf_object_to_lopdf(value)?);
+            }
+            Object::Dictionary(out)
+        }
+        PdfObject::Stream { .. } => {
+            return Err("nested stream has no lopdf::Object representation".to_string());
+        }
+    })
 }
 
 /// Try to find an existing annotation's PDF object number by matching properties.
@@ -1550,5 +1696,345 @@ mod tests {
                     .join("\n")
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Redaction route tests (W7 / ADR-0013)
+    // -----------------------------------------------------------------------
+
+    /// Assemble a PDF from object bodies (objects[i] is object i+1) with a
+    /// correct xref and trailer; `trailer_extra` is spliced into the trailer
+    /// dict (e.g. ` /Encrypt << /Filter /Standard >>`).
+    fn build_pdf(objects: &[Vec<u8>], trailer_extra: &[u8]) -> Vec<u8> {
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+        let mut offsets = Vec::new();
+        for obj in objects {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(obj);
+        }
+        let xref_start = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        for off in &offsets {
+            pdf.extend_from_slice(format!("{:010} 00000 n \n", off).as_bytes());
+        }
+        pdf.extend_from_slice(b"trailer\n<< /Size ");
+        pdf.extend_from_slice(format!("{}", objects.len() + 1).as_bytes());
+        pdf.extend_from_slice(b" /Root 1 0 R");
+        pdf.extend_from_slice(trailer_extra);
+        pdf.extend_from_slice(b" >>\n");
+        pdf.extend_from_slice(format!("startxref\n{}\n%%EOF\n", xref_start).as_bytes());
+        pdf
+    }
+
+    fn stream_obj(header: &str, content: &[u8]) -> Vec<u8> {
+        let mut o = format!("{}stream\n", header).into_bytes();
+        o.extend_from_slice(content);
+        o.extend_from_slice(b"\nendstream\nendobj\n");
+        o
+    }
+
+    /// Two-line uncompressed text page: "SECRET LINE" at y≈740, "KEEP LINE"
+    /// at y≈700 (font 12, so bboxes are [72,740,~145,728] and
+    /// [72,700,~139,688]).  `contents_value` overrides the page's /Contents
+    /// entry (default: single reference to object 4).
+    fn make_text_pdf(contents_value: Option<&str>) -> Vec<u8> {
+        let content = b"BT /F1 12 Tf 72 740 Td (SECRET LINE) Tj 0 -40 Td (KEEP LINE) Tj ET";
+        let header = format!("4 0 obj\n<< /Length {} >>\n", content.len());
+        let page_contents = contents_value.unwrap_or("4 0 R");
+        let page = format!(
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+             /Resources << >> /Contents {} >>\nendobj\n",
+            page_contents
+        );
+        build_pdf(
+            &[
+                "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+                    .as_bytes()
+                    .to_vec(),
+                "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n"
+                    .as_bytes()
+                    .to_vec(),
+                page.into_bytes(),
+                stream_obj(&header, content),
+            ],
+            b"",
+        )
+    }
+
+    fn text_of(pdf: &[u8]) -> String {
+        crate::text::extract_text_bytes(pdf)
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|i| i.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default()
+    }
+
+    /// (a) Text intersecting the rect is removed; text outside survives; the
+    /// /Redaction marker lands; output stays append-only and strictly parseable.
+    #[test]
+    fn test_redact_route_removes_intersecting_text() {
+        let pdf = make_text_pdf(None);
+        let result = redact_route(&pdf, 1, [0.0, 720.0, 612.0, 792.0], None, false, false)
+            .expect("unsigned, parseable source must be accepted");
+        assert!(result.accepted);
+        assert!(
+            result.output.starts_with(&pdf[..]),
+            "append-only prefix invariant"
+        );
+        assert!(
+            result.diagnostics.iter().all(|d| d.code != "PDF-W-006"),
+            "clean surgery must not warn: {:?}",
+            result.diagnostics
+        );
+
+        // Strict lopdf parse of the incremental output.
+        let doc = lopdf::Document::load_mem(&result.output).expect("output must parse");
+        // The replaced content stream (object 4) must carry an exact /Length
+        // and no stale /Filter (the parser hands back decompressed bytes).
+        if let Ok(lopdf::Object::Stream(stream)) = doc.get_object((4, 0)) {
+            assert!(
+                stream.dict.get(b"Filter").is_err(),
+                "replaced stream must not keep /Filter"
+            );
+            let declared = stream
+                .dict
+                .get(b"Length")
+                .ok()
+                .and_then(|o| o.as_i64().ok())
+                .expect("/Length present");
+            assert_eq!(
+                declared as usize,
+                stream.content.len(),
+                "/Length must match the payload exactly"
+            );
+        } else {
+            panic!("object 4 must still resolve to a stream");
+        }
+
+        let text = text_of(&result.output);
+        assert!(
+            !text.contains("SECRET"),
+            "SECRET must be redacted, got: {}",
+            text
+        );
+        assert!(text.contains("KEEP"), "KEEP must survive, got: {}", text);
+
+        // /Redaction marker annotation present on page 1.
+        let mut out_doc = crate::parser::parse_pdf_data(&result.output).expect("reparse");
+        let anns = crate::annot::extract_annotations(&mut out_doc);
+        assert!(
+            anns.iter().any(|a| a.annotation_type == "Redaction"),
+            "/Redaction marker must be added, got: {:?}",
+            anns.iter().map(|a| &a.annotation_type).collect::<Vec<_>>()
+        );
+        assert!(!result.annotations_added.is_empty());
+    }
+
+    /// (b) /Contents as an array with an empty first member: surgery must
+    /// reach the real (second) stream.
+    #[test]
+    fn test_redact_route_contents_array_empty_first() {
+        let content = b"BT /F1 12 Tf 72 740 Td (SECRET LINE) Tj ET";
+        let header = format!("4 0 obj\n<< /Length {} >>\n", content.len());
+        let pdf = build_pdf(
+            &[
+                "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+                    .as_bytes()
+                    .to_vec(),
+                "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n"
+                    .as_bytes()
+                    .to_vec(),
+                "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+                 /Resources << >> /Contents [5 0 R 4 0 R] >>\nendobj\n"
+                    .as_bytes()
+                    .to_vec(),
+                stream_obj(&header, content),
+                "5 0 obj\n<< /Length 0 >>\nstream\n\nendstream\nendobj\n"
+                    .as_bytes()
+                    .to_vec(),
+            ],
+            b"",
+        );
+        // Sanity: the fixture itself extracts the text pre-redaction.
+        assert!(text_of(&pdf).contains("SECRET"));
+
+        let result = redact_route(&pdf, 1, [0.0, 700.0, 612.0, 792.0], None, false, false)
+            .expect("must be accepted");
+        assert!(result.accepted);
+        assert!(
+            result.diagnostics.iter().all(|d| d.code != "PDF-W-006"),
+            "array-/Contents surgery must succeed: {:?}",
+            result.diagnostics
+        );
+        let text = text_of(&result.output);
+        assert!(
+            !text.contains("SECRET"),
+            "SECRET must be redacted, got: {}",
+            text
+        );
+    }
+
+    /// (c) Rect that intersects no text: accepted, PDF-W-006, marker added,
+    /// content untouched.
+    #[test]
+    fn test_redact_route_no_text_in_rect_warns() {
+        let pdf = make_text_pdf(None);
+        let result = redact_route(&pdf, 1, [0.0, 0.0, 10.0, 10.0], None, false, false)
+            .expect("must be accepted");
+        assert!(result.accepted);
+        assert!(
+            result.diagnostics.iter().any(|d| d.code == "PDF-W-006"),
+            "no-op rect must warn PDF-W-006: {:?}",
+            result.diagnostics
+        );
+        assert_eq!(
+            result.annotations_added.len(),
+            1,
+            "marker annotation must still be added"
+        );
+        let text = text_of(&result.output);
+        assert!(text.contains("SECRET") && text.contains("KEEP"));
+    }
+
+    /// (d) Page absent from the tree: PDF-W-006, no annotation, no mutation,
+    /// output identical to source.
+    #[test]
+    fn test_redact_route_page_not_found() {
+        let pdf = make_text_pdf(None);
+        let result = redact_route(&pdf, 99, [0.0, 0.0, 612.0, 792.0], None, false, false)
+            .expect("honest W-006 is still an accepted run");
+        assert!(result.accepted);
+        assert!(
+            result.diagnostics.iter().any(|d| d.code == "PDF-W-006"),
+            "missing page must warn PDF-W-006"
+        );
+        assert!(
+            result.annotations_added.is_empty(),
+            "no annotation may be added for an unresolvable page"
+        );
+        assert_eq!(
+            result.output, pdf,
+            "nothing applied — output must equal source"
+        );
+    }
+
+    /// (e) Page without a resolvable /Contents: PDF-W-006 + marker annotation.
+    #[test]
+    fn test_redact_route_no_contents_warns() {
+        let pdf = build_pdf(
+            &[
+                "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+                    .as_bytes()
+                    .to_vec(),
+                "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n"
+                    .as_bytes()
+                    .to_vec(),
+                "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+                 /Resources << >> >>\nendobj\n"
+                    .as_bytes()
+                    .to_vec(),
+            ],
+            b"",
+        );
+        let result = redact_route(&pdf, 1, [0.0, 0.0, 612.0, 792.0], None, false, false)
+            .expect("must be accepted");
+        assert!(result.accepted);
+        assert!(
+            result.diagnostics.iter().any(|d| d.code == "PDF-W-006"),
+            "missing /Contents must warn PDF-W-006"
+        );
+        assert_eq!(result.annotations_added.len(), 1);
+    }
+
+    /// (f) Signed document: refusal PDF-E-007 without force; with force the
+    /// write proceeds and records GP-S-002.
+    #[test]
+    fn test_redact_route_signed_refusal_and_force() {
+        let mut pdf = make_text_pdf(None);
+        // Inject a signature marker object between trailer and startxref
+        // (offsets before the injection point stay valid, so the file still
+        // parses; detect_signatures is a byte scan).
+        let inject_at = pdf.len() - b"startxref".len();
+        pdf.splice(
+            inject_at..inject_at,
+            b"\n5 0 obj\n<< /Filter /Adobe.PPKMS /V 6 0 R >>\nendobj\n"
+                .iter()
+                .copied(),
+        );
+
+        let refused = redact_route(&pdf, 1, [0.0, 700.0, 612.0, 792.0], None, false, false)
+            .expect_err("signed document must refuse without force");
+        assert!(
+            refused.iter().any(|d| d.code == "PDF-E-007"),
+            "refusal must carry PDF-E-007: {:?}",
+            refused
+        );
+
+        let forced = redact_route(&pdf, 1, [0.0, 700.0, 612.0, 792.0], None, false, true)
+            .expect("force must proceed");
+        assert!(forced.accepted);
+        assert!(
+            forced.diagnostics.iter().any(|d| d.code == "GP-S-002"),
+            "forced write must record GP-S-002: {:?}",
+            forced.diagnostics
+        );
+        assert!(forced.signature_count >= 1);
+        assert!(forced.output.starts_with(&pdf[..]));
+        let text = text_of(&forced.output);
+        assert!(
+            !text.contains("SECRET"),
+            "forced redaction must still remove text"
+        );
+    }
+
+    /// (g) Encrypted document: refusal PDF-E-008 at the route level.
+    #[test]
+    fn test_redact_route_encrypted_refused() {
+        let encrypted = encrypted_rebuild(make_text_pdf(None));
+        let refused = redact_route(
+            &encrypted,
+            1,
+            [0.0, 700.0, 612.0, 792.0],
+            None,
+            false,
+            false,
+        )
+        .expect_err("encrypted document must refuse");
+        assert!(
+            refused.iter().any(|d| d.code == "PDF-E-008"),
+            "refusal must carry PDF-E-008: {:?}",
+            refused
+        );
+    }
+
+    fn encrypted_rebuild(pdf: Vec<u8>) -> Vec<u8> {
+        // Re-emit the fixture with /Encrypt spliced into the trailer dict.
+        let trailer_at = pdf
+            .windows(b" /Root 1 0 R".len())
+            .position(|w| w == b" /Root 1 0 R")
+            .expect("trailer /Root present");
+        let mut out = pdf[..trailer_at].to_vec();
+        out.extend_from_slice(b" /Encrypt << /Filter /Standard >>");
+        out.extend_from_slice(&pdf[trailer_at..]);
+        out
+    }
+
+    /// (h) Dry run: accepted, output identical to source, no file semantics.
+    #[test]
+    fn test_redact_route_dry_run() {
+        let pdf = make_text_pdf(None);
+        let result = redact_route(&pdf, 1, [0.0, 720.0, 612.0, 792.0], None, true, false)
+            .expect("dry run must be accepted");
+        assert!(result.accepted);
+        assert_eq!(result.output, pdf, "dry run must not alter bytes");
+        assert!(result.ir_diff.is_some(), "dry run previews the IR diff");
+        let text = text_of(&result.output);
+        assert!(text.contains("SECRET"), "dry run must not redact");
     }
 }

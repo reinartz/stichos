@@ -14,6 +14,7 @@ mod apply_tool;
 mod budget_enforcer;
 mod diff_tool;
 mod doctor_tool;
+mod form;
 mod inspect;
 mod journal_tool;
 mod open_tool;
@@ -303,6 +304,34 @@ enum Command {
         #[arg(long, default_value = "agent")]
         author: String,
 
+        /// Core property: creator
+        #[arg(long)]
+        creator: Option<String>,
+
+        /// Core property: title
+        #[arg(long)]
+        title: Option<String>,
+
+        /// Core property: subject
+        #[arg(long)]
+        subject: Option<String>,
+
+        /// Core property: keywords
+        #[arg(long)]
+        keywords: Option<String>,
+
+        /// Core property: category
+        #[arg(long)]
+        category: Option<String>,
+
+        /// Extended property: company
+        #[arg(long)]
+        company: Option<String>,
+
+        /// Extended property: manager
+        #[arg(long)]
+        manager: Option<String>,
+
         /// Apply directly without tracked-revisions
         #[arg(long)]
         direct: bool,
@@ -318,6 +347,21 @@ enum Command {
         /// IR document as JSON file.
         #[arg(long)]
         ir: Option<std::path::PathBuf>,
+        /// Attach a document to the script's `doc` handle (W8 document API:
+        /// doc.add_paragraph / ws.append / prs.add_slide / doc.xml_patch +
+        /// doc.commit()). With a doc attached, `apply_patch` executes against
+        /// THAT document (the path argument is a consistency check).
+        #[arg(long)]
+        doc: Option<std::path::PathBuf>,
+        /// Output path for committed document bytes (default: <stem>.edited.<ext> beside the source).
+        #[arg(long, short = 'o')]
+        output: Option<std::path::PathBuf>,
+        /// Apply committed docx edits directly without tracked revisions (default: tracked).
+        #[arg(long)]
+        direct: bool,
+        /// Author name for revision markup.
+        #[arg(long, default_value = "agent")]
+        author: String,
         /// Maximum number of operations (default: 1000000).
         #[arg(long, default_value = "1000000")]
         max_ops: u64,
@@ -363,6 +407,12 @@ enum Command {
         /// Subcommand: list or resolve.
         #[command(subcommand)]
         command: annots::AnnotsCommand,
+    },
+    /// List or fill PDF AcroForm fields (W7).
+    Form {
+        /// Subcommand: list or fill.
+        #[command(subcommand)]
+        command: form::FormCommand,
     },
     /// Start a review session for a document.
     Review {
@@ -457,22 +507,32 @@ enum Command {
     /// - Content-type mismatch: .potx files have `template.main+xml`; converting
     ///   to .pptx requires `presentation.main+xml` (done by `create --template`).
     ///
-    /// COM is mandatory for slide deletion because PowerPoint rewrites internal
-    /// slide-id assignments, relationship indices, and layout references that
-    /// cannot be safely done via static ZIP manipulation.
+    /// Slide deletion (`--delete-leading`) runs in pure Rust by default
+    /// (W5 `PptxDeleteSlide` package surgery: sldIdLst + rels + part cascade,
+    /// post-commit OPC validation). Pass `--com` to route deletion through
+    /// PowerPoint COM instead — COM rewrites internal slide-id assignments,
+    /// relationship indices, and layout references itself, and is the only
+    /// route that also performs the PDF/PNG exports (Windows + `ms-office`
+    /// feature; off-Windows it fails honestly with ENG-E-010).
     Finish {
         /// Path to the staged .pptx file (output of `create --template`).
         #[arg(long)]
         staged: std::path::PathBuf,
-        /// Number of leading slides to delete (back-to-front via COM).
+        /// Number of leading slides to delete (back-to-front; pure Rust
+        /// unless `--com`). The staged file is rewritten in place.
         #[arg(long, default_value = "0")]
         delete_leading: u32,
-        /// Export to PDF as well. Path defaults to <staged>.pdf.
+        /// Export to PDF as well. Path defaults to <staged>.pdf. COM route
+        /// only — the pure-Rust route reports the request but does not
+        /// render (use `render`).
         #[arg(long)]
         pdf: bool,
         /// Directory to export slide PNGs into (per-slide PNG export via COM).
         #[arg(long)]
         png_dir: Option<std::path::PathBuf>,
+        /// Route slide deletion through PowerPoint COM (Windows only).
+        #[arg(long)]
+        com: bool,
         /// Output as JSON.
         #[arg(long, short = 'j')]
         json: bool,
@@ -668,6 +728,13 @@ async fn main() -> Result<()> {
             dry_run,
             target,
             author,
+            creator,
+            title,
+            subject,
+            keywords,
+            category,
+            company,
+            manager,
             direct,
             json,
         } => {
@@ -680,6 +747,13 @@ async fn main() -> Result<()> {
                 dry_run,
                 target.as_deref(),
                 &author,
+                creator.as_deref(),
+                title.as_deref(),
+                subject.as_deref(),
+                keywords.as_deref(),
+                category.as_deref(),
+                company.as_deref(),
+                manager.as_deref(),
                 direct,
                 json,
             )
@@ -688,11 +762,26 @@ async fn main() -> Result<()> {
         Command::Script {
             script,
             ir,
+            doc,
+            output,
+            direct,
+            author,
             max_ops,
             max_size,
             json,
         } => {
-            cmd_script(&script, ir.as_deref(), max_ops, max_size, json).await?;
+            cmd_script(
+                &script,
+                ir.as_deref(),
+                max_ops,
+                max_size,
+                doc.as_deref(),
+                output.as_deref(),
+                direct,
+                &author,
+                json,
+            )
+            .await?;
         }
         Command::Update {
             channel,
@@ -708,6 +797,9 @@ async fn main() -> Result<()> {
         }
         Command::Annots { command } => {
             annots::handle_annots(command).await?;
+        }
+        Command::Form { command } => {
+            form::handle_form(command).await?;
         }
         Command::Review {
             path,
@@ -757,9 +849,10 @@ async fn main() -> Result<()> {
             delete_leading,
             pdf,
             png_dir,
+            com,
             json,
         } => {
-            cmd_finish(&staged, delete_leading, pdf, png_dir.as_deref(), json)?;
+            cmd_finish(&staged, delete_leading, pdf, png_dir.as_deref(), com, json)?;
         }
     }
 
@@ -1030,6 +1123,13 @@ async fn cmd_create(
     dry_run: bool,
     target: Option<&std::path::Path>,
     author: &str,
+    creator: Option<&str>,
+    title: Option<&str>,
+    subject: Option<&str>,
+    keywords: Option<&str>,
+    category: Option<&str>,
+    company: Option<&str>,
+    manager: Option<&str>,
     direct: bool,
     json: bool,
 ) -> Result<()> {
@@ -1047,19 +1147,20 @@ async fn cmd_create(
     };
 
     // Validate: format required
-    let target_format = format.context("must provide --format (docx, odt, pdf, xlsx, or pptx)")?;
+    let target_format =
+        format.context("must provide --format (docx, odt, pdf, xlsx, pptx, ods, or odp)")?;
 
     // Validate: source_type required
     let source_type_str = source_type.context(
-        "must provide --source-type (markdown, html, typ, spreadsheet, or presentation)",
+        "must provide --source-type (markdown, html, typ, spreadsheet, presentation, csv, or markdown-table)",
     )?;
 
     // Validate format
     match target_format {
-        "docx" | "odt" | "pdf" | "xlsx" | "pptx" => {}
+        "docx" | "odt" | "pdf" | "xlsx" | "pptx" | "ods" | "odp" => {}
         _ => {
             bail!(
-                "invalid format '{}': must be one of: docx, odt, pdf, xlsx, pptx",
+                "invalid format '{}': must be one of: docx, odt, pdf, xlsx, pptx, ods, odp",
                 target_format
             );
         }
@@ -1067,10 +1168,11 @@ async fn cmd_create(
 
     // Validate source_type
     match source_type_str {
-        "markdown" | "html" | "typ" | "spreadsheet" | "presentation" => {}
+        "markdown" | "html" | "typ" | "spreadsheet" | "presentation" | "csv" | "markdown-table" => {
+        }
         _ => {
             bail!(
-                "invalid source_type '{}': must be one of: markdown, html, typ, spreadsheet, presentation",
+                "invalid source_type '{}': must be one of: markdown, html, typ, spreadsheet, presentation, csv, markdown-table",
                 source_type_str
             );
         }
@@ -1125,8 +1227,31 @@ async fn cmd_create(
     // Convert target path to string
     let target_path = target.map(|p| p.to_string_lossy().to_string());
 
+    // Build optional document properties (W2.5)
+    let properties = if creator.is_some()
+        || title.is_some()
+        || subject.is_some()
+        || keywords.is_some()
+        || category.is_some()
+        || company.is_some()
+        || manager.is_some()
+    {
+        Some(gp_core::ir::Properties {
+            creator: creator.map(str::to_string),
+            title: title.map(str::to_string),
+            subject: subject.map(str::to_string),
+            keywords: keywords.map(str::to_string),
+            category: category.map(str::to_string),
+            company: company.map(str::to_string),
+            manager: manager.map(str::to_string),
+            ..Default::default()
+        })
+    } else {
+        None
+    };
+
     // Call the unified creation API
-    let result = engines::creation::create_document(
+    let result = engines::creation::create_document_with_properties(
         input,
         &source_type_str,
         &target_format,
@@ -1135,6 +1260,7 @@ async fn cmd_create(
         target_path.as_deref(),
         author,
         direct,
+        properties.as_ref(),
     );
 
     // Handle result
@@ -1224,11 +1350,16 @@ async fn cmd_create(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn cmd_script(
     script_path: &std::path::Path,
     ir_path: Option<&std::path::Path>,
     max_ops: u64,
     max_size: usize,
+    doc_path: Option<&std::path::Path>,
+    output_path: Option<&std::path::Path>,
+    direct: bool,
+    author: &str,
     json: bool,
 ) -> Result<()> {
     // Parse optional IR file
@@ -1238,8 +1369,16 @@ async fn cmd_script(
         None
     };
 
+    // W8 — optional document attachment for the script's `doc` handle
+    let doc_req = doc_path.map(|p| script_tool::ScriptDocRequest {
+        path: p,
+        output: output_path,
+        direct,
+        author,
+    });
+
     let result_json =
-        script_tool::run_script_cli(script_path, ir_json.as_deref(), max_ops, max_size)?;
+        script_tool::run_script_cli(script_path, ir_json.as_deref(), max_ops, max_size, doc_req)?;
     let result_json = budget_enforcer::stamp_envelope(result_json);
 
     if json {
@@ -1260,6 +1399,9 @@ async fn cmd_script(
             if !journal_ids.is_empty() {
                 eprintln!("  journal entries: {}", journal_ids.len());
             }
+        }
+        if let Some(out_path) = result_json.get("output_path").and_then(|o| o.as_str()) {
+            eprintln!("  output written: {}", out_path);
         }
         if let Some(diagnostics) = result_json.get("diagnostics").and_then(|d| d.as_array()) {
             for diag in diagnostics {
@@ -1887,8 +2029,33 @@ async fn cmd_serve(transport: &str, port: u16) -> Result<()> {
                     let max_ops: u64 = args["max_ops"].as_u64().unwrap_or(1_000_000);
                     let max_size: usize = args["max_size"].as_u64().unwrap_or(524288) as usize;
 
-                    let result = script_tool::run_script_cli(&tmp, ir_json, max_ops, max_size)
-                        .map_err(|e| e.to_string())?;
+                    // W8 — optional document attachment for the `doc` handle.
+                    let doc_path = args
+                        .get("doc")
+                        .and_then(|v| v.as_str())
+                        .map(std::path::PathBuf::from);
+                    let out_path = args
+                        .get("output")
+                        .and_then(|v| v.as_str())
+                        .map(std::path::PathBuf::from);
+                    let direct = args
+                        .get("direct")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let author = args
+                        .get("author")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("agent");
+                    let doc_req = doc_path.as_deref().map(|p| script_tool::ScriptDocRequest {
+                        path: p,
+                        output: out_path.as_deref(),
+                        direct,
+                        author,
+                    });
+
+                    let result =
+                        script_tool::run_script_cli(&tmp, ir_json, max_ops, max_size, doc_req)
+                            .map_err(|e| e.to_string())?;
 
                     // Clean up temp file
                     let _ = std::fs::remove_file(&tmp);
@@ -2223,6 +2390,99 @@ async fn cmd_serve(transport: &str, port: u16) -> Result<()> {
                         "dry_run": dry_run,
                     })))
                 }
+                "redact_region" => {
+                    let path = args["path"]
+                        .as_str()
+                        .ok_or_else(|| "missing required field: path".to_string())?
+                        .to_string();
+                    let page = args["page"]
+                        .as_u64()
+                        .ok_or_else(|| "missing or invalid required field: page".to_string())?
+                        as usize;
+                    let rect_arr = args["rect"]
+                        .as_array()
+                        .ok_or_else(|| "missing required field: rect".to_string())?;
+                    if rect_arr.len() != 4 {
+                        return Err(
+                            "rect must have exactly 4 numbers: [x1, y1, x2, y2]".to_string()
+                        );
+                    }
+                    let mut rect = [0f64; 4];
+                    for (slot, v) in rect.iter_mut().zip(rect_arr.iter()) {
+                        *slot = v
+                            .as_f64()
+                            .ok_or_else(|| "rect entries must be numbers".to_string())?;
+                    }
+                    let fill = args["fill"].as_str().map(String::from);
+                    let output = args["output"].as_str().map(String::from);
+                    let dry_run = args["dry_run"].as_bool().unwrap_or(false);
+                    let force = args["force"].as_bool().unwrap_or(false);
+
+                    // Same policy core as the CLI verb: refusals (PDF-E-007 /
+                    // PDF-E-008) surface as Err with the codes in the message.
+                    let result = annots::redact_region(
+                        &path,
+                        page,
+                        rect,
+                        fill.as_deref(),
+                        output.as_deref(),
+                        dry_run,
+                        force,
+                    )
+                    .map_err(|e| e.to_string())?;
+
+                    Ok(budget_enforcer::stamp_envelope(result))
+                }
+                "list_form_fields" => {
+                    let path = args["path"]
+                        .as_str()
+                        .ok_or_else(|| "missing required field: path".to_string())?
+                        .to_string();
+
+                    // Read-only and idempotent: refusals here are parse
+                    // failures only; the codes ride in the message.
+                    let result = form::list_form_fields(&path).map_err(|e| e.to_string())?;
+
+                    Ok(budget_enforcer::stamp_envelope(result))
+                }
+                "fill_form_field" => {
+                    let path = args["path"]
+                        .as_str()
+                        .ok_or_else(|| "missing required field: path".to_string())?
+                        .to_string();
+                    let field = args["field"]
+                        .as_str()
+                        .ok_or_else(|| "missing required field: field".to_string())?
+                        .to_string();
+                    let value = args["value"]
+                        .as_str()
+                        .ok_or_else(|| "missing required field: value".to_string())?
+                        .to_string();
+                    // `obj_num` is the alternative selector: when present it
+                    // addresses the field by object number, `field` is unused.
+                    let selector = match args["obj_num"].as_u64() {
+                        Some(num) => adapters_pdf::form_fill::FieldSelector::ObjNum(num as u32),
+                        None => adapters_pdf::form_fill::FieldSelector::Name(field),
+                    };
+                    let output = args["output"].as_str().map(String::from);
+                    let dry_run = args["dry_run"].as_bool().unwrap_or(false);
+                    let force = args["force"].as_bool().unwrap_or(false);
+
+                    // Same policy core as the CLI verb: refusals
+                    // (PDF-E-011 / PDF-E-007 / PDF-E-013) surface as Err with
+                    // the codes in the message.
+                    let result = form::fill_form_field(
+                        &path,
+                        &selector,
+                        &value,
+                        output.as_deref(),
+                        dry_run,
+                        force,
+                    )
+                    .map_err(|refusal| refusal.message)?;
+
+                    Ok(budget_enforcer::stamp_envelope(result))
+                }
                 "sign_document" => {
                     let path = match args.get("path") {
                         Some(serde_json::Value::String(s)) => s.clone(),
@@ -2396,9 +2656,12 @@ fn cmd_schema(json: bool) {
         ("resolve_annotations", &stamped),
         ("sign_document", &stamped),
         ("validate_package", &stamped),
+        ("redact_region", &stamped),
+        ("list_form_fields", &stamped),
+        ("fill_form_field", &stamped),
     ]);
     if failures.is_empty() {
-        println!("All 24 tools envelope-compliant.");
+        println!("All 27 tools envelope-compliant.");
     } else {
         for (tool, errs) in &failures {
             eprintln!("FAIL: {}: {}", tool, errs.join(", "));
@@ -2533,7 +2796,7 @@ fn cmd_schema(json: bool) {
 
     // Summary
     println!("\n=== Gate C Envelope Summary ===");
-    println!("C14 envelope stamp: applied to all 24 MCP tool responses");
+    println!("C14 envelope stamp: applied to all 25 MCP tool responses");
     println!(">20-image requests: rejected (truncated to 20 with budget_exceeded flag)");
     println!("Dimension clamp: 2000px per side enforced");
 }
@@ -2928,17 +3191,74 @@ fn cmd_validate(path: &std::path::Path, json: bool) -> Result<()> {
     Ok(())
 }
 
+/// Count the slides in .pptx bytes: the `<p:sldId>` entries in
+/// `<p:sldIdLst>` — the semantic slide list `PptxDeleteSlide` ordinals
+/// resolve against. Falls back to counting `ppt/slides/slideN.xml` parts
+/// when presentation.xml is missing, unparsable, or has no sldIdLst.
+fn count_pptx_slides(bytes: &[u8]) -> usize {
+    use adapters_ooxml::xml::XmlNode;
+    let pkg = match adapters_ooxml::opc::parse_opc(bytes) {
+        Ok(p) => p,
+        Err(_) => return 0,
+    };
+    if let Some(part) = pkg.parts.iter().find(|p| p.uri == "ppt/presentation.xml") {
+        if let Ok(doc) = adapters_ooxml::xml::parse_xml(&part.data) {
+            let mut count = None;
+            fn walk(node: &XmlNode, count: &mut Option<usize>) {
+                if let XmlNode::Element { name, children, .. } = node {
+                    if name.local_name == "sldIdLst" {
+                        *count = Some(
+                            children
+                                .iter()
+                                .filter(|c| {
+                                    matches!(
+                                        c,
+                                        XmlNode::Element { name, .. }
+                                            if name.local_name == "sldId"
+                                    )
+                                })
+                                .count(),
+                        );
+                        return;
+                    }
+                    for c in children {
+                        walk(c, count);
+                    }
+                }
+            }
+            walk(&doc.root, &mut count);
+            if let Some(n) = count {
+                return n;
+            }
+        }
+    }
+    pkg.parts
+        .iter()
+        .filter(|p| {
+            p.uri.starts_with("ppt/slides/") && p.uri.ends_with(".xml") && !p.uri.contains("_rels")
+        })
+        .count()
+}
+
 /// Handle the `stichos finish` subcommand.
 ///
-/// Deletes leading sample slides from a .pptx via PowerPoint COM, with optional
-/// PDF and PNG export. This is the second step in the POTX→PPTX workflow:
-///   1. `stichos create --template <file.potx> --out <file.pptx>` (static POTX→PPTX)
-///   2. `stichos finish --staged <file.pptx> --delete-leading <n>` (COM slide removal)
+/// Finalizes a staged .pptx: validates OPC integrity and, with
+/// `--delete-leading`, removes the leading sample slides — the second step
+/// in the POTX→PPTX workflow:
+///
+/// 1. `stichos create --template <file.potx> --out <file.pptx>` (static conversion)
+/// 2. `stichos finish --staged <file.pptx> --delete-leading <n>` (slide removal)
+///
+/// Deletion runs in pure Rust by default (W5 `PptxDeleteSlide` package
+/// surgery, post-commit OPC validation, staged file rewritten in place);
+/// `--com` routes it through PowerPoint COM instead (Windows + `ms-office`
+/// feature only — the sole route that also performs the PDF/PNG exports).
 fn cmd_finish(
     staged: &std::path::Path,
     delete_leading: u32,
     export_pdf: bool,
     png_dir: Option<&std::path::Path>,
+    com: bool,
     json: bool,
 ) -> Result<()> {
     let staged_str = staged.to_string_lossy().to_string();
@@ -2973,24 +3293,124 @@ fn cmd_finish(
         std::process::exit(1);
     }
 
+    // Slide deletion (W5): pure-Rust PptxDeleteSlide surgery by default;
+    // COM route via --com. The staged file is rewritten IN PLACE.
+    let route = if com { "com" } else { "rust" };
+    let mut delete_result: Option<engines::ms_office::DeleteSlidesResult> = None;
+    let mut delete_error: Option<Vec<gp_core::diagnostics::Diagnostic>> = None;
+
+    if delete_leading > 0 {
+        if com {
+            // COM route: PowerPoint performs the deletion itself (and can
+            // export). Off Windows / without the `ms-office` feature the
+            // engine fails honestly with ENG-E-010.
+            let pdf_path_owned = export_pdf.then(|| staged.with_extension("pdf"));
+            let pdf_arg: Option<String> = pdf_path_owned
+                .as_deref()
+                .map(|p| p.to_string_lossy().into_owned());
+            match engines::ms_office::delete_slides_first_n(
+                &staged_str,
+                delete_leading,
+                pdf_arg.as_deref(),
+            ) {
+                Ok(r) => delete_result = Some(r),
+                Err(diags) => delete_error = Some(diags),
+            }
+        } else {
+            // Pure-Rust route: one PptxDeleteSlide op per leading slide, in
+            // reverse ordinal order. Ordinals resolve against the ORIGINAL
+            // deck (slide_order is computed once per write), so each op
+            // removes exactly the slide it names.
+            let slide_count = count_pptx_slides(&bytes);
+            if delete_leading as usize > slide_count {
+                delete_error = Some(vec![gp_core::diagnostics::Diagnostic::new(
+                    "CLI-E-001",
+                    gp_core::diagnostics::Severity::Error,
+                    format!(
+                        "finish: --delete-leading {} exceeds the presentation's slide count ({}) — refusing",
+                        delete_leading, slide_count
+                    ),
+                )]);
+            } else {
+                let ops: Vec<gp_core::patch::PatchOp> = (0..delete_leading)
+                    .rev()
+                    .map(|k| gp_core::patch::PatchOp::PptxDeleteSlide {
+                        slide_id: k.to_string(),
+                    })
+                    .collect();
+                let config = gp_core::executor::ExecutorConfig {
+                    revisions: false,
+                    dry_run: false,
+                    author: None,
+                    policy: None,
+                    force_signature_invalidation: false,
+                };
+                let executor = adapters_ooxml::executor::OoxmlExecutor::new(config);
+                let result = executor.execute(&bytes, gp_core::executor::FormatType::Pptx, &ops);
+                if !result.accepted || result.output.is_empty() {
+                    delete_error = Some(result.diagnostics);
+                } else {
+                    std::fs::write(staged, &result.output).with_context(|| {
+                        format!("failed to write staged file: {}", staged.display())
+                    })?;
+                    delete_result = Some(engines::ms_office::DeleteSlidesResult {
+                        saved_path: staged_str.clone(),
+                        deleted_count: delete_leading,
+                        remaining_slides: slide_count as u32 - delete_leading,
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some(diags) = delete_error {
+        let errors: Vec<_> = diags
+            .iter()
+            .filter(|d| d.severity == gp_core::diagnostics::Severity::Error)
+            .collect();
+        if json {
+            let error_json = serde_json::json!({
+                "status": "delete_failed",
+                "staged": staged_str,
+                "delete_leading": delete_leading,
+                "route": route,
+                "problems": errors,
+            });
+            println!("{}", serde_json::to_string_pretty(&error_json)?);
+        } else {
+            eprintln!(
+                "finish: {} — slide deletion failed ({} error(s))",
+                staged.display(),
+                errors.len()
+            );
+            for diag in &errors {
+                eprintln!("  [{}] {}: {}", diag.code, diag.severity, diag.message);
+            }
+        }
+        std::process::exit(1);
+    }
+
     if json {
         let mut result = serde_json::json!({
             "status": "ok",
             "staged": staged_str,
             "delete_leading": delete_leading,
+            "route": route,
             "validation": {
                 "ok": true,
                 "problem_count": validation_diags.len(),
             },
         });
-
+        if let Some(r) = &delete_result {
+            result["deleted"] = r.deleted_count.into();
+            result["slides_remaining"] = r.remaining_slides.into();
+        }
         if export_pdf {
             result["export_pdf"] = true.into();
         }
         if let Some(dir) = png_dir {
             result["png_dir"] = dir.to_string_lossy().to_string().into();
         }
-
         println!("{}", serde_json::to_string_pretty(&result)?);
     } else {
         eprintln!(
@@ -2999,18 +3419,21 @@ fn cmd_finish(
             delete_leading
         );
         eprintln!("  validation: {} checks passed", validation_diags.len());
+        if let Some(r) = &delete_result {
+            eprintln!(
+                "  deleted {} leading slide(s) via {} — {} remaining (rewritten in place)",
+                r.deleted_count, route, r.remaining_slides
+            );
+        }
         if export_pdf {
             eprintln!("  export_pdf: yes");
         }
         if let Some(dir) = png_dir {
             eprintln!("  png_dir: {}", dir.display());
         }
-
         if delete_leading == 0 {
             eprintln!("  note: no slides to delete (delete-leading=0)");
             eprintln!("  POTX→PPTX conversion is complete. Sample slides remain.");
-        } else {
-            eprintln!("  note: slide deletion requires PowerPoint COM (stub on this platform)");
         }
     }
 
@@ -3051,6 +3474,9 @@ mod tests {
             "resolve_annotations",
             "sign_document",
             "validate_package",
+            "redact_region",
+            "list_form_fields",
+            "fill_form_field",
         ];
 
         for tool in &all_tool_names {

@@ -887,6 +887,94 @@ fn resolve_sheet_part(package: &OpcPackage, sheet_id: &str) -> Result<String, Ve
     )])
 }
 
+/// W8 script support: extent of the FIRST sheet (workbook order).
+///
+/// Returns `(sheet name, worksheet part URI, max 1-based row index)`. The row
+/// index is the highest `r` attribute among the sheet's `<row>` elements (0
+/// when the sheet has no rows). Read-only — used by the `script` tool's
+/// `ws.append` row tracker.
+///
+/// Part resolution follows the read path (`read_sheets` + `resolve_sheet_part`)
+/// so the returned URI is exactly the part `read_xlsx` reads from, normalized
+/// to the FULL package part URI (rels targets may be relative — e.g.
+/// `worksheets/sheet1.xml` — and the XmlPatch op requires an exact URI).
+///
+/// Rows without an `r` attribute are not counted (Excel always writes it; v1
+/// limitation). Errors: `OOX-E-021` when the workbook has no sheets or the
+/// resolved part is missing/ambiguous; parser diagnostics when the part does
+/// not parse.
+pub fn first_sheet_extent(
+    package: &OpcPackage,
+) -> Result<(String, String, usize), Vec<Diagnostic>> {
+    let sheets = read_sheets(package)?;
+    let (name, sheet_id) = sheets.first().cloned().ok_or_else(|| {
+        vec![Diagnostic::new(
+            "OOX-E-021",
+            Severity::Error,
+            "workbook has no sheets — cannot resolve a worksheet part",
+        )]
+    })?;
+    let candidate = resolve_sheet_part(package, &sheet_id)?;
+    let part_uri = normalize_part_uri(package, &candidate).ok_or_else(|| {
+        vec![Diagnostic::new(
+            "OOX-E-021",
+            Severity::Error,
+            format!(
+                "worksheet part '{}' resolved but not found in the package",
+                candidate
+            ),
+        )]
+    })?;
+    let part = find_part(package, &part_uri)?;
+    let doc = parse_xml(&part.data)?;
+    let mut max_row = 0usize;
+    scan_max_row(&doc.root, &mut max_row);
+    Ok((name, part_uri, max_row))
+}
+
+/// Normalize a candidate part URI to the exact package part URI.
+///
+/// Exact match wins; otherwise a UNIQUE suffix match (`/<candidate>`) is
+/// accepted (rels targets are workbook-relative). Ambiguous or missing → None.
+fn normalize_part_uri(package: &OpcPackage, candidate: &str) -> Option<String> {
+    if package.parts.iter().any(|p| p.uri == candidate) {
+        return Some(candidate.to_string());
+    }
+    let suffixed = format!("/{}", candidate);
+    let mut matches = package
+        .parts
+        .iter()
+        .map(|p| p.uri.as_str())
+        .filter(|u| u.ends_with(&suffixed));
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        return None; // ambiguous
+    }
+    Some(first.to_string())
+}
+
+/// Recursively collect the highest `r` attribute among `<row>` elements.
+fn scan_max_row(node: &XmlNode, max_row: &mut usize) {
+    if let XmlNode::Element {
+        name,
+        attributes,
+        children,
+        ..
+    } = node
+    {
+        if name.local_name == "row" {
+            if let Some(r) = get_attr(attributes, "r") {
+                if let Ok(n) = r.parse::<usize>() {
+                    *max_row = (*max_row).max(n);
+                }
+            }
+        }
+        for child in children {
+            scan_max_row(child, max_row);
+        }
+    }
+}
+
 // ===========================================================================
 // Worksheet → Sheet IR
 // ===========================================================================
@@ -3684,5 +3772,32 @@ mod tests {
         assert_eq!(runs[0].text, back[0].text);
         assert_eq!(runs[0].bold, back[0].bold);
         assert_eq!(runs[1].strikethrough, back[1].strikethrough);
+    }
+
+    /// W8: first_sheet_extent resolves the first sheet's part URI (normalized
+    /// to the full package URI) and scans the max 1-based row index.
+    #[test]
+    fn first_sheet_extent_simple() {
+        let data = create_xlsx_simple();
+        let pkg = parse_opc(&data).expect("parse");
+        let (name, part_uri, max_row) = first_sheet_extent(&pkg).expect("extent");
+        assert_eq!(name, "Sheet1");
+        assert_eq!(part_uri, "xl/worksheets/sheet1.xml");
+        assert_eq!(max_row, 2);
+    }
+
+    /// W8: a workbook with no sheets refuses with OOX-E-021 (never a silent
+    /// default).
+    #[test]
+    fn first_sheet_extent_no_sheets_refuses() {
+        let data = create_xlsx_empty_worksheets();
+        let pkg = parse_opc(&data).expect("parse");
+        let err = first_sheet_extent(&pkg).expect_err("must refuse");
+        assert_eq!(err[0].code, "OOX-E-021");
+        assert!(
+            err[0].message.contains("no sheets"),
+            "msg: {}",
+            err[0].message
+        );
     }
 }

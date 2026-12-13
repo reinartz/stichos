@@ -73,37 +73,41 @@ pub fn generate_g5_report(pdf_path: &std::path::Path) -> Result<G5Report, Vec<Di
 fn extract_text_from_doc_data(doc_data: &PdfDocumentData) -> Vec<TextWithBbox> {
     let mut results: Vec<TextWithBbox> = Vec::new();
     let mut seen_content: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    let page_objnums: Vec<u32> = find_page_objnums(doc_data);
 
-    for (idx, &page_objnum) in page_objnums.iter().enumerate() {
-        let page_num = idx + 1;
-        if let Some(obj) = doc_data.objects.get(&page_objnum) {
-            let contents_ref = extract_contents_ref(obj);
-            if let Some(content_objnum) = contents_ref {
-                if !seen_content.insert(content_objnum) {
-                    continue;
-                }
-                if let Some(PdfObject::Stream {
-                    data: stream_data, ..
-                }) = doc_data.objects.get(&content_objnum)
-                {
-                    let text_items = parse_content_stream(stream_data);
-                    for item in text_items {
-                        let preview = if item.text.len() > 8 {
-                            &item.text[..8]
-                        } else {
-                            &item.text
-                        };
-                        results.push(TextWithBbox {
-                            id: ElementId::content_anchored(
-                                "text",
-                                &["page", &page_num.to_string(), preview],
-                                &format!("{}:{}:{}", page_num, item.x0, item.text),
-                            ),
-                            text: item.text.clone(),
-                            bbox: item.bbox(),
-                        });
-                    }
+    // Walk the page tree in document order — never object-number order: the
+    // /Kids array defines reading order and may list page objects in any
+    // object-number order.  `PdfPage.number` is the tree position assigned by
+    // the walk; `obj_num` is the /Page dictionary's object number.
+    for pdf_page in &doc_data.pages {
+        let page_num = pdf_page.number;
+        let obj = match doc_data.objects.get(&pdf_page.obj_num) {
+            Some(o) => o,
+            None => continue,
+        };
+        for content_objnum in extract_contents_refs(obj) {
+            if !seen_content.insert(content_objnum) {
+                continue;
+            }
+            if let Some(PdfObject::Stream {
+                data: stream_data, ..
+            }) = doc_data.objects.get(&content_objnum)
+            {
+                let text_items = parse_content_stream(stream_data);
+                for item in text_items {
+                    let preview = if item.text.len() > 8 {
+                        &item.text[..8]
+                    } else {
+                        &item.text
+                    };
+                    results.push(TextWithBbox {
+                        id: ElementId::content_anchored(
+                            "text",
+                            &["page", &page_num.to_string(), preview],
+                            &format!("{}:{}:{}", page_num, item.x0, item.text),
+                        ),
+                        text: item.text.clone(),
+                        bbox: item.bbox(),
+                    });
                 }
             }
         }
@@ -122,37 +126,38 @@ pub(crate) fn extract_text_grouped_by_page(
     let mut grouped: std::collections::HashMap<usize, Vec<TextWithBbox>> =
         std::collections::HashMap::new();
     let mut seen_content: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    let page_objnums: Vec<u32> = find_page_objnums(doc_data);
 
-    for (idx, &page_objnum) in page_objnums.iter().enumerate() {
-        let page_num = idx + 1;
-        if let Some(obj) = doc_data.objects.get(&page_objnum) {
-            let contents_ref = extract_contents_ref(obj);
-            if let Some(content_objnum) = contents_ref {
-                if !seen_content.insert(content_objnum) {
-                    continue;
-                }
-                if let Some(PdfObject::Stream {
-                    data: stream_data, ..
-                }) = doc_data.objects.get(&content_objnum)
-                {
-                    let text_items = parse_content_stream(stream_data);
-                    for item in text_items {
-                        let preview = if item.text.len() > 8 {
-                            &item.text[..8]
-                        } else {
-                            &item.text
-                        };
-                        grouped.entry(page_num).or_default().push(TextWithBbox {
-                            id: ElementId::content_anchored(
-                                "text",
-                                &["page", &page_num.to_string(), preview],
-                                &format!("{}:{}:{}", page_num, item.x0, item.text),
-                            ),
-                            text: item.text.clone(),
-                            bbox: item.bbox(),
-                        });
-                    }
+    // Page-tree order, same contract as `extract_text_from_doc_data`.
+    for pdf_page in &doc_data.pages {
+        let page_num = pdf_page.number;
+        let obj = match doc_data.objects.get(&pdf_page.obj_num) {
+            Some(o) => o,
+            None => continue,
+        };
+        for content_objnum in extract_contents_refs(obj) {
+            if !seen_content.insert(content_objnum) {
+                continue;
+            }
+            if let Some(PdfObject::Stream {
+                data: stream_data, ..
+            }) = doc_data.objects.get(&content_objnum)
+            {
+                let text_items = parse_content_stream(stream_data);
+                for item in text_items {
+                    let preview = if item.text.len() > 8 {
+                        &item.text[..8]
+                    } else {
+                        &item.text
+                    };
+                    grouped.entry(page_num).or_default().push(TextWithBbox {
+                        id: ElementId::content_anchored(
+                            "text",
+                            &["page", &page_num.to_string(), preview],
+                            &format!("{}:{}:{}", page_num, item.x0, item.text),
+                        ),
+                        text: item.text.clone(),
+                        bbox: item.bbox(),
+                    });
                 }
             }
         }
@@ -160,41 +165,38 @@ pub(crate) fn extract_text_grouped_by_page(
     grouped
 }
 
-fn find_page_objnums(doc_data: &PdfDocumentData) -> Vec<u32> {
-    let mut page_nums = Vec::new();
-    for (objnum, obj) in &doc_data.objects {
-        if let PdfObject::Stream { dict, .. } | PdfObject::Dict(dict) = obj {
-            if let Some(PdfObject::Name(name)) = dict.get("Type") {
-                if name == "Page" {
-                    page_nums.push(*objnum);
+/// Resolve a page object's `/Contents` into the object numbers of all its
+/// content streams.
+///
+/// `/Contents` may be a single reference or an array of references (ISO
+/// 32000-1 §7.7.3.2 allows a page's content to be split across an array of
+/// streams); array members are resolved one reference level deep, and
+/// non-reference members are skipped. Returns empty when `/Contents` is
+/// missing or resolves to nothing.
+fn extract_contents_refs(obj: &PdfObject) -> Vec<u32> {
+    let dict = match obj {
+        PdfObject::Stream { dict, .. } | PdfObject::Dict(dict) => dict,
+        _ => return Vec::new(),
+    };
+    let contents = match dict.get("Contents") {
+        Some(c) => c,
+        None => return Vec::new(),
+    };
+    let mut result: Vec<u32> = Vec::new();
+    match contents {
+        PdfObject::Reference { object_number, .. } => result.push(*object_number),
+        PdfObject::Array(arr) => {
+            for item in arr {
+                if let PdfObject::Reference { object_number, .. } = item {
+                    if !result.contains(object_number) {
+                        result.push(*object_number);
+                    }
                 }
             }
         }
+        _ => {}
     }
-    page_nums.sort();
-    page_nums
-}
-
-fn extract_contents_ref(obj: &PdfObject) -> Option<u32> {
-    let dict = match obj {
-        PdfObject::Stream { dict, .. } | PdfObject::Dict(dict) => dict,
-        _ => return None,
-    };
-    if let Some(contents) = dict.get("Contents") {
-        match contents {
-            PdfObject::Reference { object_number, .. } => Some(*object_number),
-            PdfObject::Array(ref arr) => arr.first().and_then(|a| {
-                if let PdfObject::Reference { object_number, .. } = a {
-                    Some(*object_number)
-                } else {
-                    None
-                }
-            }),
-            _ => None,
-        }
-    } else {
-        None
-    }
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -1051,5 +1053,128 @@ mod tests {
             "TJ should produce >= 2, got {}",
             items.len()
         );
+    }
+
+    // ---- A1: /Contents arrays + page-tree order ----
+
+    /// Assemble a minimal PDF: `objects[i]` is written as object `i+1`, with
+    /// a correct xref (20-byte entries) and trailer pointing at object 1.
+    fn assemble_pdf(objects: &[Vec<u8>]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+        let mut offsets = Vec::new();
+        for obj in objects {
+            offsets.push(b.len());
+            b.extend_from_slice(obj);
+        }
+        let xref_start = b.len();
+        b.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+        b.extend_from_slice(b"0000000000 65535 f \n");
+        for off in &offsets {
+            b.extend_from_slice(format!("{:010} 00000 n \n", off).as_bytes());
+        }
+        b.extend_from_slice(
+            format!("trailer\n<< /Size {} /Root 1 0 R >>\n", objects.len() + 1).as_bytes(),
+        );
+        b.extend_from_slice(format!("startxref\n{}\n%%EOF\n", xref_start).as_bytes());
+        b
+    }
+
+    fn flate_compress(data: &[u8]) -> Vec<u8> {
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[test]
+    fn test_extract_text_contents_array_later_stream() {
+        // /Contents may be an array of streams; the first member may be
+        // empty and the real payload live in a later (compressed) member.
+        let content = b"BT /F1 12 Tf 72 740 Td (Hidden Treasure) Tj ET";
+        let compressed = flate_compress(content);
+        let mut obj5 = format!(
+            "5 0 obj\n<< /Filter /FlateDecode /Length {} >>\nstream\n",
+            compressed.len()
+        )
+        .into_bytes();
+        obj5.extend_from_slice(&compressed);
+        obj5.extend_from_slice(b"\nendstream\nendobj\n");
+
+        let pdf = assemble_pdf(&[
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".as_bytes().to_vec(),
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".as_bytes().to_vec(),
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents [4 0 R 5 0 R] >>\nendobj\n".as_bytes().to_vec(),
+            "4 0 obj\n<< /Length 0 >>\nstream\n\nendstream\nendobj\n".as_bytes().to_vec(),
+            obj5,
+        ]);
+
+        let result = extract_text_bytes(&pdf);
+        assert!(
+            result.is_ok(),
+            "array-/Contents extraction failed: {:?}",
+            result.err()
+        );
+        let items = result.unwrap();
+        let text_concat: String = items.iter().map(|i| i.text.as_str()).collect();
+        assert!(
+            text_concat.contains("Hidden Treasure"),
+            "text in the second /Contents member must be extracted, got: {}",
+            text_concat
+        );
+    }
+
+    #[test]
+    fn test_extract_text_page_tree_order_not_objnum_order() {
+        // Kids [4 0 R 3 0 R]: tree page 1 is object 4 ("Beta page"),
+        // tree page 2 is object 3 ("Alpha page").  Object-number order
+        // would invert the two.
+        let content_alpha = b"BT /F1 12 Tf 72 740 Td (Alpha page) Tj ET";
+        let content_beta = b"BT /F1 12 Tf 72 740 Td (Beta page) Tj ET";
+        let stream_obj = |num: usize, content: &[u8]| -> Vec<u8> {
+            let mut o =
+                format!("{} 0 obj\n<< /Length {} >>\nstream\n", num, content.len()).into_bytes();
+            o.extend_from_slice(content);
+            o.extend_from_slice(b"\nendstream\nendobj\n");
+            o
+        };
+
+        let pdf = assemble_pdf(&[
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".as_bytes().to_vec(),
+            "2 0 obj\n<< /Type /Pages /Kids [4 0 R 3 0 R] /Count 2 >>\nendobj\n".as_bytes().to_vec(),
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R >>\nendobj\n".as_bytes().to_vec(),
+            "4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 6 0 R >>\nendobj\n".as_bytes().to_vec(),
+            stream_obj(5, content_alpha),
+            stream_obj(6, content_beta),
+        ]);
+
+        // Flat extraction follows tree order: Beta (page 1) before Alpha.
+        let items = extract_text_bytes(&pdf).expect("parse");
+        assert!(
+            items.len() >= 2,
+            "expected 2 text items, got {}",
+            items.len()
+        );
+        assert_eq!(
+            items[0].text, "Beta page",
+            "tree page 1 (object 4) must come first"
+        );
+        assert_eq!(items[1].text, "Alpha page");
+
+        // Grouped extraction keys by tree page number.
+        let doc = parse_pdf_data(&pdf).expect("parse_pdf_data");
+        let grouped = extract_text_grouped_by_page(&doc);
+        let page1: Vec<&str> = grouped
+            .get(&1)
+            .map(|v| v.iter().map(|t| t.text.as_str()).collect())
+            .unwrap_or_default();
+        let page2: Vec<&str> = grouped
+            .get(&2)
+            .map(|v| v.iter().map(|t| t.text.as_str()).collect())
+            .unwrap_or_default();
+        assert_eq!(page1, vec!["Beta page"], "page 1 = object 4");
+        assert_eq!(page2, vec!["Alpha page"], "page 2 = object 3");
     }
 }

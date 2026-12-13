@@ -319,10 +319,84 @@ fn build_presentation_node(presentation: &Presentation) -> TaggedNode {
         children.push(master_node);
     }
 
+    // Surface slide size if present
+    if let (Some(w), Some(h)) = (presentation.width_pt, presentation.height_pt) {
+        children.push(TaggedNode {
+            id: ElementId::derive(
+                "slide_size",
+                &["presentation:0"],
+                &format!("{:.0}x{:.0}", w, h),
+            ),
+            tag: "slide_size".to_string(),
+            alt_text: Some(format!("Slide size: {:.1} x {:.1} pt", w, h)),
+            bbox: None,
+            children: vec![],
+        });
+    }
+
+    // Surface theme fonts
+    for (fi, tf) in presentation.theme_fonts.iter().enumerate() {
+        let key = format!("{}.{}", tf.type_name, tf.panel);
+        children.push(TaggedNode {
+            id: ElementId::derive(
+                "theme_font",
+                &[&format!("theme:{}", fi)],
+                &format!("{}.{}", tf.panel, tf.type_name),
+            ),
+            tag: format!("theme_font:{}", key),
+            alt_text: Some(format!(
+                "{} {} ({}%): {} → {}",
+                tf.panel, tf.type_name, tf.scale, tf.major_font, tf.minor_font
+            )),
+            bbox: None,
+            children: vec![],
+        });
+    }
+
+    // Surface accent colors
+    for (ai, color) in presentation.accent_colors.iter().enumerate() {
+        children.push(TaggedNode {
+            id: ElementId::derive("accent_color", &[&format!("accent:{}", ai)], color),
+            tag: format!("accent_color:{}", ai),
+            alt_text: Some(color.clone()),
+            bbox: None,
+            children: vec![],
+        });
+    }
+
     // Slides last
     for (si, slide) in presentation.slides.iter().enumerate() {
         let slide_node = build_slide_node(slide, si);
         children.push(slide_node);
+    }
+
+    // Surface charts after slides
+    for (ci, chart) in presentation.charts.iter().enumerate() {
+        let mut chart_node = TaggedNode {
+            id: chart.id.clone(),
+            tag: format!("chart:{}", chart.name),
+            alt_text: Some(format!("{} series", chart.series.len())),
+            bbox: None,
+            children: vec![],
+        };
+        for (si, series) in chart.series.iter().enumerate() {
+            chart_node.children.push(TaggedNode {
+                id: ElementId::derive(
+                    "chart_series",
+                    &[&format!("chart:{}:series:{}", ci, si)],
+                    series,
+                ),
+                tag: format!("chart_series:{}", series.name),
+                alt_text: Some(format!(
+                    "{} categories, {} values",
+                    series.categories.len(),
+                    series.values.len()
+                )),
+                bbox: None,
+                children: vec![],
+            });
+        }
+        children.push(chart_node);
     }
 
     TaggedNode {
@@ -340,6 +414,18 @@ fn build_presentation_node(presentation: &Presentation) -> TaggedNode {
 
 fn build_slide_node(slide: &Slide, slide_idx: usize) -> TaggedNode {
     let mut children = Vec::new();
+
+    // Surface notes if present
+    if let Some(ref notes) = slide.notes {
+        children.push(TaggedNode {
+            id: ElementId::derive("notes", &[&format!("slide:{}", slide_idx)], notes),
+            tag: "notes".to_string(),
+            alt_text: Some(notes.chars().take(100).collect::<String>()),
+            bbox: None,
+            children: vec![],
+        });
+    }
+
     for el in &slide.elements {
         let kind = el.kind_str();
         let alt_text = el.text.clone();
@@ -763,6 +849,7 @@ mod tests {
             preset: None,
             fill_color: None,
             line_color: None,
+            ..Default::default()
         };
         let el2 = SlideElement {
             id: ElementId::content_anchored("shape", &["shape:image"], ""),
@@ -782,10 +869,12 @@ mod tests {
             preset: None,
             fill_color: None,
             line_color: None,
+            ..Default::default()
         };
         let slide = Slide {
             id: ElementId::content_anchored("slide", &["slide:0"], ""),
             elements: vec![el1, el2],
+            ..Default::default()
         };
         let pres = Presentation {
             ir_version: IR_VERSION.to_string(),
@@ -793,6 +882,7 @@ mod tests {
             slides: vec![slide],
             layouts: vec![],
             masters: vec![],
+            ..Default::default()
         };
 
         let doc = ir_document_from_presentation(&pres);
@@ -822,6 +912,7 @@ mod tests {
             slides: vec![],
             layouts: vec![],
             masters: vec![],
+            ..Default::default()
         };
         let doc = ir_document_from_presentation(&pres);
         assert_eq!(doc.ir_version, IR_VERSION);
@@ -853,6 +944,7 @@ mod tests {
             slides: vec![],
             layouts: vec![layout],
             masters: vec![master],
+            ..Default::default()
         };
 
         let doc = ir_document_from_presentation(&pres);
@@ -897,7 +989,9 @@ mod tests {
                 preset: None,
                 fill_color: None,
                 line_color: None,
+                ..Default::default()
             }],
+            ..Default::default()
         };
         let pres = Presentation {
             ir_version: IR_VERSION.to_string(),
@@ -905,6 +999,7 @@ mod tests {
             slides: vec![slide],
             layouts: vec![layout],
             masters: vec![master],
+            ..Default::default()
         };
 
         let doc = ir_document_from_presentation(&pres);
@@ -993,6 +1088,7 @@ mod tests {
                     preset: None,
                     fill_color: None,
                     line_color: None,
+                    ..Default::default()
                 },
                 SlideElement {
                     id: ElementId::content_anchored("shape", &["i"], ""),
@@ -1012,8 +1108,10 @@ mod tests {
                     preset: None,
                     fill_color: None,
                     line_color: None,
+                    ..Default::default()
                 },
             ],
+            ..Default::default()
         };
         let pres = Presentation {
             ir_version: IR_VERSION.to_string(),
@@ -1021,6 +1119,7 @@ mod tests {
             slides: vec![slide],
             layouts: vec![],
             masters: vec![],
+            ..Default::default()
         };
 
         let doc1 = ir_document_from_presentation(&pres);
@@ -1135,6 +1234,7 @@ mod tests {
                     preset: None,
                     fill_color: None,
                     line_color: None,
+                    ..Default::default()
                 },
                 SlideElement {
                     id: ElementId::content_anchored("shape", &["t2"], ""),
@@ -1154,8 +1254,10 @@ mod tests {
                     preset: None,
                     fill_color: None,
                     line_color: None,
+                    ..Default::default()
                 },
             ],
+            ..Default::default()
         };
         let slide2 = Slide {
             id: ElementId::content_anchored("slide", &["s1"], ""),
@@ -1177,7 +1279,9 @@ mod tests {
                 preset: None,
                 fill_color: None,
                 line_color: None,
+                ..Default::default()
             }],
+            ..Default::default()
         };
         let pres = Presentation {
             ir_version: IR_VERSION.to_string(),
@@ -1185,6 +1289,7 @@ mod tests {
             slides: vec![slide1, slide2],
             layouts: vec![],
             masters: vec![],
+            ..Default::default()
         };
 
         let doc = ir_document_from_presentation(&pres);
@@ -1224,10 +1329,12 @@ mod tests {
             preset: None,
             fill_color: None,
             line_color: None,
+            ..Default::default()
         };
         let slide = Slide {
             id: ElementId::content_anchored("slide", &["s0"], ""),
             elements: vec![el],
+            ..Default::default()
         };
         let pres = Presentation {
             ir_version: IR_VERSION.to_string(),
@@ -1235,6 +1342,7 @@ mod tests {
             slides: vec![slide],
             layouts: vec![],
             masters: vec![],
+            ..Default::default()
         };
         let doc = ir_document_from_presentation(&pres);
         let pres_node = &doc.root.children[0];
@@ -1264,10 +1372,12 @@ mod tests {
             preset: None,
             fill_color: None,
             line_color: None,
+            ..Default::default()
         };
         let slide = Slide {
             id: ElementId::content_anchored("slide", &["s0"], ""),
             elements: vec![el],
+            ..Default::default()
         };
         let pres = Presentation {
             ir_version: IR_VERSION.to_string(),
@@ -1275,6 +1385,7 @@ mod tests {
             slides: vec![slide],
             layouts: vec![],
             masters: vec![],
+            ..Default::default()
         };
         let doc = ir_document_from_presentation(&pres);
         let pres_node = &doc.root.children[0];
@@ -1307,6 +1418,7 @@ mod tests {
                     preset: None,
                     fill_color: None,
                     line_color: None,
+                    ..Default::default()
                 },
                 SlideElement {
                     id: ElementId::content_anchored("shape", &["i1"], ""),
@@ -1326,8 +1438,10 @@ mod tests {
                     preset: None,
                     fill_color: None,
                     line_color: None,
+                    ..Default::default()
                 },
             ],
+            ..Default::default()
         };
         let pres = Presentation {
             ir_version: IR_VERSION.to_string(),
@@ -1335,6 +1449,7 @@ mod tests {
             slides: vec![slide],
             layouts: vec![],
             masters: vec![],
+            ..Default::default()
         };
         let doc = ir_document_from_presentation(&pres);
         let summary = build_structure_summary(&doc);

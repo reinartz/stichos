@@ -36,29 +36,116 @@ pub fn parse_acroform(doc: &PdfDocumentData) -> (Vec<PdfFormField>, Vec<Diagnost
         None => return (fields, diagnostics),
     };
 
-    // Get the /Fields array from AcroForm
-    let field_refs = match acroform.dict_get("Fields") {
+    // Get the /Fields array from AcroForm.  The value may be an inline array
+    // or an indirect reference to one (`/Fields 5 0 R` — some producers,
+    // including signature-heavy fixtures, do this); resolve the reference so
+    // the read surface never silently reports zero fields.
+    let fields_obj = acroform.dict_get("Fields");
+    let resolved_fields = match fields_obj {
+        Some(PdfObject::Reference { object_number, .. }) => doc.objects.get(object_number),
+        other => other,
+    };
+    let field_refs = match resolved_fields {
         Some(PdfObject::Array(arr)) => arr,
         _ => return (fields, diagnostics),
     };
 
-    // Resolve field references and parse each field
+    // Resolve field references and parse each field.  Field dicts may carry
+    // /Kids subtrees (W7 A1): every kid is parsed with ITS OWN object number,
+    // so a fill route can address exactly the dict it replaces.
+    //
+    // Inline dict entries (W7 lead fix-up): some producers embed the field
+    // dict directly in /Fields instead of referencing it — the signed-pdf
+    // corpus fixtures do exactly that.  They are surfaced with the obj_num 0
+    // sentinel plus a PDF-W-010 warning; the fill route refuses unaddressable
+    // fields instead of the read surface silently dropping them (INV-2).
+    let mut visited: HashMap<u32, ()> = HashMap::new();
+    let mut inline_idx = 0usize;
     for field_ref in field_refs {
-        let obj_num = match field_ref.ref_obj_num() {
-            Some(n) => n,
-            None => continue,
-        };
-        match doc.objects.get(&obj_num) {
-            Some(field_obj) => {
-                if let Ok(f) = parse_single_field(field_obj, obj_num, &doc.objects) {
-                    fields.push(f);
+        match field_ref {
+            PdfObject::Reference { object_number, .. } => {
+                if let Some(field_obj) = doc.objects.get(object_number) {
+                    if let Ok(f) = parse_single_field(field_obj, *object_number, &doc.objects) {
+                        fields.push(f);
+                    }
+                    collect_kids(doc, field_obj, &mut fields, &mut visited, 0);
                 }
             }
-            None => continue,
+            other if other.as_stream_dict().is_some() || other.as_dict().is_some() => {
+                let idx = inline_idx;
+                inline_idx += 1;
+                if let Ok(mut f) = parse_single_field(other, 0, &doc.objects) {
+                    if f.name == "_field_0" {
+                        f.name = format!("_field_inline_{}", idx);
+                    }
+                    fields.push(f);
+                }
+                diagnostics.push(Diagnostic::new(
+                    "PDF-W-010",
+                    gp_core::diagnostics::Severity::Warning,
+                    format!(
+                        "/Fields[{}] entry is an inline field dict — surfaced without an object number; form fill cannot address it",
+                        idx
+                    ),
+                ));
+            }
+            _ => {}
         }
     }
 
     (fields, diagnostics)
+}
+
+/// Recurse into a field dict's /Kids array (W7 A1).
+///
+/// Each kid carries its own object number.  A `visited` set + depth cap keep
+/// malformed / self-referential Kids structures from looping forever — the
+/// parser runs this on every document, so a hostile fixture must not be able
+/// to hang it.
+fn collect_kids(
+    doc: &PdfDocumentData,
+    field_obj: &PdfObject,
+    fields: &mut Vec<PdfFormField>,
+    visited: &mut HashMap<u32, ()>,
+    depth: usize,
+) {
+    const MAX_KID_DEPTH: usize = 16;
+    if depth >= MAX_KID_DEPTH {
+        return;
+    }
+    let dict = match field_obj.as_dict() {
+        Some(d) => d,
+        None => return,
+    };
+    let kids_arr = match dict.get("Kids") {
+        // /Kids may be inline or an indirect reference to the array.
+        Some(PdfObject::Array(a)) => Some(a.clone()),
+        Some(PdfObject::Reference { object_number, .. }) => match doc.objects.get(object_number) {
+            Some(PdfObject::Array(a)) => Some(a.clone()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let kids_arr = match kids_arr {
+        Some(a) => a,
+        None => return,
+    };
+    for kid in kids_arr {
+        let kid_num = match kid.ref_obj_num() {
+            Some(n) => n,
+            None => continue,
+        };
+        if visited.contains_key(&kid_num) {
+            continue;
+        }
+        visited.insert(kid_num, ());
+        if let Some(kid_obj) = doc.objects.get(&kid_num) {
+            if let Ok(f) = parse_single_field(kid_obj, kid_num, &doc.objects) {
+                fields.push(f);
+            }
+            collect_kids(doc, kid_obj, fields, visited, depth + 1);
+        }
+    }
 }
 
 /// Check if the PDF uses XFA (XML Forms Architecture).
@@ -118,9 +205,20 @@ fn has_xfa(doc: &PdfDocumentData) -> bool {
     false
 }
 
+/// Whether the document's catalog carries an /AcroForm dictionary.
+///
+/// Public reader API (W7): lets the CLI/MCP `form` routes distinguish
+/// "no form at all" from "form exists but has no fields" honestly.
+pub fn has_acroform(doc: &PdfDocumentData) -> bool {
+    find_acroform(doc).is_some()
+}
+
 /// Find the AcroForm dictionary in the PDF's catalog.
 /// Returns the resolved AcroForm dictionary object (not a reference to it).
-fn find_acroform(doc: &PdfDocumentData) -> Option<&PdfObject> {
+///
+/// `pub(crate)`: the W7 form-fill route uses it to distinguish "no AcroForm"
+/// (an honest `Plain` state fact) from "AcroForm exists but field not found".
+pub(crate) fn find_acroform(doc: &PdfDocumentData) -> Option<&PdfObject> {
     let root_obj = find_root_object(doc)?;
     let root_dict = root_obj.as_stream_dict().or_else(|| root_obj.as_dict())?;
 
@@ -164,11 +262,19 @@ fn parse_single_field(
         None => return Err(()),
     };
 
-    // Get field type (/FT)
+    // Get field type (/FT).  Signature fields may carry only /Type /Sig
+    // (no /FT) — and adversarial fixtures spell it as a string
+    // (/Type (/Sig)); both spellings map to "signature".
     let field_type = match dict.get("FT") {
         Some(PdfObject::Name(n)) => field_type_name(n),
         Some(_) => "unknown".to_string(),
-        None => "unknown".to_string(),
+        None => {
+            let type_name = dict.get("Type").and_then(crate::annot::type_name_of);
+            match type_name.as_deref() {
+                Some("Sig") => "signature".to_string(),
+                _ => "unknown".to_string(),
+            }
+        }
     };
 
     // Get field name (/T)
@@ -181,8 +287,11 @@ fn parse_single_field(
     // Get field value (/V)
     let value = extract_field_value(dict);
 
-    // Get flag bits (/Ff)
-    let flags = match dict.get("Ff") {
+    // Get flag bits (/F — Table 228 common field flags: bit 1 readonly,
+    // bit 2 required, bit 3 noexport).  /Ff holds TYPE-SPECIFIC flags and
+    // must not be read here — doing so misses every correctly flagged
+    // readonly/required/noexport field (W7 lead fix-up).
+    let flags = match dict.get("F") {
         Some(PdfObject::Integer(bits)) => Some(PdfFormFieldFlags::from_bits((*bits) as u32)),
         Some(PdfObject::Real(r)) => Some(PdfFormFieldFlags::from_bits((*r) as u32)),
         _ => None,
@@ -239,6 +348,7 @@ fn parse_single_field(
         value,
         flags,
         rect,
+        obj_num,
     })
 }
 
@@ -789,7 +899,9 @@ mod tests {
         assert_eq!(by_name["btn_field"].value, Some("Off".to_string()));
     }
 
-    /// Test 6: Field flags (bit 1=readonly, bit 2=required, bit 3=noexport) are parsed.
+    /// Test 6: Field flags (bit 1=readonly, bit 2=required, bit 3=noexport)
+    /// are parsed from /F (Table 228 common field flags — NOT /Ff, which
+    /// holds type-specific flags; W7 lead fix-up).
     #[test]
     fn test_parse_field_flags() {
         let mut doc = make_pdf_with_acroform("");
@@ -821,7 +933,7 @@ mod tests {
                     "T".to_string(),
                     PdfObject::String(b"readonly_field".to_vec()),
                 );
-                d.insert("Ff".to_string(), PdfObject::Integer(0x1));
+                d.insert("F".to_string(), PdfObject::Integer(0x1));
                 d
             }),
         );
@@ -837,7 +949,7 @@ mod tests {
                     "T".to_string(),
                     PdfObject::String(b"required_field".to_vec()),
                 );
-                d.insert("Ff".to_string(), PdfObject::Integer(0x2));
+                d.insert("F".to_string(), PdfObject::Integer(0x2));
                 d
             }),
         );
@@ -853,7 +965,7 @@ mod tests {
                     "T".to_string(),
                     PdfObject::String(b"noexport_field".to_vec()),
                 );
-                d.insert("Ff".to_string(), PdfObject::Integer(0x4));
+                d.insert("F".to_string(), PdfObject::Integer(0x4));
                 d
             }),
         );
@@ -866,7 +978,7 @@ mod tests {
                     std::collections::BTreeMap::new();
                 d.insert("FT".to_string(), PdfObject::Name("Tx".to_string()));
                 d.insert("T".to_string(), PdfObject::String(b"all_flags".to_vec()));
-                d.insert("Ff".to_string(), PdfObject::Integer(0x7));
+                d.insert("F".to_string(), PdfObject::Integer(0x7));
                 d
             }),
         );
@@ -1291,5 +1403,174 @@ mod tests {
         assert!(types.contains(&"text"));
         assert!(types.contains(&"button"));
         assert!(types.contains(&"choice"));
+    }
+
+    // -----------------------------------------------------------------------
+    // W7 A1: /Kids subtree recursion
+    // -----------------------------------------------------------------------
+
+    fn n(s: &str) -> PdfObject {
+        PdfObject::Name(s.to_string())
+    }
+    fn s(s: &str) -> PdfObject {
+        PdfObject::String(s.as_bytes().to_vec())
+    }
+    fn r(num: u32) -> PdfObject {
+        PdfObject::Reference {
+            object_number: num,
+            generation: 0,
+        }
+    }
+    fn d(pairs: Vec<(&str, PdfObject)>) -> PdfObject {
+        let mut m = std::collections::BTreeMap::new();
+        for (k, v) in pairs {
+            m.insert(k.to_string(), v);
+        }
+        PdfObject::Dict(m)
+    }
+
+    /// Build a document whose AcroForm /Fields holds exactly one root field
+    /// (object 4); the caller supplies the remaining objects.
+    fn doc_with_root_field(extra: Vec<(u32, PdfObject)>) -> PdfDocumentData {
+        let mut objects: HashMap<u32, PdfObject> = HashMap::new();
+        objects.insert(1, d(vec![("Type", n("Catalog")), ("AcroForm", r(9))]));
+        objects.insert(9, d(vec![("Fields", PdfObject::Array(vec![r(4)]))]));
+        for (num, obj) in extra {
+            objects.insert(num, obj);
+        }
+        PdfDocumentData {
+            version: "%PDF-1.4".to_string(),
+            objects,
+            pages: Vec::new(),
+            metadata: None,
+            has_encryption: false,
+            diagnostics: Vec::new(),
+            signatures: Vec::new(),
+        }
+    }
+
+    /// A field dict with /Kids: the root AND every kid are parsed, each with
+    /// its OWN object number (so the fill route can address the exact dict).
+    #[test]
+    fn test_parse_acroform_kids_recursion() {
+        let doc = doc_with_root_field(vec![
+            (
+                4,
+                d(vec![
+                    ("FT", n("Tx")),
+                    ("T", s("Parent")),
+                    ("Kids", PdfObject::Array(vec![r(5), r(6)])),
+                ]),
+            ),
+            (5, d(vec![("FT", n("Tx")), ("T", s("KidA"))])),
+            (6, d(vec![("FT", n("Tx")), ("T", s("KidB"))])),
+        ]);
+
+        let (fields, _) = parse_acroform(&doc);
+        assert_eq!(
+            fields.len(),
+            3,
+            "root + 2 kids must all parse: {:?}",
+            fields
+        );
+        let mut objnums: Vec<u32> = fields.iter().map(|f| f.obj_num).collect();
+        objnums.sort();
+        assert_eq!(objnums, vec![4, 5, 6], "each field carries its own obj_num");
+        let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
+        assert!(names.contains(&"Parent"));
+        assert!(names.contains(&"KidA"));
+        assert!(names.contains(&"KidB"));
+    }
+
+    /// A self-referential /Kids cycle must terminate (parser runs on every
+    /// document — a hostile fixture must not be able to hang it).
+    #[test]
+    fn test_parse_acroform_kids_self_cycle_terminates() {
+        let doc = doc_with_root_field(vec![(
+            4,
+            d(vec![
+                ("FT", n("Tx")),
+                ("T", s("Cyc")),
+                ("Kids", PdfObject::Array(vec![r(4)])),
+            ]),
+        )]);
+
+        let (fields, _) = parse_acroform(&doc);
+        // The root parses once; the self-referencing kid is not re-parsed
+        // forever.  Whatever the exact count, the call RETURNED.
+        assert!(!fields.is_empty());
+        assert!(
+            fields.len() <= 17,
+            "cycle must not multiply fields: {}",
+            fields.len()
+        );
+    }
+
+    /// A mutual /Kids cycle (4 -> 5 -> 4) must also terminate.
+    #[test]
+    fn test_parse_acroform_kids_mutual_cycle_terminates() {
+        let doc = doc_with_root_field(vec![
+            (
+                4,
+                d(vec![
+                    ("FT", n("Tx")),
+                    ("T", s("A")),
+                    ("Kids", PdfObject::Array(vec![r(5)])),
+                ]),
+            ),
+            (
+                5,
+                d(vec![
+                    ("FT", n("Tx")),
+                    ("T", s("B")),
+                    ("Kids", PdfObject::Array(vec![r(4)])),
+                ]),
+            ),
+        ]);
+
+        let (fields, _) = parse_acroform(&doc);
+        assert!(!fields.is_empty());
+        assert!(
+            fields.len() <= 17,
+            "cycle must not multiply fields: {}",
+            fields.len()
+        );
+    }
+
+    /// `/Fields` stored as an INDIRECT reference to the array (`/Fields 9 0 R`)
+    /// must resolve — otherwise the read surface silently reports zero
+    /// fields (INV-2; real producers do this, e.g. signature fixtures).
+    #[test]
+    fn test_parse_acroform_indirect_fields_resolves() {
+        let mut objects: HashMap<u32, PdfObject> = HashMap::new();
+        objects.insert(1, d(vec![("Type", n("Catalog")), ("AcroForm", r(6))]));
+        // AcroForm with an indirect /Fields reference (obj 9).
+        objects.insert(
+            6,
+            d(vec![(
+                "Fields",
+                PdfObject::Reference {
+                    object_number: 9,
+                    generation: 0,
+                },
+            )]),
+        );
+        // The array object itself.
+        objects.insert(9, PdfObject::Array(vec![r(4)]));
+        objects.insert(4, d(vec![("FT", n("Tx")), ("T", s("Indirect"))]));
+        let doc = PdfDocumentData {
+            version: "%PDF-1.4".to_string(),
+            objects,
+            pages: Vec::new(),
+            metadata: None,
+            has_encryption: false,
+            diagnostics: Vec::new(),
+            signatures: Vec::new(),
+        };
+
+        let (fields, _) = parse_acroform(&doc);
+        assert_eq!(fields.len(), 1, "indirect /Fields must resolve");
+        assert_eq!(fields[0].name, "Indirect");
+        assert_eq!(fields[0].obj_num, 4);
     }
 }

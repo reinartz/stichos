@@ -1,8 +1,45 @@
 # CHANGELOG
 
-## [Unreleased] — T1-advanced (IR contract)
+## [0.3.0] — 2026-12-13
 
-- IR_VERSION bumped `1.0.0` → `1.1.0` (gp-core): additive IR types for T1-advanced (StyleDef, RunPropDef, ParaPropDef, Properties, Hyperlink, FieldGrouped, SectionInfo, Sheet.* fields, Spreadsheet.defined_names, Slide.notes, SlideElement shape/placeholder/chart fields, Presentation theme/slide_size/master_ids, Theme, Chart, ChartSeries, SlideIdRef, etc.). Contract C1 updated accordingly. Breaking changes still require a minor bump per C7.
+Feature minor: the **lib-parity track (W0–W10)** plus **T1-advanced (IR contract)**.
+Grounded record: `docs/lib-parity-plan.md` (§4 workstream definitions, §§7–16 session
+logs); release gate: `tools/parity_gate.sh` (W10). **No winget manifest bump** (owner
+decision 5). The W0 defect-remediation batch — planned to ship as 0.2.3 — was never
+tagged and rides in this release.
+
+### Added
+
+- **IR contract (T1-advanced):** IR_VERSION bumped `1.0.0` → `1.1.0` (gp-core): additive
+  IR types for T1-advanced (StyleDef, RunPropDef, ParaPropDef, Properties, Hyperlink,
+  FieldGrouped, SectionInfo, Sheet.* fields, Spreadsheet.defined_names, Slide.notes,
+  SlideElement shape/placeholder/chart fields, Presentation theme/slide_size/master_ids,
+  Theme, Chart, ChartSeries, SlideIdRef, etc.). Contract C1 updated accordingly.
+  Breaking changes still require a minor bump per C7.
+- **Read parity (W1):** pptx theme / charts / slide-size / notes / connectors + group
+  nesting surfaced; xlsx per-cell styles; docx footnotes/endnotes + headers/footers;
+  comments + reply threads; capability matrix introduced with both-direction guards.
+- **Creation parity (W2):** CSV/markdown-table → xlsx, template theme/master carry,
+  ODS/ODP creation, metadata flags.
+- **Edit parity (W3–W6):** 16 docx + 15 xlsx + 13 pptx surgical PatchOps (tracked-
+  revision aware, oracle-verified), formula-eval tranche (XIRR/XNPV/COUNTIF,
+  `$`-anchored refs), and the ODF port — 19 op variants across odt/ods/odp with honest
+  refusals (ODF-E-020…023) replacing every silent no-op arm.
+- **PDF surface completion (W7):** real FlateDecode decompression + reader fixes
+  (/Contents arrays, page-tree order, annotation ordinals), `annots redact` + MCP
+  `redact_region`, `form list|fill` + MCP `list_form_fields`/`fill_form_field`.
+- **Escape hatch + scripting (W8):** `xml_patch` raw-XML PatchOp — set_attr /
+  append_child / remove via a strict XPath subset, zero new deps, C10 policy-gated,
+  journaled, atomic all-or-nothing, validate post-condition (refusals OOX-E-075…079,
+  ODF refuses honestly); Rhai `script --doc` document API — one atomic multi-op
+  transaction, sidecar `<stem>.edited.<ext>`, MCP `script_tool` doc/output/direct/author.
+- **Verification (W9–W10):** pyoracle python-lib read-back oracle (115 tests incl.
+  pikepdf PDF parity); `ooxml_op_coverage` / `odf_op_coverage` acceptance nets proving
+  every write op has a corpus sweep, guard probe, or oracle source in both directions;
+  `tools/parity_gate.sh` — the W10 release gate (capability-matrix two-way projection,
+  capability guards, pyoracle, corpus duplicate-part check).
+- **Surface:** 27 MCP tools / 25 CLI verbs / schema_version 1.8.0 (additive-only since
+  v1.0.0); decision **D30** (xml_patch escape hatch) added to `project_concept.md` §16.
 
 ## [0.2.2] — 2026-10-18
 

@@ -37,6 +37,12 @@
     }
   ],
   "element_kinds": {
+    "accent_color:0": 1,
+    "accent_color:1": 1,
+    "accent_color:2": 1,
+    "accent_color:3": 1,
+    "accent_color:4": 1,
+    "accent_color:5": 1,
     "document": 1,
     "layout:layout-ppt/slideLayouts/slideLayout1.xml": 1,
     "layout:layout-ppt/slideLayouts/slideLayout10.xml": 1,
@@ -52,7 +58,12 @@
     "master:master-ppt/slideMasters/slideMaster1.xml": 1,
     "presentation": 1,
     "shape:text": 1,
-    "slide:0": 1
+    "slide:0": 1,
+    "slide_size": 1,
+    "theme_font:major.cs": 1,
+    "theme_font:major.latin": 1,
+    "theme_font:minor.cs": 1,
+    "theme_font:minor.latin": 1
   },
   "fidelity_budget": {
     "confidence": 1.0,
@@ -64,11 +75,11 @@
   },
   "ir_version": "1.1.0",
   "path": "@@ABS_PATH@@",
-  "rendered_by": "stichos/0.2.2",
+  "rendered_by": "stichos/0.3.0",
   "structure": {
     "layout_count": 11,
     "slide_count": 1
   },
   "tool": "inspect_document",
-  "total_elements": 16
+  "total_elements": 27
 }

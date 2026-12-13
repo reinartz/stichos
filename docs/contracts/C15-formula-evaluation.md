@@ -65,6 +65,33 @@ paths in the stichos toolchain.
 | `CONCATENATE(...)` | Concatenate all string arguments |
 | `&` | String concatenation operator |
 
+### 2.6 W4 formula-eval tranche additions (0.3.0, additive per §5)
+
+Implemented in the shared engine `gp-core/src/formula/` (xlsx + ods); registry in
+`refuse.rs::supported_functions()`.
+
+| Function | Semantics |
+|----------|-----------|
+| `COUNTIF(range, criteria)` | Counts cells in `range` matching `criteria`. Criteria forms: numeric equality (`100`); comparison strings `">100"`, `"<50"`, `">=10"`, `"<=5"`, `"<>abc"` (operator + operand parsed from the criteria string); plain string equality, case-insensitive; wildcards `*` (any sequence) and `?` (single char) in string criteria (small backtracking matcher — no regex). Numeric criteria never match text cells; text criteria never match numeric cells (Excel type separation). Unparseable criteria (e.g. a bare operator) yield an honest `EvalResult::Error`, never a panic. |
+| `XNPV(rate, values, dates)` | `Σ values_i / (1+rate)^((dates_i - dates_0)/365)`. Dates are Excel serial numbers (engine convention; each validated via `serial_to_ymd`); day offsets are raw serial differences. `values`/`dates` must be resolvable ranges of equal length; non-numeric inputs, `rate <= -1`, length mismatch, or invalid date serials yield honest errors. |
+| `XIRR(values, dates, [guess])` | Newton–Raphson root-find on the XNPV equation; default guess `0.1`; bounded to 100 iterations with a convergence tolerance. Non-convergence returns an honest error (Excel's `#NUM!` analogue) — never loops forever, never panics. |
+
+Parser additions backing the tranche: `$`-anchored range ends now parse
+(`$A$1:$A$10`, `A$1:B$5` → range refs with `$` stripped for lookup), completing
+`$`-anchor support for cell refs and 3-D refs. The corpus CF formula
+`COUNTIF($A$1:$A$10,A1)>1` (conditional-formatting-xlsx-002) now parses and evaluates.
+
+### 2.7 Tracked limits (honest-absent)
+
+1. **CF-rule formulas are surfaced, not evaluated in place.** Conditional-formatting
+   `<cfRule>` formulas are read and surfaced as formula strings; stichos does not evaluate CF
+   rules against live cells. A CF formula such as the corpus `COUNTIF($A$1:$A$10,A1)>1`
+   evaluates only when passed through the formula engine as a formula string.
+2. **3-D references remain unevaluated (refusal path).** `Sheet1:Sheet3!A1` parses, but the
+   bundled adapters implement no `get_cell_at_3d` context, so 3-D refs surface the `GP-F-022`
+   refusal (or the cached value) — never a panic or a silent wrong value. Cross-sheet 3-D
+   evaluation is out of scope for the W4 tranche.
+
 ## 3. Cached-vs-Computed Parity Rules
 
 1. If a cell has a cached `<v>` value AND the formula is in the supported subset, the evaluator
@@ -142,3 +169,4 @@ the evaluator must emit a diagnostic explaining why.
 |---------|------|---------|
 | 1.0.0-draft | 2026-09-21 | Initial draft (P6-07) |
 | 1.0.0 | 2026-09-23 | Frozen at M6 (P6-34, ADR-0011 accepted) |
+| 1.0.0 (additive) | 2026-12-07 | W4 formula-eval tranche (§2.6): `COUNTIF`, `XNPV`, `XIRR` added to the supported set; `$`-anchored range-end parsing; tracked limits recorded (§2.7). Additive per §5 — no version bump. |

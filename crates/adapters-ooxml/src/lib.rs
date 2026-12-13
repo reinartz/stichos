@@ -32,5 +32,7 @@ pub mod style_resolve;
 pub mod validate;
 pub mod writer;
 pub mod xlsx;
+pub mod xlsx_refshift;
 pub mod xlsx_writer;
 pub mod xml;
+pub mod xml_patch;
