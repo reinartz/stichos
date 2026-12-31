@@ -246,13 +246,17 @@ impl<'a> CommitContext<'a> {
             let before_hash = Self::sha256(before_data);
             let before_size = before_data.len();
 
-            // Find matching part in output.
+            // Find matching part in output.  A part absent from the output is
+            // a DELETION (a routed op's cascade — sheet delete, slide-notes/
+            // media cascade) and must classify as changed; comparing it
+            // against its own before-bytes (the old fallback) mislabelled it
+            // "unchanged" and made `verify_untouched` fire OOX-E-031 on
+            // legitimate deletes.
             let after_data = after_package
                 .parts
                 .iter()
                 .find(|p| &p.uri == uri)
-                .map(|p| p.data.clone())
-                .or_else(|| before_parts.get(uri).cloned());
+                .map(|p| p.data.clone());
 
             if let Some(after) = after_data {
                 let after_hash = Self::sha256(&after);
@@ -288,6 +292,9 @@ impl<'a> CommitContext<'a> {
                     size_diff: -(before_size as i64),
                     changed: true,
                 });
+                if !changed_parts.contains(uri) {
+                    changed_parts.push(uri.clone());
+                }
             }
         }
 

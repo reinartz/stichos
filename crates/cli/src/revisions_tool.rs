@@ -128,10 +128,13 @@ fn cmd_revisions_accept(
             result["operations_succeeded"].as_u64().unwrap_or(0)
         );
     } else {
+        // B4 (workplan 2026-12-30): the old wording ("accepted in <orig>")
+        // was misleading — the input file is never touched; the accepted
+        // document is a `<stem>.revised.<ext>` sidecar. Name the sidecar.
         eprintln!(
-            "accept_revisions: {} revision(s) accepted in {}",
+            "accept_revisions: {} revision(s) accepted — output written to {} (input file untouched)",
             result["operations_succeeded"].as_u64().unwrap_or(0),
-            path
+            result["output_path"].as_str().unwrap_or(path)
         );
     }
     println!("{}", serde_json::to_string_pretty(&result)?);
@@ -152,10 +155,12 @@ fn cmd_revisions_reject(
             result["operations_succeeded"].as_u64().unwrap_or(0)
         );
     } else {
+        // B4: same sidecar wording as the accept path (the input file is
+        // never touched; the rejected document is the sidecar).
         eprintln!(
-            "reject_revisions: {} revision(s) rejected in {}",
+            "reject_revisions: {} revision(s) rejected — output written to {} (input file untouched)",
             result["operations_succeeded"].as_u64().unwrap_or(0),
-            path
+            result["output_path"].as_str().unwrap_or(path)
         );
     }
     println!("{}", serde_json::to_string_pretty(&result)?);

@@ -597,24 +597,14 @@ pub(crate) fn build_paragraph_xml(para: &Paragraph, hyperlinks: &[(String, Strin
 }
 
 /// Build a single run XML element with all formatting properties.
+///
+/// G6 follow-up (the C1 defect class): the rPr children are emitted in
+/// ECMA CT_RPr schema order — rFonts < b < bCs < i < strike < sz < u.  The
+/// pre-fix builder appended them in write order (b, bCs, i, u, strike,
+/// rFonts, sz), which is schema-invalid.  Pure reordering: same conditions,
+/// same elements, same attribute values.
 pub(crate) fn build_run_xml(run: &Run) -> String {
     let mut rpr = String::new();
-
-    if run.bold == Some(true) {
-        rpr.push_str("<w:b/>");
-    }
-    if run.bold == Some(false) {
-        rpr.push_str("<w:bCs/>");
-    }
-    if run.italic == Some(true) {
-        rpr.push_str("<w:i/>");
-    }
-    if run.underline == Some(true) {
-        rpr.push_str("<w:u w:val=\"single\"/>");
-    }
-    if run.strikethrough == Some(true) {
-        rpr.push_str("<w:strike/>");
-    }
 
     if let Some(ref font) = run.font_name {
         rpr.push_str(&format!(
@@ -625,9 +615,24 @@ pub(crate) fn build_run_xml(run: &Run) -> String {
             escape_xml(font)
         ));
     }
+    if run.bold == Some(true) {
+        rpr.push_str("<w:b/>");
+    }
+    if run.bold == Some(false) {
+        rpr.push_str("<w:bCs/>");
+    }
+    if run.italic == Some(true) {
+        rpr.push_str("<w:i/>");
+    }
+    if run.strikethrough == Some(true) {
+        rpr.push_str("<w:strike/>");
+    }
     if let Some(pt) = run.font_size_pt {
         let half_points = (pt * 2.0) as i32;
         rpr.push_str(&format!("<w:sz w:val=\"{}\"/>", half_points));
+    }
+    if run.underline == Some(true) {
+        rpr.push_str("<w:u w:val=\"single\"/>");
     }
 
     let text = escape_xml(&run.text);
@@ -1156,6 +1161,7 @@ mod tests {
                 items: vec![SectionItem::Paragraph(Paragraph {
                     id: ElementId::content_anchored("paragraph", &["para:0"], "hello"),
                     runs: vec![Run {
+                        color: None,
                         id: ElementId::content_anchored("run", &["run:0"], "hello"),
                         text: "Hello, world!".to_string(),
                         bold: Some(true),
@@ -1193,6 +1199,7 @@ mod tests {
             contents: vec![SectionItem::Paragraph(Paragraph {
                 id: ElementId::content_anchored("paragraph", &["p:0"], "cell"),
                 runs: vec![Run {
+                    color: None,
                     id: ElementId::content_anchored("run", &["run:0"], "A1"),
                     text: "Cell A1".to_string(),
                     bold: None,
@@ -1217,6 +1224,7 @@ mod tests {
             contents: vec![SectionItem::Paragraph(Paragraph {
                 id: ElementId::content_anchored("paragraph", &["p:1"], "cell2"),
                 runs: vec![Run {
+                    color: None,
                     id: ElementId::content_anchored("run", &["run:1"], "B1"),
                     text: "Cell B1".to_string(),
                     bold: None,
@@ -1505,6 +1513,7 @@ mod tests {
             content: vec![SectionItem::Paragraph(Paragraph {
                 id: ElementId::content_anchored("paragraph", &["para:0"], "li0"),
                 runs: vec![Run {
+                    color: None,
                     id: ElementId::content_anchored("run", &["run:0"], "first"),
                     text: "First item".to_string(),
                     bold: None,
@@ -1579,6 +1588,7 @@ mod tests {
                 items: vec![SectionItem::Paragraph(Paragraph {
                     id: ElementId::content_anchored("paragraph", &["para:0"], "escape"),
                     runs: vec![Run {
+                        color: None,
                         id: ElementId::content_anchored("run", &["run:0"], "escape"),
                         text: "5 < 10 & 10 > 5".to_string(),
                         bold: None,
@@ -1685,6 +1695,7 @@ mod tests {
         let para1 = SectionItem::Paragraph(Paragraph {
             id: ElementId::content_anchored("paragraph", &["para:0"], "p1"),
             runs: vec![Run {
+                color: None,
                 id: ElementId::content_anchored("run", &["run:0"], "p1"),
                 text: "First paragraph".to_string(),
                 bold: None,
@@ -1704,6 +1715,7 @@ mod tests {
         let para2 = SectionItem::Paragraph(Paragraph {
             id: ElementId::content_anchored("paragraph", &["para:1"], "p2"),
             runs: vec![Run {
+                color: None,
                 id: ElementId::content_anchored("run", &["run:1"], "p2"),
                 text: "Second paragraph".to_string(),
                 bold: Some(true),
@@ -1821,6 +1833,7 @@ mod tests {
             content: vec![SectionItem::Paragraph(Paragraph {
                 id: ElementId::content_anchored("paragraph", &["para:0"], "hdr"),
                 runs: vec![Run {
+                    color: None,
                     id: ElementId::content_anchored("run", &["run:0"], "hdr"),
                     text: "Header text".to_string(),
                     bold: None,
@@ -1844,6 +1857,7 @@ mod tests {
             content: vec![SectionItem::Paragraph(Paragraph {
                 id: ElementId::content_anchored("paragraph", &["para:0"], "ftr"),
                 runs: vec![Run {
+                    color: None,
                     id: ElementId::content_anchored("run", &["run:0"], "ftr"),
                     text: "Page <PAGE>".to_string(),
                     bold: None,
@@ -1913,6 +1927,7 @@ mod tests {
         let para = SectionItem::Paragraph(Paragraph {
             id: ElementId::content_anchored("paragraph", &["para:0"], "link"),
             runs: vec![Run {
+                color: None,
                 id: ElementId::content_anchored("run", &["run:0"], "link"),
                 text: "https://example.com".to_string(),
                 bold: None,
@@ -1972,6 +1987,7 @@ mod tests {
             contents: vec![SectionItem::Paragraph(Paragraph {
                 id: ElementId::content_anchored("paragraph", &["p:0"], "a1"),
                 runs: vec![Run {
+                    color: None,
                     id: ElementId::content_anchored("run", &["run:0"], "a1"),
                     text: "Merged".to_string(),
                     bold: None,
@@ -1996,6 +2012,7 @@ mod tests {
             contents: vec![SectionItem::Paragraph(Paragraph {
                 id: ElementId::content_anchored("paragraph", &["p:1"], "b2"),
                 runs: vec![Run {
+                    color: None,
                     id: ElementId::content_anchored("run", &["run:1"], "b2"),
                     text: "B2".to_string(),
                     bold: None,
@@ -2020,6 +2037,7 @@ mod tests {
             contents: vec![SectionItem::Paragraph(Paragraph {
                 id: ElementId::content_anchored("paragraph", &["p:2"], "c2"),
                 runs: vec![Run {
+                    color: None,
                     id: ElementId::content_anchored("run", &["run:2"], "c2"),
                     text: "C2".to_string(),
                     bold: None,
@@ -2044,6 +2062,7 @@ mod tests {
             contents: vec![SectionItem::Paragraph(Paragraph {
                 id: ElementId::content_anchored("paragraph", &["p:3"], "c1"),
                 runs: vec![Run {
+                    color: None,
                     id: ElementId::content_anchored("run", &["run:3"], "c1"),
                     text: "C1".to_string(),
                     bold: None,
@@ -2119,6 +2138,7 @@ mod tests {
             content: vec![SectionItem::Paragraph(Paragraph {
                 id: ElementId::content_anchored("paragraph", &["p:0"], "fn"),
                 runs: vec![Run {
+                    color: None,
                     id: ElementId::content_anchored("run", &["run:0"], "fn"),
                     text: "This is a footnote".to_string(),
                     bold: None,
@@ -2136,6 +2156,7 @@ mod tests {
                 ..Default::default()
             })],
             reference_id: Some("1".to_string()),
+            note_type: None,
         };
         let doc = Document {
             ir_version: IR_VERSION.to_string(),
@@ -2183,6 +2204,7 @@ mod tests {
             content: vec![SectionItem::Paragraph(Paragraph {
                 id: ElementId::content_anchored("paragraph", &["p:0"], "en"),
                 runs: vec![Run {
+                    color: None,
                     id: ElementId::content_anchored("run", &["run:0"], "en"),
                     text: "This is an endnote".to_string(),
                     bold: None,
@@ -2243,6 +2265,7 @@ mod tests {
             items: vec![SectionItem::Paragraph(Paragraph {
                 id: ElementId::content_anchored("paragraph", &["para:0"], "s1p"),
                 runs: vec![Run {
+                    color: None,
                     id: ElementId::content_anchored("run", &["run:0"], "s1p"),
                     text: "Section 1 content".to_string(),
                     bold: None,
@@ -2271,6 +2294,7 @@ mod tests {
             items: vec![SectionItem::Paragraph(Paragraph {
                 id: ElementId::content_anchored("paragraph", &["para:0"], "s2p"),
                 runs: vec![Run {
+                    color: None,
                     id: ElementId::content_anchored("run", &["run:0"], "s2p"),
                     text: "Section 2 content".to_string(),
                     bold: Some(true),
@@ -2330,6 +2354,7 @@ mod tests {
             content: vec![SectionItem::Paragraph(Paragraph {
                 id: ElementId::content_anchored("paragraph", &["para:0"], "li0"),
                 runs: vec![Run {
+                    color: None,
                     id: ElementId::content_anchored("run", &["run:0"], "li0"),
                     text: "Item 1".to_string(),
                     bold: None,
@@ -2353,6 +2378,7 @@ mod tests {
             content: vec![SectionItem::Paragraph(Paragraph {
                 id: ElementId::content_anchored("paragraph", &["para:1"], "li1"),
                 runs: vec![Run {
+                    color: None,
                     id: ElementId::content_anchored("run", &["run:1"], "li1"),
                     text: "Item 2".to_string(),
                     bold: None,
@@ -2452,5 +2478,82 @@ mod tests {
             }
         }
         assert!(found_media, "Should have media file in package");
+    }
+
+    #[test]
+    fn test_build_run_xml_rpr_schema_order() {
+        // G6 follow-up (the C1 defect class, create path): build_run_xml
+        // must emit the rPr children in ECMA CT_RPr schema order —
+        // rFonts < b < bCs < i < strike < sz < u.  The pre-fix builder
+        // appended them in write order (b, bCs, i, u, strike, rFonts, sz),
+        // schema-invalid.  A run carrying EVERY mapped property pins the
+        // full sequence; the property VALUES are unchanged (ordering fix).
+        let run = Run {
+            color: None,
+            id: ElementId::content_anchored("run", &["run:0"], "All"),
+            text: "All".to_string(),
+            bold: Some(true),
+            italic: Some(true),
+            font_name: Some("Inter".to_string()),
+            font_size_pt: Some(14.0),
+            underline: Some(true),
+            strikethrough: Some(true),
+            style_name: None,
+            drawings: vec![],
+        };
+        let xml = build_run_xml(&run);
+        let rpr = xml
+            .split("<w:rPr>")
+            .nth(1)
+            .and_then(|s| s.split("</w:rPr>").next())
+            .expect("rPr present");
+        // Extract the child element names in emission order.
+        let mut names: Vec<&str> = Vec::new();
+        let mut rest = rpr;
+        while let Some(pos) = rest.find('<') {
+            rest = &rest[pos + 1..];
+            let end = rest.find('>').expect("tag close");
+            let tag = &rest[..end];
+            let name = tag.split([' ', '/']).next().unwrap_or(tag);
+            names.push(name.trim_start_matches("w:"));
+            rest = &rest[end + 1..];
+        }
+        assert_eq!(
+            names,
+            vec!["rFonts", "b", "i", "strike", "sz", "u"],
+            "rPr children must follow the CT_RPr schema order: {xml}"
+        );
+        // The property values are unchanged (ordering fix only).
+        assert!(xml.contains("w:ascii=\"Inter\""), "{xml}");
+        assert!(xml.contains("w:val=\"28\""), "{xml}");
+        assert!(xml.contains("w:val=\"single\""), "{xml}");
+
+        // The bold==Some(false) branch emits bCs (never alongside b — the
+        // two are mutually exclusive) — same schema position discipline.
+        let run_nobold = Run {
+            bold: Some(false),
+            ..run.clone()
+        };
+        let xml2 = build_run_xml(&run_nobold);
+        let rpr2 = xml2
+            .split("<w:rPr>")
+            .nth(1)
+            .and_then(|s| s.split("</w:rPr>").next())
+            .expect("rPr present");
+        let mut names2: Vec<&str> = Vec::new();
+        let mut rest = rpr2;
+        while let Some(pos) = rest.find('<') {
+            rest = &rest[pos + 1..];
+            let end = rest.find('>').expect("tag close");
+            let tag = &rest[..end];
+            let name = tag.split([' ', '/']).next().unwrap_or(tag);
+            names2.push(name.trim_start_matches("w:"));
+            rest = &rest[end + 1..];
+        }
+        assert_eq!(
+            names2,
+            vec!["rFonts", "bCs", "i", "strike", "sz", "u"],
+            "bCs branch must keep schema order too: {xml2}"
+        );
     }
 }

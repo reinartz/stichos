@@ -383,6 +383,15 @@ impl RevisionWriter {
                 | PatchOp::PptxSetTableCellProps { .. }
                 | PatchOp::PptxAddRunText { .. }
                 | PatchOp::PptxSetPictureCrop { .. }
+                // Wave C5 (audit S5): pptx table/paragraph property parity —
+                // PPTX-only; the ODF executor refuses them upstream
+                // (ODF-E-020, plan_op catch-all). This arm keeps the match
+                // exhaustive for the non-revision conversion path.
+                // Wave C7a (audit 03-python-pptx V11): pptx chart creation —
+                // same honest-refusal posture (ODF-E-020).
+                | PatchOp::PptxSetTableProps { .. }
+                | PatchOp::PptxSetParagraphProps { .. }
+                | PatchOp::PptxAddChart { .. }
                 | PatchOp::SetStyle { .. }
                 | PatchOp::AssignStyle { .. }
                 | PatchOp::AddHyperlink { .. }
@@ -409,9 +418,17 @@ impl RevisionWriter {
                 | PatchOp::DocxAddNote { .. }
                 | PatchOp::DocxReplyComment { .. }
                 | PatchOp::DocxResolveComment { .. }
+                | PatchOp::DocxAddComment { .. }
                 | PatchOp::DocxSetListProps { .. }
                 | PatchOp::DocxSetStyleExt { .. }
                 | PatchOp::DocxSetCellProps { .. }
+                | PatchOp::DocxSetParaProps { .. }
+                // C4 (audit C7/C12): docx section-append + style-delete —
+                // DOCX-scoped; the ODF executor refuses them upstream
+                // (ODF-E-020, plan_op catch-all).  This arm keeps the match
+                // exhaustive for the non-revision conversion path.
+                | PatchOp::DocxAddSection { .. }
+                | PatchOp::DocxDeleteStyle { .. }
                 | PatchOp::AddTable { .. }
                 | PatchOp::RemoveTable { .. }
                 | PatchOp::AddSheet { .. }
@@ -432,7 +449,18 @@ impl RevisionWriter {
                 // W8 escape hatch — the ODF executor refuses it (ODF-E-020,
                 // plan_op catch-all) before revision writing; this arm keeps
                 // the match exhaustive for the non-revision conversion path.
-                | PatchOp::XmlPatch { .. } => {
+                // B1/C2: SetCoreProps is routed by OdfPatchExecutor through
+                // the core_props meta.xml channel (not a refusal anymore),
+                // but it carries no revision semantics — this arm stays for
+                // the non-revision conversion path.
+                | PatchOp::XmlPatch { .. }
+                // B5/B6 (workplan 2026-12-30) — new docx ops the ODF executor
+                // refuses upstream (ODF-E-020, plan_op catch-all); this arm
+                // keeps the match exhaustive for the non-revision conversion
+                // path.
+                | PatchOp::DocxSetTableProps { .. }
+                | PatchOp::DocxAddNestedTable { .. }
+                | PatchOp::SetCoreProps { .. } => {
                     // Not applicable for ODF text revision writing.
                 }
             }

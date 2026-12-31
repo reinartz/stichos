@@ -65,6 +65,9 @@ pub fn sheet_inspect_100k_rows() -> Spreadsheet {
                 style_name: None,
                 number_format: None,
                 rich: None,
+                style: None,
+                data_type: None,
+                typed_value: None,
             }],
             ..Default::default()
         })
@@ -98,6 +101,9 @@ pub fn sheet_inspect_1m_char_cell() -> Spreadsheet {
         style_name: None,
         number_format: None,
         rich: None,
+        style: None,
+        data_type: None,
+        typed_value: None,
     };
     let row = SheetRow {
         id: ElementId::content_anchored("row", &["r0"], ""),
@@ -133,6 +139,9 @@ pub fn sheet_inspect_malformed_cell_refs() -> Spreadsheet {
         style_name: None,
         number_format: None,
         rich: None,
+        style: None,
+        data_type: None,
+        typed_value: None,
     };
     let cell_b = SheetCell {
         id: ElementId::content_anchored("cell", &["c1"], "b"),
@@ -144,6 +153,9 @@ pub fn sheet_inspect_malformed_cell_refs() -> Spreadsheet {
         style_name: None,
         number_format: None,
         rich: None,
+        style: None,
+        data_type: None,
+        typed_value: None,
     };
     let row = SheetRow {
         id: ElementId::content_anchored("row", &["r0"], ""),
@@ -179,6 +191,9 @@ pub fn sheet_inspect_huge_merged_ranges() -> Spreadsheet {
         style_name: None,
         number_format: None,
         rich: None,
+        style: None,
+        data_type: None,
+        typed_value: None,
     };
     let row = SheetRow {
         id: ElementId::content_anchored("row", &["r0"], ""),
@@ -222,6 +237,9 @@ pub fn sheet_inspect_c15_deep_nesting_formula() -> Spreadsheet {
         style_name: None,
         number_format: None,
         rich: None,
+        style: None,
+        data_type: None,
+        typed_value: None,
     };
     let row = SheetRow {
         id: ElementId::content_anchored("row", &["r0"], ""),
@@ -423,6 +441,8 @@ pub fn presentation_inspect_many_layouts_masters() -> Presentation {
             id: ElementId::content_anchored("master", &[&format!("master:{}", i)], ""),
             name: format!("Master{}", i),
             background_color: None,
+            part_uri: None,
+            layouts: vec![],
         })
         .collect();
     Presentation {
@@ -704,6 +724,9 @@ pub fn sheet_inspect_10_sheets() -> Spreadsheet {
                     style_name: None,
                     number_format: None,
                     rich: None,
+                    style: None,
+                    data_type: None,
+                    typed_value: None,
                 })
                 .collect();
             let row = SheetRow {

@@ -171,10 +171,20 @@ fn build_ods_content(spreadsheet: &Spreadsheet) -> String {
 }
 
 fn build_ods_table(name: &str, rows: &[gp_core::ir::SheetRow]) -> String {
-    let mut xml = format!(
-        "<table:table table:name=\"{}\"><table:table-column table:number-columns-repeated=\"1024\"/>",
-        escape_xml(name)
-    );
+    // One bare `table:table-column` per data column (widest row), WITHOUT
+    // `number-columns-repeated`.  The reader mirrors a *repeated* column
+    // declaration into a value-less pseudo-row (phantom cells with no DOM
+    // node): they pollute the inspect surface, collide in kind with the real
+    // cells, and make every id/coordinate at row 0 an honest `ODF-E-021`
+    // refusal — the failure mode of the ods e2e edit leg before this fix.
+    // A bare `table:table-column` declares the column without minting a
+    // pseudo-row — the same shape the executor's `add_sheet` emits (see the
+    // patch_executor module docstring).
+    let columns = rows.iter().map(|r| r.cells.len()).max().unwrap_or(0);
+    let mut xml = format!("<table:table table:name=\"{}\">", escape_xml(name));
+    for _ in 0..columns {
+        xml.push_str("<table:table-column/>");
+    }
     for row in rows {
         xml.push_str("<table:table-row>");
         for cell in &row.cells {
@@ -324,6 +334,9 @@ mod tests {
             style_name: None,
             number_format: None,
             rich: None,
+            style: None,
+            data_type: None,
+            typed_value: None,
         };
         row.cells.push(cell);
         sheet.rows.push(row);

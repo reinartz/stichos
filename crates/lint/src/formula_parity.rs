@@ -279,6 +279,9 @@ mod tests {
                             style_name: None,
                             number_format: None,
                             rich: None,
+                            style: None,
+                            data_type: None,
+                            typed_value: None,
                         },
                         SheetCell {
                             id: ElementId::content_anchored("cell", &["cell:B1"], "1.0"),
@@ -290,6 +293,9 @@ mod tests {
                             style_name: None,
                             number_format: None,
                             rich: None,
+                            style: None,
+                            data_type: None,
+                            typed_value: None,
                         },
                         SheetCell {
                             id: ElementId::content_anchored("cell", &["cell:C1"], "1.0"),
@@ -301,6 +307,9 @@ mod tests {
                             style_name: None,
                             number_format: None,
                             rich: None,
+                            style: None,
+                            data_type: None,
+                            typed_value: None,
                         },
                     ],
                     ..Default::default()

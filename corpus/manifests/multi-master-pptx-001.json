@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "id": "multi-master-pptx-001",
+  "title": "Multi master pptx 001",
+  "source": "generated",
+  "generator": {
+    "name": "harness/generator",
+    "version": "0.1.0"
+  },
+  "format": "pptx",
+  "categories": [
+    "multi-master"
+  ],
+  "features": {
+    "w:tbl": 0,
+    "w:drawing": 0,
+    "w:fldSimple": 0,
+    "w:commentReference": 0,
+    "w:comment": 0,
+    "w:instrText": 0
+  },
+  "reference_text": "corpus/reference/multi-master-pptx-001.txt",
+  "expected": {
+    "page_count_min": null,
+    "page_count_max": null
+  },
+  "render": {
+    "dpis": [
+      150
+    ],
+    "engines": [
+      "soffice-26.2.5"
+    ]
+  },
+  "notes": "D2 multi-master deck: two slide masters in one package — master2 is a copy of the template master1 with a single-entry sldLayoutIdLst, backed by a copy of the Blank layout (slideLayout12.xml) and a renamed theme (theme2.xml, name ' B' suffix); presentation.xml carries a second sldMasterId (id 2147483661 -> rId9) and slide2's layout rel is repointed at layout12, so slide1 inherits master1 and slide2 inherits master2. Built by string-level zip surgery on a python-pptx base deck (the default template's layout/rels map is pinned by in-builder asserts), then normalize_zip + pinned core props — same determinism class as the other python-pptx builders. The deck carries one textbox per slide (28pt bold on slide1), so text ops pass; master/layout/theme data is NOT on the CLI surface (readers assert it via the Rust reader test). reference_text lists the two slide texts in order.",
+  "sha256": "d24382b5d0b7b7e4d22b99bc2e3df9341523f1a3aa2c4df2d65d3802931c89d2"
+}

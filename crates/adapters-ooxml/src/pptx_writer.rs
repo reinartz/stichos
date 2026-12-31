@@ -19,15 +19,15 @@
 
 use gp_core::diagnostics::{Diagnostic, Severity};
 use gp_core::ir::{ElementId, Presentation, Slide, SlideElement};
-use gp_core::patch::PatchOp;
+use gp_core::patch::{PatchOp, PptxChartSeries};
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::opc::OpcPackage;
-use super::pptx::{REL_LAYOUT, REL_NOTES, REL_SLIDE};
+use super::pptx::{extract_text_recursive, REL_CHART, REL_LAYOUT, REL_NOTES, REL_SLIDE};
 use super::span_mut::{apply_span_mutations, set_attr, MutationKind, SpanMutation};
 use super::writer::{PartMutation, SurgicalWriter};
 use super::xml::{
-    escape_xml_attr, escape_xml_text, parse_xml, ByteSpan, TagName, XmlDocument, XmlNode,
+    escape_xml_attr, escape_xml_text, parse_xml, ByteSpan, Namespace, TagName, XmlDocument, XmlNode,
 };
 
 // ===========================================================================
@@ -37,7 +37,7 @@ use super::xml::{
 const XML_PROLOG: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#;
 const RELS_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
 const RELS_CONTENT_TYPE: &str = "application/vnd.openxmlformats-package.relationships+xml";
-const NOTES_SLIDE_CT: &str =
+pub(crate) const NOTES_SLIDE_CT: &str =
     "application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml";
 /// Content type of a slide part (W5: CT override for added/duplicated slides).
 const SLIDE_CT: &str = "application/vnd.openxmlformats-officedocument.presentationml.slide+xml";
@@ -47,6 +47,15 @@ const REL_TYPE_IMAGE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
 const REL_TYPE_NOTES_MASTER: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesMaster";
+/// C3 (audit W10/R22/G2): the hyperlink relationship type (ECMA-376 Part 1
+/// §19.2.1.17 / python-pptx `RT.HYPERLINK` — the same URI the xlsx writer
+/// uses for cell hyperlinks).
+const REL_TYPE_HYPERLINK: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink";
+/// The relationships namespace (`r:` prefix) — declared on the slide root
+/// when a synthesized `r:id` attribute needs it and the source part never
+/// declared it.
+const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 /// EMU per point (ECMA-376: 1pt = 12700 EMU).
 const EMU_PER_PT: f64 = 12700.0;
 /// Change units of rotation per degree (CT_Transform2D/@rot).
@@ -61,6 +70,34 @@ const DEFAULT_TABLE_W_EMU: i64 = 5486400;
 const DEFAULT_ADDED_COL_W_EMU: i64 = 1219200;
 /// Default `<a:ln w>` when PptxAddShape gets a line_color but no width (1pt).
 const DEFAULT_LINE_W_EMU: i64 = 12700;
+
+// ---------------------------------------------------------------------------
+// Wave C7a (audit 03-python-pptx V11): chart creation constants.
+// ---------------------------------------------------------------------------
+
+/// Content type of a chart part (`ppt/charts/chartN.xml`), written as a CT
+/// Override — python-pptx emits an Override for every chart part even though
+/// the `.xml` Default exists (the Override is what makes the part a chart).
+const CHART_CT: &str = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
+/// CT_GraphicData uri for a chart graphicFrame (ECMA-376 Part 1 §21.2.3 —
+/// python-pptx `GRAPHIC_DATA_URI_CHART`).
+const CHART_DATA_URI: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
+/// Chart ML namespace URI — declared inline on the graphicFrame's `<c:chart>`
+/// (python-pptx emits it there; slides never carry it on the root).
+const NS_CHART_URI: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
+/// DrawingML namespace URI for the chart title's `<a:*>` rich-text body.
+const NS_DRAWING_URI: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+/// Default chart frame position/size (points) — documented on the op variant:
+/// a 6in × 3.5in chart at (1in, 1in) fits the default 10×7.5in slide.
+const DEFAULT_CHART_X_PT: f64 = 72.0;
+const DEFAULT_CHART_Y_PT: f64 = 72.0;
+const DEFAULT_CHART_W_PT: f64 = 432.0;
+const DEFAULT_CHART_H_PT: f64 = 252.0;
+/// Deterministic `<c:axId>` pair for the generated catAx/valAx (python-pptx
+/// itself uses fixed template values per chart type; any consistent pair is
+/// schema-valid — stichos uses one fixed pair for every axis-bearing family).
+const CHART_CAT_AX_ID: &str = "111111111";
+const CHART_VAL_AX_ID: &str = "222222222";
 
 /// CT_TableCellProperties child sequence (ECMA-376 Part 1 §21.1.2.1.9):
 /// the six border lines, then the fill group, then headers/extLst.
@@ -80,6 +117,39 @@ const TC_PR_ORDER: &[&str] = &[
     "headers",
     "extLst",
 ];
+
+/// CT_TextParagraphProperties child sequence (ECMA-376 Part 1 §21.1.2.3.13,
+/// the order python-pptx's own `_tag_seq` emits): the three spacing elements
+/// first, then the bullet group, tabLst, defRPr, extLst.
+const PPR_ORDER: &[&str] = &[
+    "lnSpc",
+    "spcBef",
+    "spcAft",
+    "buClrTx",
+    "buClr",
+    "buSzTx",
+    "buSzPct",
+    "buSzPts",
+    "buFontTx",
+    "buFont",
+    "buNone",
+    "buAutoNum",
+    "buChar",
+    "buBlip",
+    "tabLst",
+    "defRPr",
+    "extLst",
+];
+
+/// Wave C5: python-pptx 1.0.2's measured acceptance bound for the Length-
+/// shaped spacing fields (line_spacing_pt / space_before_pt / space_after_pt):
+/// `ST_TextSpacingPoint.validate` caps the value at 20116800 (EMU), i.e.
+/// 1584 pt.  Out-of-range values refuse `OOX-E-096` — never a silent clamp.
+const MAX_SPACING_PT: f64 = 1584.0;
+/// Wave C5: python-pptx's measured bound for the float (multiple) form of
+/// line spacing (`ST_TextSpacingPercentOrPercentString`): 0.0..132.0
+/// inclusive → `a:spcPct/@val` = multiple × 100000.
+const MAX_LINE_SPACING_MULTIPLE: f64 = 132.0;
 
 /// CT_TextCharacterProperties child sequence (ECMA-376 Part 1 §21.1.2.3.7,
 /// flattened): ln?, fill group, effects, highlight, underline, latin, …
@@ -197,6 +267,24 @@ pub struct PptxPatchResult {
     pub changed_element_ids: Vec<String>,
     /// Diagnostics from the patch process.
     pub diagnostics: Vec<Diagnostic>,
+}
+
+/// A1 (INV-2): the Error diagnostic for an op that cannot be routed to the
+/// target format — the writer refuses the batch instead of skipping silently.
+/// The op is named by its serde wire name (what the caller wrote in `--ops`).
+fn unroutable_op_diag(op: &PatchOp, format: &str) -> Diagnostic {
+    let wire = serde_json::to_value(op)
+        .ok()
+        .and_then(|v| v.get("op").and_then(|o| o.as_str()).map(|s| s.to_string()))
+        .unwrap_or_else(|| "patch_op".to_string());
+    Diagnostic::new(
+        "OOX-E-080",
+        Severity::Error,
+        format!(
+            "{} is not routable to the {} format — refusing a silent no-op",
+            wire, format
+        ),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -499,6 +587,124 @@ fn slide_not_parsed(slide_uri: &str) -> Diagnostic {
     )
 }
 
+/// (slide_id, shape_id) an op carries for slide-target resolution. Shared by
+/// `load_ir_presentation`'s needs-IR probe and the A2 batch-sequential
+/// honesty checks in `write()` so the two can never drift.
+fn pptx_op_slide_shape_ids(op: &PatchOp) -> (&str, Option<&str>) {
+    match op {
+        PatchOp::SetSlideText {
+            slide_id, shape_id, ..
+        } => (slide_id, Some(shape_id)),
+        PatchOp::SetShapeProps {
+            slide_id, shape_id, ..
+        } => (slide_id, Some(shape_id)),
+        PatchOp::SetTableCellText { slide_id, .. } => (slide_id, None),
+        PatchOp::SetSlideNotes { slide_id, .. } => (slide_id, None),
+        PatchOp::InsertPicture { slide_id, .. } => (slide_id, None),
+        PatchOp::PptxDeleteSlide { slide_id, .. } => (slide_id, None),
+        PatchOp::PptxDuplicateSlide { slide_id, .. } => (slide_id, None),
+        PatchOp::PptxMoveSlide { slide_id, .. } => (slide_id, None),
+        // W5 part 2: shape/table/text ops.
+        PatchOp::PptxAddShape { slide_id, .. } => (slide_id, None),
+        PatchOp::PptxDeleteShape {
+            slide_id, shape_id, ..
+        } => (slide_id, Some(shape_id)),
+        PatchOp::PptxAddTable { slide_id, .. } => (slide_id, None),
+        PatchOp::PptxDeleteTable {
+            slide_id, shape_id, ..
+        } => (slide_id, shape_id.as_deref()),
+        PatchOp::PptxAddTableRow {
+            slide_id, shape_id, ..
+        } => (slide_id, shape_id.as_deref()),
+        PatchOp::PptxAddTableCol {
+            slide_id, shape_id, ..
+        } => (slide_id, shape_id.as_deref()),
+        PatchOp::PptxSetTableCellProps {
+            slide_id, shape_id, ..
+        } => (slide_id, shape_id.as_deref()),
+        PatchOp::PptxAddRunText {
+            slide_id, shape_id, ..
+        } => (slide_id, Some(shape_id)),
+        PatchOp::PptxSetPictureCrop {
+            slide_id, shape_id, ..
+        } => (slide_id, Some(shape_id)),
+        // Wave C5 (audit S5): table/paragraph property parity.
+        PatchOp::PptxSetTableProps {
+            slide_id, shape_id, ..
+        } => (slide_id, shape_id.as_deref()),
+        PatchOp::PptxSetParagraphProps {
+            slide_id, shape_id, ..
+        } => (slide_id, Some(shape_id.as_str())),
+        // Wave C7a: chart creation — slide_id may be an IR element id.
+        PatchOp::PptxAddChart { slide_id, .. } => (slide_id, None),
+        // C3 (audit W10/R22/G2): run hyperlink — the `elem` may be an
+        // IR element id (`id-…`), which needs the IR to resolve.
+        PatchOp::AddHyperlink { elem, .. } => ("", Some(elem.as_str())),
+        // G2 (P1): generic ReplaceText — the `elem` may be a
+        // reader-minted id (surface or tagged-tree system), which
+        // needs the IR mirrored reader-id index to resolve.
+        PatchOp::ReplaceText { elem, .. } => ("", Some(elem.as_str())),
+        _ => ("", None),
+    }
+}
+
+/// The `slideN.xml` part-name fallback candidate for a decimal `slide_id`
+/// (the `resolve_slide` out-of-range branch). A2: shared with the
+/// batch-level warning check in `write()` so the two cannot drift.
+fn slide_part_fallback_candidate(slide_id: &str) -> Option<String> {
+    let sid = slide_id.trim();
+    if sid.is_empty() || !sid.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let n: usize = sid.parse().unwrap_or(usize::MAX);
+    Some(format!("ppt/slides/slide{}.xml", n))
+}
+
+/// A2 (carried G12 / audit 06 N5): a decimal `slide_id` that fell out of the
+/// CURRENT deck's range and resolved via the slideN part-name convention
+/// against the batch-start part map, after an earlier op in the same batch
+/// already restructured the slide list (OOX-W-401).
+fn snapshot_fallback_warning(slide_id: &str, candidate: &str) -> Diagnostic {
+    Diagnostic::new(
+        "OOX-W-401",
+        Severity::Warning,
+        format!(
+            "slide_id '{}' resolved to '{}' via the slideN part-name fallback against the batch-start deck — an earlier op in this batch restructured the slide list, so ordinals address the post-mutation deck and this ordinal was out of range; address slides by id-… or part name for deterministic targeting",
+            slide_id, candidate
+        ),
+    )
+}
+
+/// A2 honesty net: an op resolved (ordinal, part name, or id-…) to a slide
+/// part an earlier op in the same batch deleted — the edit would be silently
+/// discarded by the removal pass, so the batch refuses (OOX-E-104; INV-2:
+/// never a silent no-op).
+fn ghost_target_refused(uri: &str, op: &str) -> Diagnostic {
+    Diagnostic::new(
+        "OOX-E-104",
+        Severity::Error,
+        format!(
+            "{}: slide target resolved to '{}' — a part an earlier op in this batch deleted; the edit would apply to nothing, so the batch refuses (address a surviving slide by ordinal, part name, or id-…)",
+            op, uri
+        ),
+    )
+}
+
+/// A2: an op resolved to a slide part the batch itself CREATED (add/duplicate)
+/// that is not a package-level lifecycle op — the part's bytes are queued for
+/// commit and cannot be part-edited in-batch (chain batches), so the batch
+/// refuses instead of the pre-A2 silent wrong-slide resolution (OOX-E-105).
+fn batch_created_slide_target(uri: &str, op: &str) -> Diagnostic {
+    Diagnostic::new(
+        "OOX-E-105",
+        Severity::Error,
+        format!(
+            "{}: slide target resolved to '{}' — a slide this batch created; batch-created slide parts are queued for commit and cannot be addressed by part-level ops until then (chain batches: create in one, edit in the next)",
+            op, uri
+        ),
+    )
+}
+
 /// Re-derive the IR TaggedNode id `ir_convert::build_slide_node` builds for a
 /// SlideElement — `ElementId::derive("shape", ["shape:{kind}"], el)` — and
 /// report whether it equals `target`.
@@ -609,6 +815,40 @@ fn ensure_sp_pr<'x>(shape: &'x mut XmlNode) -> Option<&'x mut XmlNode> {
 fn ensure_txbody<'x>(shape: &'x mut XmlNode) -> Option<&'x mut XmlNode> {
     let prefix = root_prefix(shape);
     ensure_child_ordered(shape, "txBody", &["txBody"], &prefix)
+}
+
+/// Number of paragraphs in a shape's text frame — the DIRECT `a:p` children
+/// of its `txBody` (the python-pptx `text_frame.paragraphs` indexing; a
+/// shape without a txBody has zero). Wave C5.
+fn frame_paragraph_count(shape: &XmlNode) -> usize {
+    if let XmlNode::Element { children, .. } = shape {
+        if let Some(tx) = children.iter().find(|c| node_local(c) == "txBody") {
+            if let XmlNode::Element { children: tc, .. } = tx {
+                return tc.iter().filter(|c| node_local(c) == "p").count();
+            }
+        }
+    }
+    0
+}
+
+/// The paragraph node at `index` among the DIRECT `a:p` children of the
+/// shape's `txBody`. None when the shape carries no txBody or the index is
+/// out of range (the caller validates first). Wave C5.
+fn find_frame_paragraph_mut<'x>(shape: &'x mut XmlNode, index: usize) -> Option<&'x mut XmlNode> {
+    let children = children_mut(shape)?;
+    let tx = children.iter_mut().find(|c| node_local(c) == "txBody")?;
+    let tc = children_mut(tx)?;
+    let mut i = 0usize;
+    for c in tc.iter_mut() {
+        if node_local(c) != "p" {
+            continue;
+        }
+        if i == index {
+            return Some(c);
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Replace the entire text content of a `txBody`: keeps `bodyPr`/`lstStyle`,
@@ -871,6 +1111,56 @@ fn walk_shape_tree<'x>(
     None
 }
 
+/// Immutable mirror of `nth_shape_mut` — C3 (audit W10/R22/G2) Phase-1 scan.
+fn nth_shape<'x>(node: &'x XmlNode, count: &mut usize, target: usize) -> Option<&'x XmlNode> {
+    if node_local(node) == "cSld" {
+        if let XmlNode::Element { children, .. } = node {
+            for gc in children {
+                if node_local(gc) == "spTree" {
+                    if let Some(f) = walk_shape_tree_imm(gc, count, target) {
+                        return Some(f);
+                    }
+                }
+            }
+        }
+        return None;
+    }
+    if let XmlNode::Element { children, .. } = node {
+        for gc in children {
+            if let Some(f) = nth_shape(gc, count, target) {
+                return Some(f);
+            }
+        }
+    }
+    None
+}
+
+/// Immutable mirror of `walk_shape_tree` — C3 (audit W10/R22/G2) Phase-1 scan.
+fn walk_shape_tree_imm<'x>(
+    node: &'x XmlNode,
+    count: &mut usize,
+    target: usize,
+) -> Option<&'x XmlNode> {
+    if node_local(node) == "spTree" || node_local(node) == "grpSp" {
+        if let XmlNode::Element { children, .. } = node {
+            for c in children {
+                let local = node_local(c);
+                if local == "sp" || local == "graphicFrame" || local == "tbl" {
+                    if *count == target {
+                        return Some(c);
+                    }
+                    *count += 1;
+                } else if local == "grpSp" {
+                    if let Some(f) = walk_shape_tree_imm(c, count, target) {
+                        return Some(f);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// True when `node` is a shape (`sp`/`pic`/`graphicFrame`/`grpSp`/`cxnSp`)
 /// whose nv-property `cNvPr` has `@id`/`@name` equal to `val` (immutable test
 /// so the caller can return the mutable borrow).
@@ -915,6 +1205,24 @@ fn find_shape_by_attrs_mut<'x>(
     if let Some(ch) = children_mut(node) {
         for c in ch.iter_mut() {
             if let Some(f) = find_shape_by_attrs_mut(c, attrs, val) {
+                return Some(f);
+            }
+        }
+    }
+    None
+}
+
+/// Immutable mirror of `find_shape_by_attrs_mut` — C3 (audit W10/R22/G2)
+/// Phase-1 scan: locate the target slide without holding a mutable borrow of
+/// the part map (the mutable resolution then happens once, via the `_mut`
+/// twin, so the borrow checker sees a single `parts.get_mut`).
+fn find_shape_by_attrs<'x>(node: &'x XmlNode, attrs: &[&str], val: &str) -> Option<&'x XmlNode> {
+    if attrs.iter().any(|a| is_shape_with_cnvpr(node, a, val)) {
+        return Some(node);
+    }
+    if let XmlNode::Element { children, .. } = node {
+        for c in children {
+            if let Some(f) = find_shape_by_attrs(c, attrs, val) {
                 return Some(f);
             }
         }
@@ -1132,6 +1440,30 @@ fn collect_blip_rids(node: &XmlNode, out: &mut Vec<String>) {
         }
         for c in children {
             collect_blip_rids(c, out);
+        }
+    }
+}
+
+/// Wave C7a: collect every `r:id` rel id carried by a `<c:chart>` element in
+/// the subtree rooted at `node` (pre-order — group subtrees included). The
+/// PptxDeleteShape chart-cascade counterpart of [`collect_blip_rids`]: a
+/// removed chart graphicFrame's chart rel must go with it (W6 delete_shape
+/// doctrine — rels + unreferenced parts cascade together).
+fn collect_chart_rids(node: &XmlNode, out: &mut Vec<String>) {
+    if let XmlNode::Element {
+        name,
+        attributes,
+        children,
+        ..
+    } = node
+    {
+        if name.local_name == "chart" && name.prefix.as_deref() == Some("c") {
+            if let Some(rid) = attr_local(attributes, "r:id") {
+                out.push(rid.clone());
+            }
+        }
+        for c in children {
+            collect_chart_rids(c, out);
         }
     }
 }
@@ -1363,6 +1695,142 @@ fn no_sp_tree(op: &str, slide_uri: &str) -> Diagnostic {
 }
 
 // ---------------------------------------------------------------------------
+// Wave C5 helpers (audit S5/R15/R17/G9): table-frame resolution, tableStyleId
+// GUID validation, paragraph alignment mapping, tblPr/pPr schema-order
+// inserts, and the two operand-refusal diagnostics (OOX-E-095 / OOX-E-096).
+// ---------------------------------------------------------------------------
+
+/// True when `node` has an `<a:tbl>` descendant (immutable containment test —
+/// mirrors [`find_first_tbl_mut`]'s search without the mutable borrow).
+fn contains_tbl_imm(node: &XmlNode) -> bool {
+    if node_local(node) == "tbl" {
+        return true;
+    }
+    if let XmlNode::Element { children, .. } = node {
+        return children.iter().any(contains_tbl_imm);
+    }
+    false
+}
+
+/// The first `<p:graphicFrame>` (document order) carrying an `<a:tbl>`
+/// descendant — the node that owns a table for the frame-extent update
+/// (python-pptx's `Column.width` / `Row.height` setters keep the owning
+/// graphicFrame's `<p:xfrm>/<a:ext>` in sync with the grid: `@cx` = sum of
+/// column widths, `@cy` = sum of row heights).
+fn find_first_table_frame_mut<'x>(node: &'x mut XmlNode) -> Option<&'x mut XmlNode> {
+    if node_local(node) == "graphicFrame" && contains_tbl_imm(node) {
+        return Some(node);
+    }
+    if let Some(ch) = children_mut(node) {
+        for c in ch.iter_mut() {
+            if let Some(f) = find_first_table_frame_mut(c) {
+                return Some(f);
+            }
+        }
+    }
+    None
+}
+
+/// The `<a:tblPr>` node of a table, creating it when absent (CT_Table:
+/// `tblPr?` is the FIRST child — before tblGrid/tr).
+fn ensure_tblpr_mut<'x>(tbl: &'x mut XmlNode) -> Option<&'x mut XmlNode> {
+    let ch = children_mut(tbl)?;
+    if !ch.iter().any(|c| node_local(c) == "tblPr") {
+        ch.insert(0, elem(a_tag("tblPr"), vec![], vec![]));
+    }
+    let idx = ch.iter().position(|c| node_local(c) == "tblPr")?;
+    Some(&mut ch[idx])
+}
+
+/// The `<a:pPr>` node of a paragraph, creating it when absent (CT_TextParagraph:
+/// `pPr?` is the FIRST child — before the run content).
+fn ensure_ppr_mut<'x>(p: &'x mut XmlNode) -> Option<&'x mut XmlNode> {
+    let ch = children_mut(p)?;
+    if !ch.iter().any(|c| node_local(c) == "pPr") {
+        ch.insert(0, elem(a_tag("pPr"), vec![], vec![]));
+    }
+    let idx = ch.iter().position(|c| node_local(c) == "pPr")?;
+    Some(&mut ch[idx])
+}
+
+/// python-pptx `OptionalAttribute` default-removal semantics: `Some(true)`
+/// writes `"1"`, `Some(false)` REMOVES the attribute (the default is absent),
+/// `None` leaves it untouched.
+fn set_boolean_attr(attrs: &mut BTreeMap<TagName, String>, name: &str, value: Option<bool>) {
+    match value {
+        Some(true) => set_attr(attrs, name, "1".to_string()),
+        Some(false) => attrs.retain(|k, _| k.qname() != name),
+        None => {}
+    }
+}
+
+/// Validate + normalize a `tableStyleId` operand (Wave C5). Accepts the
+/// braced `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}` GUID form and the bare
+/// form; returns the braced spelling (the python-pptx template form —
+/// `{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}`). The case is preserved (a GUID
+/// is case-insensitive; stichos writes what was given). Malformed →
+/// `OOX-E-095`.
+fn validate_table_style_guid(raw: &str) -> Result<String, Diagnostic> {
+    let refusal = |reason: String| {
+        Diagnostic::new(
+            "OOX-E-095",
+            Severity::Error,
+            format!("PptxSetTableProps: refusing — {}", reason),
+        )
+    };
+    let trimmed = raw.trim();
+    let core = if let Some(rest) = trimmed.strip_prefix('{') {
+        match rest.strip_suffix('}') {
+            Some(c) => c,
+            None => {
+                return Err(refusal(format!(
+                    "malformed tableStyleId '{}' — the opening brace has no closing brace",
+                    raw
+                )))
+            }
+        }
+    } else if trimmed.ends_with('}') {
+        return Err(refusal(format!(
+            "malformed tableStyleId '{}' — a closing brace without an opening brace",
+            raw
+        )));
+    } else {
+        trimmed
+    };
+    let groups: Vec<&str> = core.split('-').collect();
+    let widths = [8usize, 4, 4, 4, 12];
+    let well_formed = groups.len() == widths.len()
+        && groups.iter().zip(widths.iter()).all(|(g, n)| {
+            g.len() == *n && !g.is_empty() && g.chars().all(|c| c.is_ascii_hexdigit())
+        });
+    if !well_formed {
+        return Err(refusal(format!(
+            "malformed tableStyleId '{}' — expected XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX (8-4-4-4-12 hex digits, braces optional)",
+            raw
+        )));
+    }
+    Ok(format!("{{{}}}", core))
+}
+
+/// Map a paragraph-alignment operand to its `<a:pPr/@algn>` value (Wave C5).
+/// Accepts the python-pptx `PP_PARAGRAPH_ALIGNMENT` friendly names AND the
+/// OOXML attribute values, case-insensitive (`thai_distribute`/`thaidist`
+/// → `thaiDist`, `justify_low`/`justlow` → `justLow`). Unknown → None (the
+/// caller refuses `OOX-E-096`).
+fn map_paragraph_alignment(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "left" | "l" => Some("l"),
+        "center" | "ctr" => Some("ctr"),
+        "right" | "r" => Some("r"),
+        "justify" | "just" => Some("just"),
+        "distribute" | "dist" => Some("dist"),
+        "thai_distribute" | "thaidistribute" | "thaidist" => Some("thaiDist"),
+        "justify_low" | "justifylow" | "justlow" => Some("justLow"),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Element builders
 // ---------------------------------------------------------------------------
 
@@ -1553,7 +2021,10 @@ fn build_notes_body_sp(notes: &str) -> XmlNode {
 
 /// Full notesSlide part bytes (ECMA-376 §19.3.3 CT_NotesSlide content model:
 /// cSld/spTree with a body placeholder carrying the notes text).
-fn build_notes_slide_bytes(notes: &str) -> Vec<u8> {
+///
+/// `pub(crate)`: the create route (`create_pptx.rs`, G3/P3) emits the SAME
+/// bytes for IR slide notes — one encoding, two call sites.
+pub(crate) fn build_notes_slide_bytes(notes: &str) -> Vec<u8> {
     let mut s = String::new();
     s.push_str(XML_PROLOG);
     s.push_str("<p:notes xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">");
@@ -1630,6 +2101,980 @@ fn build_new_slide_bytes(placeholders: &[XmlNode]) -> Vec<u8> {
     s.into_bytes()
 }
 
+// ---------------------------------------------------------------------------
+// Wave C7a (audit 03-python-pptx V11): chart part XML generator. Extended by
+// Wave C7b (full XL_CHART_TYPE matrix — see `PlotFamily`/`ChartSpec` below —
+// plus axes/legend/series formatting).
+//
+// The emitted <c:chartSpace> mirrors the python-pptx 1.0.2 golden references
+// (measured — `pptx/chart/xmlwriter.py` templates + the packed reference
+// decks). C7b adds `<c:legend>` (opt-in via the `legend`/`legend_position`
+// fields), axis titles (`category_axis_title`/`value_axis_title`), and series
+// colors. It still deliberately omits `<c:txPr>` and — unlike a native
+// python-pptx chart — `<c:externalData>` / an embedded worksheet workbook
+// (`ppt/embeddings/*.xlsx`): that is a C7b deferral, not an oversight. Rationale
+// (docs/alignment-audit-2026-12-13.md §9.5): (1) it is not in C7b's acceptance
+// criteria; (2) a chart part WITHOUT externalData/rels is loadable by
+// python-pptx (measured) — the `<c:numCache>`/`<c:strCache>` caches carry the
+// data python-pptx reads back; (3) shipping one correctly needs a full valid
+// xlsx blob + chart rels + CT override + `<c:externalData>` wiring AND a delete
+// cascade that sees batch-queued rels (`cascade_chart_part` currently reads the
+// COMMITTED package rels), which would touch shared delete logic. The `c:f`
+// formula refs are still emitted (schema-required) and are inert without the
+// workbook.
+// ---------------------------------------------------------------------------
+
+/// The plot family of a generated chart — the `<c:*Chart>` element python-pptx
+/// 1.0.2's `PlotFactory` recognises (C7b). Each family maps to one or more
+/// `XL_CHART_TYPE` members via [`ChartSpec`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlotFamily {
+    /// `<c:areaChart>`
+    Area,
+    /// `<c:area3DChart>` (python-pptx can READ but not create it)
+    Area3D,
+    /// `<c:barChart>` (barDir col or bar)
+    Bar,
+    /// `<c:lineChart>`
+    Line,
+    /// `<c:pieChart>`
+    Pie,
+    /// `<c:doughnutChart>`
+    Doughnut,
+    /// `<c:radarChart>`
+    Radar,
+    /// `<c:scatterChart>`
+    Scatter,
+    /// `<c:bubbleChart>`
+    Bubble,
+}
+
+/// How a chart's series carry their data (drives the `<c:ser>` shape).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeriesData {
+    /// Category charts: `<c:cat>` (shared categories) + `<c:val>`.
+    Category,
+    /// Scatter: per-series `<c:xVal>` + `<c:yVal>`.
+    Xy,
+    /// Bubble: `<c:xVal>` + `<c:yVal>` + `<c:bubbleSize>`.
+    Bubble,
+}
+
+/// Which axes a plot family carries in its `<c:plotArea>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AxesKind {
+    /// `<c:catAx>` + `<c:valAx>` (area/bar/line/radar/area3D).
+    CatVal,
+    /// No axes (pie/doughnut).
+    None,
+    /// Two `<c:valAx>` (scatter/bubble: x + y value axes).
+    TwoVal,
+}
+
+/// The per-series `<c:marker>` decoration (the element python-pptx's
+/// `PlotTypeInspector` reads to separate LINE from LINE_MARKERS and RADAR from
+/// RADAR_MARKERS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SerMarker {
+    /// No `<c:marker>` element.
+    None,
+    /// `<c:marker><c:symbol val="none"/></c:marker>`.
+    SymbolNone,
+}
+
+/// The full decoration spec for one chart type (C7b). Built by
+/// [`parse_chart_spec`]; consumed by the `<c:ser>` / plot / axes / part
+/// builders. Every field is the measured python-pptx 1.0.2 golden shape.
+#[derive(Debug, Clone, Copy)]
+struct ChartSpec {
+    family: PlotFamily,
+    data: SeriesData,
+    axes: AxesKind,
+    /// `<c:grouping @val>` (area/bar/line/area3D); `None` for the rest.
+    grouping: Option<&'static str>,
+    /// `<c:barDir @val>` (bar family only: `col` / `bar`).
+    bar_dir: Option<&'static str>,
+    /// `<c:varyColors @val>`; `None` omits the element (bar family).
+    vary_colors: Option<&'static str>,
+    /// `<c:radarStyle @val>` (radar family only).
+    radar_style: Option<&'static str>,
+    /// `<c:scatterStyle @val>` (scatter family only).
+    scatter_style: Option<&'static str>,
+    /// Per-series marker decoration.
+    ser_marker: SerMarker,
+    /// `<c:ser>/<c:explosion val="25"/>` present (pie/doughnut exploded).
+    ser_explosion: bool,
+    /// `<c:ser>/<c:spPr>/<a:ln>/<a:noFill>` present (XY_SCATTER).
+    ser_sp_pr_no_fill: bool,
+    /// `<c:ser>/<c:smooth val="0"/>` present (line/radar/scatter).
+    ser_smooth: bool,
+    /// `<c:ser>/<c:bubble3D @val>` (bubble family).
+    bubble3d: Option<bool>,
+    /// `<c:overlap @val>` (stacked/percentStacked bar).
+    overlap: Option<&'static str>,
+    /// `<c:firstSliceAng @val>` (doughnut).
+    first_slice_ang: Option<&'static str>,
+    /// `<c:holeSize @val>` (doughnut).
+    hole_size: Option<&'static str>,
+    /// `<c:bubbleScale @val>` (bubble).
+    bubble_scale: Option<&'static str>,
+    /// `<c:showNegBubbles @val>` (bubble).
+    show_neg_bubbles: Option<&'static str>,
+    /// Category-axis side for CatVal families (`b` or `l`; bar is `l`).
+    cat_ax_pos: &'static str,
+}
+
+impl ChartSpec {
+    /// Whether the `<c:chartSpace>` carries `<c:date1904>` (measured: every
+    /// python-pptx template EXCEPT pie/scatter/bubble emits it).
+    fn has_date1904(self) -> bool {
+        !matches!(
+            self.family,
+            PlotFamily::Pie | PlotFamily::Scatter | PlotFamily::Bubble
+        )
+    }
+}
+
+impl PlotFamily {
+    fn parse(raw: &str) -> Option<ChartSpec> {
+        parse_chart_spec(raw)
+    }
+}
+
+/// Map a `PptxAddChart::chart_type` wire name (the snake_case of a python-pptx
+/// `XL_CHART_TYPE` member, matched case-insensitively) to its [`ChartSpec`].
+///
+/// Returns `None` for anything outside the 32-type supported set — including
+/// the 41 XL_CHART_TYPE members python-pptx 1.0.2 can NEITHER create NOR read
+/// back (surface/stock/3D-bar-line-pie/cone/cylinder/pyramid/of-pie); the op
+/// refuses those honestly (`OOX-E-098`), never emitting an element python-pptx
+/// cannot read. The full mapping table is documented on the PatchOp variant.
+fn parse_chart_spec(raw: &str) -> Option<ChartSpec> {
+    // Common defaults; each arm overrides what it needs.
+    const CAT: SeriesData = SeriesData::Category;
+    let base = |family: PlotFamily, data: SeriesData, axes: AxesKind| ChartSpec {
+        family,
+        data,
+        axes,
+        grouping: None,
+        bar_dir: None,
+        vary_colors: None,
+        radar_style: None,
+        scatter_style: None,
+        ser_marker: SerMarker::None,
+        ser_explosion: false,
+        ser_sp_pr_no_fill: false,
+        ser_smooth: false,
+        bubble3d: None,
+        overlap: None,
+        first_slice_ang: None,
+        hole_size: None,
+        bubble_scale: None,
+        show_neg_bubbles: None,
+        cat_ax_pos: "b",
+    };
+    Some(match raw.trim().to_ascii_lowercase().as_str() {
+        // --- bar / column (barChart, barDir col|bar) ---
+        "column_clustered" => {
+            let mut s = base(PlotFamily::Bar, CAT, AxesKind::CatVal);
+            s.grouping = Some("clustered");
+            s.bar_dir = Some("col");
+            s
+        }
+        "column_stacked" => {
+            let mut s = base(PlotFamily::Bar, CAT, AxesKind::CatVal);
+            s.grouping = Some("stacked");
+            s.bar_dir = Some("col");
+            s.overlap = Some("100");
+            s
+        }
+        "column_stacked_100" => {
+            let mut s = base(PlotFamily::Bar, CAT, AxesKind::CatVal);
+            s.grouping = Some("percentStacked");
+            s.bar_dir = Some("col");
+            s.overlap = Some("100");
+            s
+        }
+        "bar_clustered" => {
+            let mut s = base(PlotFamily::Bar, CAT, AxesKind::CatVal);
+            s.grouping = Some("clustered");
+            s.bar_dir = Some("bar");
+            s.cat_ax_pos = "l";
+            s
+        }
+        "bar_stacked" => {
+            let mut s = base(PlotFamily::Bar, CAT, AxesKind::CatVal);
+            s.grouping = Some("stacked");
+            s.bar_dir = Some("bar");
+            s.overlap = Some("100");
+            s.cat_ax_pos = "l";
+            s
+        }
+        "bar_stacked_100" => {
+            let mut s = base(PlotFamily::Bar, CAT, AxesKind::CatVal);
+            s.grouping = Some("percentStacked");
+            s.bar_dir = Some("bar");
+            s.overlap = Some("100");
+            s.cat_ax_pos = "l";
+            s
+        }
+        // --- area (areaChart) ---
+        "area" => {
+            let mut s = base(PlotFamily::Area, CAT, AxesKind::CatVal);
+            s.grouping = Some("standard");
+            s.vary_colors = Some("0");
+            s
+        }
+        "area_stacked" => {
+            let mut s = base(PlotFamily::Area, CAT, AxesKind::CatVal);
+            s.grouping = Some("stacked");
+            s.vary_colors = Some("0");
+            s
+        }
+        "area_stacked_100" => {
+            let mut s = base(PlotFamily::Area, CAT, AxesKind::CatVal);
+            s.grouping = Some("percentStacked");
+            s.vary_colors = Some("0");
+            s
+        }
+        // --- 3D area (area3DChart — python-pptx reads, cannot create) ---
+        "three_d_area" => {
+            let mut s = base(PlotFamily::Area3D, CAT, AxesKind::CatVal);
+            s.grouping = Some("standard");
+            s.vary_colors = Some("0");
+            s
+        }
+        "three_d_area_stacked" => {
+            let mut s = base(PlotFamily::Area3D, CAT, AxesKind::CatVal);
+            s.grouping = Some("stacked");
+            s.vary_colors = Some("0");
+            s
+        }
+        "three_d_area_stacked_100" => {
+            let mut s = base(PlotFamily::Area3D, CAT, AxesKind::CatVal);
+            s.grouping = Some("percentStacked");
+            s.vary_colors = Some("0");
+            s
+        }
+        // --- line (lineChart) ---
+        "line" => {
+            let mut s = base(PlotFamily::Line, CAT, AxesKind::CatVal);
+            s.grouping = Some("standard");
+            s.vary_colors = Some("0");
+            s.ser_marker = SerMarker::SymbolNone;
+            s.ser_smooth = true;
+            s
+        }
+        "line_markers" => {
+            let mut s = base(PlotFamily::Line, CAT, AxesKind::CatVal);
+            s.grouping = Some("standard");
+            s.vary_colors = Some("0");
+            s.ser_smooth = true;
+            s
+        }
+        "line_stacked" => {
+            let mut s = base(PlotFamily::Line, CAT, AxesKind::CatVal);
+            s.grouping = Some("stacked");
+            s.vary_colors = Some("0");
+            s.ser_marker = SerMarker::SymbolNone;
+            s.ser_smooth = true;
+            s
+        }
+        "line_markers_stacked" => {
+            let mut s = base(PlotFamily::Line, CAT, AxesKind::CatVal);
+            s.grouping = Some("stacked");
+            s.vary_colors = Some("0");
+            s.ser_smooth = true;
+            s
+        }
+        "line_stacked_100" => {
+            let mut s = base(PlotFamily::Line, CAT, AxesKind::CatVal);
+            s.grouping = Some("percentStacked");
+            s.vary_colors = Some("0");
+            s.ser_marker = SerMarker::SymbolNone;
+            s.ser_smooth = true;
+            s
+        }
+        "line_markers_stacked_100" => {
+            let mut s = base(PlotFamily::Line, CAT, AxesKind::CatVal);
+            s.grouping = Some("percentStacked");
+            s.vary_colors = Some("0");
+            s.ser_smooth = true;
+            s
+        }
+        // --- pie (pieChart) ---
+        "pie" => {
+            let mut s = base(PlotFamily::Pie, CAT, AxesKind::None);
+            s.vary_colors = Some("1");
+            s
+        }
+        "pie_exploded" => {
+            let mut s = base(PlotFamily::Pie, CAT, AxesKind::None);
+            s.vary_colors = Some("1");
+            s.ser_explosion = true;
+            s
+        }
+        // --- doughnut (doughnutChart) ---
+        "doughnut" => {
+            let mut s = base(PlotFamily::Doughnut, CAT, AxesKind::None);
+            s.vary_colors = Some("1");
+            s.first_slice_ang = Some("0");
+            s.hole_size = Some("50");
+            s
+        }
+        "doughnut_exploded" => {
+            let mut s = base(PlotFamily::Doughnut, CAT, AxesKind::None);
+            s.vary_colors = Some("1");
+            s.ser_explosion = true;
+            s.first_slice_ang = Some("0");
+            s.hole_size = Some("50");
+            s
+        }
+        // --- radar (radarChart) ---
+        "radar" => {
+            let mut s = base(PlotFamily::Radar, CAT, AxesKind::CatVal);
+            s.radar_style = Some("marker");
+            s.vary_colors = Some("0");
+            s.ser_marker = SerMarker::SymbolNone;
+            s.ser_smooth = true;
+            s
+        }
+        "radar_markers" => {
+            let mut s = base(PlotFamily::Radar, CAT, AxesKind::CatVal);
+            s.radar_style = Some("marker");
+            s.vary_colors = Some("0");
+            s.ser_smooth = true;
+            s
+        }
+        "radar_filled" => {
+            let mut s = base(PlotFamily::Radar, CAT, AxesKind::CatVal);
+            s.radar_style = Some("filled");
+            s.vary_colors = Some("0");
+            s.ser_smooth = true;
+            s
+        }
+        // --- scatter (scatterChart) ---
+        "xy_scatter" => {
+            let mut s = base(PlotFamily::Scatter, SeriesData::Xy, AxesKind::TwoVal);
+            s.scatter_style = Some("lineMarker");
+            s.vary_colors = Some("0");
+            s.ser_sp_pr_no_fill = true;
+            s.ser_smooth = true;
+            s
+        }
+        "xy_scatter_lines" => {
+            let mut s = base(PlotFamily::Scatter, SeriesData::Xy, AxesKind::TwoVal);
+            s.scatter_style = Some("lineMarker");
+            s.vary_colors = Some("0");
+            s.ser_smooth = true;
+            s
+        }
+        "xy_scatter_lines_no_markers" => {
+            let mut s = base(PlotFamily::Scatter, SeriesData::Xy, AxesKind::TwoVal);
+            s.scatter_style = Some("lineMarker");
+            s.vary_colors = Some("0");
+            s.ser_marker = SerMarker::SymbolNone;
+            s.ser_smooth = true;
+            s
+        }
+        "xy_scatter_smooth" => {
+            let mut s = base(PlotFamily::Scatter, SeriesData::Xy, AxesKind::TwoVal);
+            s.scatter_style = Some("smoothMarker");
+            s.vary_colors = Some("0");
+            s.ser_smooth = true;
+            s
+        }
+        "xy_scatter_smooth_no_markers" => {
+            let mut s = base(PlotFamily::Scatter, SeriesData::Xy, AxesKind::TwoVal);
+            s.scatter_style = Some("smoothMarker");
+            s.vary_colors = Some("0");
+            s.ser_marker = SerMarker::SymbolNone;
+            s.ser_smooth = true;
+            s
+        }
+        // --- bubble (bubbleChart) ---
+        "bubble" => {
+            let mut s = base(PlotFamily::Bubble, SeriesData::Bubble, AxesKind::TwoVal);
+            s.vary_colors = Some("0");
+            s.bubble3d = Some(false);
+            s.bubble_scale = Some("100");
+            s.show_neg_bubbles = Some("0");
+            s
+        }
+        "bubble_three_d_effect" => {
+            let mut s = base(PlotFamily::Bubble, SeriesData::Bubble, AxesKind::TwoVal);
+            s.vary_colors = Some("0");
+            s.bubble3d = Some(true);
+            s.bubble_scale = Some("100");
+            s.show_neg_bubbles = Some("0");
+            s
+        }
+        _ => return None,
+    })
+}
+
+/// Format one chart data point the way python-pptx's `c:numCache` emits it
+/// (measured: `str(float)` — integral values print with a trailing ".0",
+/// 22.0 → "22.0", 123456789.0 → "123456789.0"). Non-integrals take Rust's
+/// shortest round-trip repr. Exponential-notation values can differ from
+/// python-pptx's `str()` in the exponent padding ("1e-9" vs "1e-09") — the
+/// parsed value is identical; documented deviation.
+fn fmt_chart_value(v: f64) -> String {
+    if v.is_finite() && v == v.trunc() && v.abs() < 1e16 {
+        format!("{:.1}", v)
+    } else {
+        format!("{:?}", v)
+    }
+}
+
+/// Excel column name for a 0-based series column index (0 → "A", 1 → "B",
+/// 26 → "AA") — the `c:f` formula references mirror python-pptx's
+/// `Sheet1!$B$1`-style layout (categories in column A, series i in column
+/// B+i). The formulas are inert without an embedded workbook — C7b deliberately
+/// does NOT ship one (see the chart-generator header note above and the
+/// deferral recorded in docs/alignment-audit-2026-12-13.md §9.5); the caches
+/// carry the data python-pptx reads. The `c:f` formulas are nonetheless
+/// schema-required inside `c:strRef`/`c:numRef`, so they are emitted.
+fn excel_col_name(idx: usize) -> String {
+    let mut n = idx;
+    let mut name = String::new();
+    loop {
+        name.insert(0, (b'A' + (n % 26) as u8) as char);
+        if n < 26 {
+            break;
+        }
+        n = n / 26 - 1;
+    }
+    name
+}
+
+/// One `<c:pt>` of a string/number cache: `<c:pt idx="i"><c:v>text</c:v></c:pt>`.
+fn chart_cache_pt(idx: usize, value: &str) -> String {
+    format!(
+        "<c:pt idx=\"{}\"><c:v>{}</c:v></c:pt>",
+        idx,
+        escape_xml_text(value)
+    )
+}
+
+/// A `<c:numRef>` numeric cache block (formatCode "General" — the
+/// CategoryChartData/XyChartData default), with the `c:f` formula reference.
+fn chart_num_ref(f_formula: &str, values: &[f64]) -> String {
+    let n = values.len();
+    let mut s = format!(
+        "<c:numRef><c:f>{}</c:f><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val=\"{}\"/>",
+        f_formula, n
+    );
+    for (i, v) in values.iter().enumerate() {
+        s.push_str(&chart_cache_pt(i, &fmt_chart_value(*v)));
+    }
+    s.push_str("</c:numCache></c:numRef>");
+    s
+}
+
+/// The optional `<c:spPr>` series properties: an `RRGGBB` solid fill (C7b
+/// `color`) and/or the XY_SCATTER `<a:ln><a:noFill/></a:ln>` (no connecting
+/// line). `None` when neither is present. CT_ShapeProperties order: the fill
+/// precedes the line.
+fn build_chart_ser_sp_pr(ser: &PptxChartSeries, spec: &ChartSpec) -> Option<String> {
+    let fill = ser.color.as_ref().map(|c| {
+        format!(
+            "<a:solidFill><a:srgbClr val=\"{}\"/></a:solidFill>",
+            escape_xml_attr(c)
+        )
+    });
+    let ln = spec
+        .ser_sp_pr_no_fill
+        .then(|| "<a:ln w=\"47625\"><a:noFill/></a:ln>");
+    if fill.is_none() && ln.is_none() {
+        return None;
+    }
+    let mut inner = String::new();
+    if let Some(f) = fill {
+        inner.push_str(&f);
+    }
+    if let Some(l) = ln {
+        inner.push_str(l);
+    }
+    Some(format!("<c:spPr>{}</c:spPr>", inner))
+}
+
+/// One `<c:ser>` (python-pptx golden shape, measured per family). The shape
+/// branches on [`SeriesData`]:
+/// * `Category` — idx, order, tx, [spPr], [marker], [explosion], cat, val,
+///   [smooth] (the line/radar marker `symbol="none"` is what python-pptx's
+///   `PlotTypeInspector` reads to map a lineChart to LINE vs LINE_MARKERS).
+/// * `Xy` (scatter) — idx, order, tx, [spPr], xVal, yVal, smooth.
+/// * `Bubble` — idx, order, tx, [spPr], invertIfNegative, xVal, yVal,
+///   bubbleSize, bubble3D.
+fn build_chart_ser_xml(
+    idx: usize,
+    ser: &PptxChartSeries,
+    categories: &[String],
+    spec: &ChartSpec,
+) -> String {
+    let mut s = String::new();
+    s.push_str(&format!(
+        "<c:ser><c:idx val=\"{}\"/><c:order val=\"{}\"/>",
+        idx, idx
+    ));
+    // Series name (column B+idx, header row 1).
+    let col = excel_col_name(idx + 1);
+    s.push_str(&format!(
+        "<c:tx><c:strRef><c:f>Sheet1!${}$1</c:f><c:strCache><c:ptCount val=\"1\"/>{}",
+        col,
+        chart_cache_pt(0, &ser.name)
+    ));
+    s.push_str("</c:strCache></c:strRef></c:tx>");
+    // Optional spPr (solid fill and/or scatter no-line).
+    if let Some(sp) = build_chart_ser_sp_pr(ser, spec) {
+        s.push_str(&sp);
+    }
+    match spec.data {
+        SeriesData::Category => {
+            if spec.ser_marker == SerMarker::SymbolNone {
+                s.push_str("<c:marker><c:symbol val=\"none\"/></c:marker>");
+            }
+            if spec.ser_explosion {
+                s.push_str("<c:explosion val=\"25\"/>");
+            }
+            // Categories (shared across series — column A).
+            let n = categories.len();
+            s.push_str(&format!(
+                "<c:cat><c:strRef><c:f>Sheet1!$A$2:$A${}</c:f><c:strCache><c:ptCount val=\"{}\"/>",
+                1 + n,
+                n
+            ));
+            for (i, cat) in categories.iter().enumerate() {
+                s.push_str(&chart_cache_pt(i, cat));
+            }
+            s.push_str("</c:strCache></c:strRef></c:cat>");
+            // Values (column B+idx).
+            s.push_str("<c:val>");
+            s.push_str(&chart_num_ref(
+                &format!("Sheet1!${}$2:${}${}", col, col, 1 + categories.len()),
+                &ser.values,
+            ));
+            s.push_str("</c:val>");
+            if spec.ser_smooth {
+                s.push_str("<c:smooth val=\"0\"/>");
+            }
+        }
+        SeriesData::Xy => {
+            let n = ser.values.len();
+            // Per-series marker (XY_SCATTER_*_NO_MARKERS): symbol="none" is
+            // what python-pptx's PlotTypeInspector reads to separate the
+            // _NO_MARKERS members. Emitted after tx/spPr, before xVal.
+            if spec.ser_marker == SerMarker::SymbolNone {
+                s.push_str("<c:marker><c:symbol val=\"none\"/></c:marker>");
+            }
+            // xVal (column A), yVal (column B+idx).
+            s.push_str("<c:xVal>");
+            s.push_str(&chart_num_ref(
+                &format!("Sheet1!$A$2:$A${}", 1 + n),
+                ser.x_values.as_deref().unwrap_or(&ser.values),
+            ));
+            s.push_str("</c:xVal>");
+            s.push_str("<c:yVal>");
+            s.push_str(&chart_num_ref(
+                &format!("Sheet1!${}$2:${}${}", col, col, 1 + n),
+                &ser.values,
+            ));
+            s.push_str("</c:yVal>");
+            if spec.ser_smooth {
+                s.push_str("<c:smooth val=\"0\"/>");
+            }
+        }
+        SeriesData::Bubble => {
+            s.push_str("<c:invertIfNegative val=\"0\"/>");
+            let n = ser.values.len();
+            s.push_str("<c:xVal>");
+            s.push_str(&chart_num_ref(
+                &format!("Sheet1!$A$2:$A${}", 1 + n),
+                ser.x_values.as_deref().unwrap_or(&ser.values),
+            ));
+            s.push_str("</c:xVal>");
+            s.push_str("<c:yVal>");
+            s.push_str(&chart_num_ref(
+                &format!("Sheet1!${}$2:${}${}", col, col, 1 + n),
+                &ser.values,
+            ));
+            s.push_str("</c:yVal>");
+            s.push_str("<c:bubbleSize>");
+            s.push_str(&chart_num_ref(
+                &format!(
+                    "Sheet1!${}$2:${}${}",
+                    excel_col_name(idx + 2),
+                    excel_col_name(idx + 2),
+                    1 + n
+                ),
+                ser.bubble_sizes.as_deref().unwrap_or(&ser.values),
+            ));
+            s.push_str("</c:bubbleSize>");
+            let b3d = spec.bubble3d.unwrap_or(false);
+            s.push_str(&format!(
+                "<c:bubble3D val=\"{}\"/>",
+                if b3d { 1 } else { 0 }
+            ));
+        }
+    }
+    s.push_str("</c:ser>");
+    s
+}
+
+/// The `<c:catAx>` + `<c:valAx>` pair (python-pptx golden shape, measured).
+/// `cat_ax_pos`: "b" for column/line/area/radar, "l" for bar (the value axis
+/// takes the opposite side). Optional axis titles (C7b) render as the
+/// `<c:title>/<c:tx>/<c:rich>` element inside each axis.
+fn build_chart_cat_val_axes_xml(
+    cat_ax_pos: &str,
+    cat_title: Option<&str>,
+    val_title: Option<&str>,
+) -> String {
+    let val_ax_pos = if cat_ax_pos == "b" { "l" } else { "b" };
+    let cat_id = CHART_CAT_AX_ID;
+    let val_id = CHART_VAL_AX_ID;
+    let cat_title_xml = cat_title.map(axis_title_xml).unwrap_or_default();
+    let val_title_xml = val_title.map(axis_title_xml).unwrap_or_default();
+    format!(
+        concat!(
+            "<c:catAx><c:axId val=\"{cat_id}\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling>",
+            "<c:delete val=\"0\"/><c:axPos val=\"{cat_pos}\"/>",
+            "{cat_title}<c:majorTickMark val=\"out\"/>",
+            "<c:minorTickMark val=\"none\"/><c:tickLblPos val=\"nextTo\"/>",
+            "<c:crossAx val=\"{val_id}\"/><c:crosses val=\"autoZero\"/><c:auto val=\"1\"/>",
+            "<c:lblAlgn val=\"ctr\"/><c:lblOffset val=\"100\"/><c:noMultiLvlLbl val=\"0\"/></c:catAx>",
+            "<c:valAx><c:axId val=\"{val_id}\"/><c:scaling/><c:delete val=\"0\"/>",
+            "<c:axPos val=\"{val_pos}\"/><c:majorGridlines/>",
+            "{val_title}<c:majorTickMark val=\"out\"/>",
+            "<c:minorTickMark val=\"none\"/><c:tickLblPos val=\"nextTo\"/>",
+            "<c:crossAx val=\"{cat_id}\"/><c:crosses val=\"autoZero\"/></c:valAx>"
+        ),
+        cat_id = cat_id,
+        val_id = val_id,
+        cat_pos = cat_ax_pos,
+        val_pos = val_ax_pos,
+        cat_title = cat_title_xml,
+        val_title = val_title_xml,
+    )
+}
+
+/// The two `<c:valAx>` pair for scatter/bubble (x = bottom, y = left; both
+/// value axes, python-pptx golden shape measured). The bottom (x) axis carries
+/// no gridlines; the left (y) axis does.
+fn build_chart_two_val_axes_xml() -> String {
+    let x_id = CHART_CAT_AX_ID;
+    let y_id = CHART_VAL_AX_ID;
+    format!(
+        concat!(
+            "<c:valAx><c:axId val=\"{x_id}\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling>",
+            "<c:delete val=\"0\"/><c:axPos val=\"b\"/><c:numFmt formatCode=\"General\" sourceLinked=\"1\"/>",
+            "<c:majorTickMark val=\"out\"/><c:minorTickMark val=\"none\"/><c:tickLblPos val=\"nextTo\"/>",
+            "<c:crossAx val=\"{y_id}\"/><c:crosses val=\"autoZero\"/><c:crossBetween val=\"midCat\"/></c:valAx>",
+            "<c:valAx><c:axId val=\"{y_id}\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling>",
+            "<c:delete val=\"0\"/><c:axPos val=\"l\"/><c:majorGridlines/>",
+            "<c:numFmt formatCode=\"General\" sourceLinked=\"1\"/>",
+            "<c:majorTickMark val=\"out\"/><c:minorTickMark val=\"none\"/><c:tickLblPos val=\"nextTo\"/>",
+            "<c:crossAx val=\"{x_id}\"/><c:crosses val=\"autoZero\"/><c:crossBetween val=\"midCat\"/></c:valAx>"
+        ),
+        x_id = x_id,
+        y_id = y_id,
+    )
+}
+
+/// An axis `<c:title>` (C7b): rich text body, one paragraph/run — the same
+/// shape as the chart title but anchored to the axis.
+fn axis_title_xml(title: &str) -> String {
+    format!(
+        concat!(
+            "<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/>",
+            "<a:p><a:r><a:t>{}</a:t></a:r></a:p>",
+            "</c:rich></c:tx><c:overlay val=\"0\"/></c:title>"
+        ),
+        escape_xml_text(title)
+    )
+}
+
+/// The `<c:legend>` element (C7b). `position` is the raw `c:legendPos @val`
+/// (`r`/`l`/`t`/`b`/`tr`); python-pptx golden shape measured.
+fn build_chart_legend_xml(position: &str) -> String {
+    format!(
+        "<c:legend><c:legendPos val=\"{}\"/><c:overlay val=\"0\"/></c:legend>",
+        escape_xml_attr(position)
+    )
+}
+
+/// Map a friendly legend position (`right`/`left`/`top`/`bottom`/`top_right`,
+/// case-insensitive) to the raw `c:legendPos @val`. `None` (or an unknown
+/// value) defaults to `right` (`r`) — the python-pptx default.
+fn legend_pos_val(position: Option<&str>) -> &'static str {
+    match position.map(|p| p.trim().to_ascii_lowercase()) {
+        Some(ref p) if p == "left" => "l",
+        Some(ref p) if p == "top" => "t",
+        Some(ref p) if p == "bottom" => "b",
+        Some(ref p) if p == "top_right" => "tr",
+        _ => "r",
+    }
+}
+
+/// The chart title (python-pptx golden shape, measured): rich text body with
+/// one paragraph/run carrying the title text.
+fn build_chart_title_xml(title: &str) -> String {
+    format!(
+        concat!(
+            "<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/>",
+            "<a:p><a:r><a:t>{}</a:t></a:r></a:p>",
+            "</c:rich></c:tx><c:layout/><c:overlay val=\"0\"/></c:title>"
+        ),
+        escape_xml_text(title)
+    )
+}
+
+/// C7b formatting options for a generated chart (all optional, additive).
+#[derive(Debug, Clone, Copy, Default)]
+struct ChartFormat<'a> {
+    /// Emit a `<c:legend>` when `Some(true)`.
+    legend: Option<bool>,
+    /// Raw-or-friendly legend position (mapped by [`legend_pos_val`]).
+    legend_position: Option<&'a str>,
+    /// `<c:catAx>/<c:title>` text (CatVal families only).
+    category_axis_title: Option<&'a str>,
+    /// `<c:valAx>/<c:title>` text (CatVal families only).
+    value_axis_title: Option<&'a str>,
+}
+
+/// The full `<c:chartSpace>` part bytes for a generated chart. Element order
+/// follows the CT_ChartSpace/CT_Chart/CT_PlotArea sequences (measured against
+/// the python-pptx templates): date1904 (every family EXCEPT pie/scatter/
+/// bubble), title (when supplied), autoTitleDeleted, plotArea (chart element +
+/// its decorations + axes), optional legend, dispBlanksAs.
+fn build_chart_part_xml(
+    spec: &ChartSpec,
+    title: Option<&str>,
+    categories: &[String],
+    series: &[PptxChartSeries],
+    fmt: &ChartFormat,
+) -> Vec<u8> {
+    let mut s = String::new();
+    s.push_str(XML_PROLOG);
+    s.push_str(&format!(
+        "<c:chartSpace xmlns:c=\"{}\" xmlns:a=\"{}\" xmlns:r=\"{}\">",
+        NS_CHART_URI, NS_DRAWING_URI, REL_NS
+    ));
+    if spec.has_date1904() {
+        s.push_str("<c:date1904 val=\"0\"/>");
+    }
+    s.push_str("<c:chart>");
+    if let Some(t) = title {
+        s.push_str(&build_chart_title_xml(t));
+    }
+    s.push_str("<c:autoTitleDeleted val=\"0\"/><c:plotArea>");
+
+    let ser_xml: String = series
+        .iter()
+        .enumerate()
+        .map(|(i, ser)| build_chart_ser_xml(i, ser, categories, spec))
+        .collect();
+
+    let vary = spec
+        .vary_colors
+        .map(|v| format!("<c:varyColors val=\"{}\"/>", v))
+        .unwrap_or_default();
+    let grouping = spec
+        .grouping
+        .map(|g| format!("<c:grouping val=\"{}\"/>", g))
+        .unwrap_or_default();
+
+    // (element name, decorations BEFORE the series, decorations AFTER them).
+    // The order within each group is the measured CT_*Chart schema sequence.
+    let (elem_name, pre, post): (&str, String, String) = match spec.family {
+        PlotFamily::Bar => (
+            "barChart",
+            format!(
+                "<c:barDir val=\"{}\"/>{}",
+                spec.bar_dir.unwrap_or("col"),
+                grouping
+            ),
+            spec.overlap
+                .map(|o| format!("<c:overlap val=\"{}\"/>", o))
+                .unwrap_or_default(),
+        ),
+        PlotFamily::Area | PlotFamily::Area3D => {
+            let elem = if spec.family == PlotFamily::Area {
+                "areaChart"
+            } else {
+                "area3DChart"
+            };
+            (elem, format!("{}{}", grouping, vary), String::new())
+        }
+        PlotFamily::Line => (
+            "lineChart",
+            format!("{}{}", grouping, vary),
+            // python-pptx's line template emits plot-level marker+smooth
+            // (C7a shape, measured) — required for the LINE/LINE_MARKERS
+            // read-back to be stable.
+            "<c:marker val=\"1\"/><c:smooth val=\"0\"/>".to_string(),
+        ),
+        PlotFamily::Pie => ("pieChart", vary, String::new()),
+        PlotFamily::Doughnut => (
+            "doughnutChart",
+            vary,
+            format!(
+                "{}{}",
+                spec.first_slice_ang
+                    .map(|a| format!("<c:firstSliceAng val=\"{}\"/>", a))
+                    .unwrap_or_default(),
+                spec.hole_size
+                    .map(|h| format!("<c:holeSize val=\"{}\"/>", h))
+                    .unwrap_or_default(),
+            ),
+        ),
+        PlotFamily::Radar => (
+            "radarChart",
+            format!(
+                "<c:radarStyle val=\"{}\"/>{}",
+                spec.radar_style.unwrap_or("marker"),
+                vary
+            ),
+            String::new(),
+        ),
+        PlotFamily::Scatter => (
+            "scatterChart",
+            format!(
+                "<c:scatterStyle val=\"{}\"/>{}",
+                spec.scatter_style.unwrap_or("lineMarker"),
+                vary
+            ),
+            String::new(),
+        ),
+        PlotFamily::Bubble => (
+            "bubbleChart",
+            vary,
+            format!(
+                "{}{}",
+                spec.bubble_scale
+                    .map(|b| format!("<c:bubbleScale val=\"{}\"/>", b))
+                    .unwrap_or_default(),
+                spec.show_neg_bubbles
+                    .map(|b| format!("<c:showNegBubbles val=\"{}\"/>", b))
+                    .unwrap_or_default(),
+            ),
+        ),
+    };
+
+    s.push_str(&format!("<c:{}>{}", elem_name, pre));
+    s.push_str(&ser_xml);
+    s.push_str(&post);
+    if !matches!(spec.axes, AxesKind::None) {
+        s.push_str(&format!(
+            "<c:axId val=\"{}\"/><c:axId val=\"{}\"/>",
+            CHART_CAT_AX_ID, CHART_VAL_AX_ID
+        ));
+    }
+    s.push_str(&format!("</c:{}>", elem_name));
+
+    match spec.axes {
+        AxesKind::CatVal => s.push_str(&build_chart_cat_val_axes_xml(
+            spec.cat_ax_pos,
+            fmt.category_axis_title,
+            fmt.value_axis_title,
+        )),
+        AxesKind::TwoVal => s.push_str(&build_chart_two_val_axes_xml()),
+        AxesKind::None => {}
+    }
+
+    s.push_str("</c:plotArea>");
+    // Legend sits between plotArea and dispBlanksAs (CT_Chart order).
+    if fmt.legend == Some(true) {
+        s.push_str(&build_chart_legend_xml(legend_pos_val(fmt.legend_position)));
+    }
+    s.push_str("<c:dispBlanksAs val=\"gap\"/></c:chart>");
+    s.push_str("</c:chartSpace>");
+    s.into_bytes()
+}
+
+/// The `<p:graphicFrame>` carrying a chart reference (python-pptx golden
+/// shape, measured): nvGraphicFramePr(cNvPr + graphicFrameLocks + nvPr),
+/// p:xfrm(off/ext), graphic/graphicData(uri=chart) → `<c:chart r:id>` with
+/// the chart namespace declared INLINE on the element (slides never carry
+/// xmlns:c on the root; python-pptx emits it here). The frame name follows
+/// python-pptx's `"Chart %d" % (shape_id - 1)` convention.
+fn build_chart_graphic_frame(
+    id: i64,
+    rid: &str,
+    x_emu: i64,
+    y_emu: i64,
+    cx_emu: i64,
+    cy_emu: i64,
+) -> XmlNode {
+    let name = format!("Chart {}", id - 1);
+    let chart_el = XmlNode::Element {
+        name: mk_tag("chart", &Some("c".into())),
+        attributes: BTreeMap::from([(TagName::local("r:id"), rid.to_string())]),
+        namespaces: vec![Namespace {
+            prefix: "c".to_string(),
+            uri: NS_CHART_URI.to_string(),
+        }],
+        children: vec![],
+        span: ByteSpan {
+            offset: 0,
+            length: 0,
+        },
+    };
+    elem(
+        mk_tag("graphicFrame", &Some("p".into())),
+        vec![],
+        vec![
+            elem(
+                mk_tag("nvGraphicFramePr", &Some("p".into())),
+                vec![],
+                vec![
+                    elem(
+                        p_tag("cNvPr"),
+                        vec![("id", id.to_string()), ("name", escape_xml_attr(&name))],
+                        vec![],
+                    ),
+                    elem(
+                        mk_tag("cNvGraphicFramePr", &Some("p".into())),
+                        vec![],
+                        vec![elem(
+                            a_tag("graphicFrameLocks"),
+                            vec![("noGrp", "1".to_string())],
+                            vec![],
+                        )],
+                    ),
+                    elem(mk_tag("nvPr", &Some("p".into())), vec![], vec![]),
+                ],
+            ),
+            elem(
+                mk_tag("xfrm", &Some("p".into())),
+                vec![],
+                vec![
+                    elem(
+                        a_tag("off"),
+                        vec![("x", x_emu.to_string()), ("y", y_emu.to_string())],
+                        vec![],
+                    ),
+                    elem(
+                        a_tag("ext"),
+                        vec![("cx", cx_emu.to_string()), ("cy", cy_emu.to_string())],
+                        vec![],
+                    ),
+                ],
+            ),
+            elem(
+                a_tag("graphic"),
+                vec![],
+                vec![elem(
+                    a_tag("graphicData"),
+                    vec![("uri", CHART_DATA_URI.to_string())],
+                    vec![chart_el],
+                )],
+            ),
+        ],
+    )
+}
+
 // ===========================================================================
 // Writer implementation
 // ===========================================================================
@@ -1654,10 +3099,24 @@ impl<'a> PptxPatchWriter<'a> {
         };
 
         // 1b. Presentation-ordered slide part URIs (sldIdLst → rels → part).
-        let slide_order = self.build_slide_order();
+        // A2 (carried G12 / audit 06 N5): `slide_order_start` is the
+        // batch-start mapping (id-… content addressing, span routing);
+        // `slide_order` is the CURRENT mapping — recomputed after each
+        // slide-structurally-relevant mutation below, so later ops in the
+        // same batch address the post-mutation deck (sequential semantics)
+        // instead of a stale part map.
+        let slide_order_start = self.build_slide_order();
+        let mut slide_order: Vec<String> = slide_order_start.clone();
+
+        // 1c. Presentation IR (lazily — only when an op references an `id-…`
+        // element id). Loaded before span routing so ReplaceText can resolve
+        // reader-minted ids (G2/P1: the mirrored reader-id index).
+        let ir_pres = self.load_ir_presentation();
 
         // 2. Route span-based ops (ReplaceText / Insert / Delete / Track*).
-        let mutations_by_part = match self.route_ops(&parts) {
+        // Span routes resolve against the batch-start order (their targets
+        // are content ids, and they apply before any structural op).
+        let mutations_by_part = match self.route_ops(&parts, &slide_order_start, ir_pres.as_ref()) {
             Ok(m) => m,
             Err(e) => {
                 diags.extend(e);
@@ -1690,17 +3149,61 @@ impl<'a> PptxPatchWriter<'a> {
         }
 
         // 4. Structural ops — schema-correct DOM edits (R26.5-6c). The IR
-        // Presentation is loaded lazily and only when an op references an
-        // `id-…` element id (IR-id → slide/shape ordinal resolution).
+        // Presentation (`ir_pres`, loaded in step 1c) is shared with the span
+        // routing above.
         let mut ctx = PkgCtx::default();
         let mut notes_docs: BTreeMap<String, XmlDocument> = BTreeMap::new();
         // Batch-shared ppt/presentation.xml (W5 lifecycle ops): the first
         // lifecycle op parses it, later ops mutate the same DOM, and step 5
         // re-serializes it once (empty map ⇒ zero-patch byte identity).
         let mut pres_docs: BTreeMap<String, XmlDocument> = BTreeMap::new();
-        let ir_pres = self.load_ir_presentation();
+        // C2 (audit W22): batch-shared docProps/core.xml — the first
+        // SetCoreProps op parses it, later ops mutate the same DOM, and
+        // step 5 emits it once (None ⇒ zero-patch byte identity).
+        let mut core_doc: Option<XmlDocument> = None;
+
+        // A2: set once a slide-structurally-relevant mutation (duplicate/
+        // delete/move/add) has SUCCEEDED in this batch — later ops then
+        // address the post-mutation deck via the recomputed `slide_order`,
+        // and any residual snapshot-resolution path warns (OOX-W-401).
+        let mut mutation_applied = false;
 
         for op in &self.ops {
+            // A2 residual honesty: with a mutation already applied in this
+            // batch, a decimal slide_id that is out of range of the CURRENT
+            // deck but resolves via the slideN part-name convention against
+            // the batch-start part map is a snapshot-resolution path — name
+            // the behavior instead of resolving silently.
+            if mutation_applied {
+                let (sid, _) = pptx_op_slide_shape_ids(op);
+                if let Some(candidate) = slide_part_fallback_candidate(sid) {
+                    let n: usize = sid.trim().parse().unwrap_or(usize::MAX);
+                    let in_current_range = slide_order.get(n).is_some();
+                    let candidate_exists = self.package.parts.iter().any(|p| p.uri == candidate);
+                    if !in_current_range && candidate_exists {
+                        diags.push(snapshot_fallback_warning(sid, &candidate));
+                    }
+                }
+            }
+            // A2 ghost doctrine, per op: an op that EDITS a slide part that
+            // was ALREADY deleted by an earlier op in this batch (its target
+            // resolution mapped to a ghost — id-… mapping, part name, or the
+            // out-of-range part-name fallback) would apply nothing visible
+            // (the removal pass discards the edit). Order-aware: an edit that
+            // ran BEFORE the delete legitimately targets the same part
+            // (delete-then-edit composes; the edit is subsumed).
+            let removed_before: BTreeSet<String> = ctx.remove_parts.clone();
+            let dirty_before: BTreeSet<String> = parts
+                .iter()
+                .filter(|(_, doc)| doc.is_dirty())
+                .map(|(uri, _)| uri.clone())
+                .chain(
+                    notes_docs
+                        .iter()
+                        .filter(|(_, doc)| doc.is_dirty())
+                        .map(|(uri, _)| uri.clone()),
+                )
+                .collect();
             let outcome = match op {
                 PatchOp::SetSlideText {
                     slide_id,
@@ -1821,6 +3324,7 @@ impl<'a> PptxPatchWriter<'a> {
                         &slide_order,
                         ir_pres.as_ref(),
                         &mut pres_docs,
+                        &ctx,
                     )
                     .map(Some),
                 // W5 part 2: shape/table/text ops (slide-DOM surgery).
@@ -1987,12 +3491,159 @@ impl<'a> PptxPatchWriter<'a> {
                     &slide_order,
                     ir_pres.as_ref(),
                 ),
+                // Wave C5 (audit S5): table/paragraph property parity —
+                // slide-DOM surgery in write().
+                PatchOp::PptxSetTableProps {
+                    slide_id,
+                    shape_id,
+                    table_style_id,
+                    first_row,
+                    band_row,
+                    col_widths_pt,
+                    row_heights_pt,
+                } => self.op_pptx_set_table_props(
+                    &mut parts,
+                    slide_id,
+                    shape_id.as_deref(),
+                    table_style_id.as_deref(),
+                    *first_row,
+                    *band_row,
+                    col_widths_pt.as_deref(),
+                    row_heights_pt.as_deref(),
+                    &slide_order,
+                    ir_pres.as_ref(),
+                ),
+                PatchOp::PptxSetParagraphProps {
+                    slide_id,
+                    shape_id,
+                    paragraph_index,
+                    level,
+                    alignment,
+                    space_before_pt,
+                    space_after_pt,
+                    line_spacing,
+                    line_spacing_pt,
+                    bullet_char,
+                    bullet_none,
+                    table_row,
+                    table_col,
+                } => self.op_pptx_set_paragraph_props(
+                    &mut parts,
+                    slide_id,
+                    shape_id,
+                    *paragraph_index,
+                    *level,
+                    alignment.as_deref(),
+                    *space_before_pt,
+                    *space_after_pt,
+                    *line_spacing,
+                    *line_spacing_pt,
+                    bullet_char.as_deref(),
+                    *bullet_none,
+                    *table_row,
+                    *table_col,
+                    &slide_order,
+                    ir_pres.as_ref(),
+                ),
+                // Wave C7a (audit 03-python-pptx V11): chart creation — new
+                // chart part + graphicFrame + rel + CT override.
+                PatchOp::PptxAddChart {
+                    slide_id,
+                    chart_type,
+                    title,
+                    categories,
+                    series,
+                    x_pt,
+                    y_pt,
+                    width_pt,
+                    height_pt,
+                    legend,
+                    legend_position,
+                    category_axis_title,
+                    value_axis_title,
+                } => self.op_pptx_add_chart(
+                    &mut parts,
+                    slide_id,
+                    chart_type,
+                    title.as_deref(),
+                    categories,
+                    series,
+                    *x_pt,
+                    *y_pt,
+                    *width_pt,
+                    *height_pt,
+                    *legend,
+                    legend_position.as_deref(),
+                    category_axis_title.as_deref(),
+                    value_axis_title.as_deref(),
+                    &slide_order,
+                    ir_pres.as_ref(),
+                    &mut ctx,
+                ),
+                // C2 (audit W22): core-props merge edit (docProps/core.xml
+                // DOM surgery into the batch-shared core doc).
+                PatchOp::SetCoreProps { .. } => self.op_set_core_props(op, &mut core_doc),
+                // C3 (audit W10/R22/G2): run hyperlink (a:hlinkClick +
+                // external rel on the target shape's slide).
+                PatchOp::AddHyperlink {
+                    target,
+                    elem,
+                    tooltip,
+                } => self.op_add_hyperlink(
+                    &mut parts,
+                    target,
+                    elem,
+                    tooltip.as_deref(),
+                    &slide_order,
+                    ir_pres.as_ref(),
+                    &mut ctx,
+                ),
                 _ => Ok(None),
             };
+            let op_ok = matches!(outcome, Ok(_));
             match outcome {
                 Ok(Some(id)) => changed_element_ids.push(id),
                 Ok(None) => {}
                 Err(d) => diags.push(d),
+            }
+            // A2 ghost doctrine (per op, order-aware): this op edited a part
+            // that was ALREADY deleted when the op ran — a ghost target the
+            // removal pass would silently discard (INV-2: refuse, never a
+            // silent no-op). An edit that ran BEFORE the delete is a
+            // legitimate compose (the delete subsumes it).
+            if op_ok {
+                for (uri, doc) in parts.iter() {
+                    if doc.is_dirty() && !dirty_before.contains(uri) && removed_before.contains(uri)
+                    {
+                        diags.push(ghost_target_refused(uri, "pptx batch"));
+                    }
+                }
+                for (uri, doc) in notes_docs.iter() {
+                    if doc.is_dirty() && !dirty_before.contains(uri) && removed_before.contains(uri)
+                    {
+                        diags.push(ghost_target_refused(uri, "pptx batch"));
+                    }
+                }
+            }
+            // A2 (carried G12 / audit 06 N5): re-derive the ordinal→part
+            // mapping AFTER each slide-structurally-relevant mutation so the
+            // NEXT op in this batch addresses the post-mutation deck
+            // (sequential semantics). Mutations live in `pres_docs`
+            // (sldIdLst) + `ctx` (rels/parts), which this reads back. Gated on
+            // op_ok: a FAILED lifecycle op can leave partial queues
+            // (add/duplicate queue the part before wiring it), and the batch
+            // is refused anyway — the map must not adopt phantom parts.
+            if op_ok
+                && matches!(
+                    op,
+                    PatchOp::PptxAddSlide { .. }
+                        | PatchOp::PptxDeleteSlide { .. }
+                        | PatchOp::PptxDuplicateSlide { .. }
+                        | PatchOp::PptxMoveSlide { .. }
+                )
+            {
+                slide_order = self.effective_slide_order(&slide_order_start, &pres_docs, &ctx);
+                mutation_applied = true;
             }
         }
         diags.extend(ctx.info.drain(..));
@@ -2002,10 +3653,21 @@ impl<'a> PptxPatchWriter<'a> {
         }
 
         // 5. Build the PartMutation map. Only re-serialize parts that are
-        // dirty; untouched parts pass through byte-identical (zero-patch).
+        // dirty OR carry span mutations; untouched parts pass through
+        // byte-identical (zero-patch).
+        //
+        // G2 (P1) fix: the step-2/3 span-mutation path REPLACES each mutated
+        // part's document with a fresh parse of the surgically spliced source
+        // — a clean (non-dirty) document whose `source` IS the mutated bytes.
+        // The old `is_dirty()`-only gate dropped those parts, so every
+        // matched ReplaceText/Insert/Delete/Track* mutation on pptx was
+        // silently written as the ORIGINAL bytes (a silent-accept sibling:
+        // changed_parts reported the part, the output kept the old text).
+        // `doc.to_bytes()` on the clean doc returns its (mutated) source, so
+        // including `modified_parts` here lands the surgical bytes verbatim.
         let mut mutations: BTreeMap<String, PartMutation> = BTreeMap::new();
         for (uri, doc) in parts.iter_mut() {
-            if doc.is_dirty() {
+            if doc.is_dirty() || modified_parts.contains(uri) {
                 let data = doc.to_bytes();
                 mutations.insert(
                     uri.clone(),
@@ -2048,6 +3710,23 @@ impl<'a> PptxPatchWriter<'a> {
                 if !modified_parts.contains(uri) {
                     modified_parts.push(uri.clone());
                 }
+            }
+        }
+        // C2: the batch-shared core-properties doc (docProps/core.xml).
+        // apply_to_dom marked it dirty; the SurgicalWriter preserves the
+        // original content type (Replace with content_type: None).
+        if let Some(mut doc) = core_doc {
+            let data = doc.to_bytes();
+            let uri = super::core_props::CORE_PART.to_string();
+            mutations.insert(
+                uri.clone(),
+                PartMutation::Replace {
+                    data,
+                    content_type: None,
+                },
+            );
+            if !modified_parts.contains(&uri) {
+                modified_parts.push(uri);
             }
         }
 
@@ -2272,50 +3951,108 @@ impl<'a> PptxPatchWriter<'a> {
         order
     }
 
+    /// A2 (carried G12 / audit 06 N5): the CURRENT slide order given the
+    /// batch mutations queued so far — the ordinal→part mapping later ops in
+    /// the same batch resolve against (sequential semantics: a
+    /// duplicate/delete/move/add re-derives the deck the next op addresses).
+    ///
+    /// When a lifecycle op has already touched the batch-shared presentation
+    /// DOM, the order is re-read from its `sldIdLst`, resolving `r:id`s
+    /// through the EFFECTIVE presentation rels (package rels minus queued
+    /// removes plus queued adds) and skipping parts the batch deleted;
+    /// batch-created parts (add/duplicate) qualify via `ctx.new_parts`.
+    /// Otherwise (no lifecycle op ran, or the deck is orphan-wired) it is the
+    /// batch-start snapshot minus parts already deleted.
+    fn effective_slide_order(
+        &self,
+        start: &[String],
+        pres_docs: &BTreeMap<String, XmlDocument>,
+        ctx: &PkgCtx,
+    ) -> Vec<String> {
+        let removed_rels: &[String] = ctx
+            .rels_remove
+            .get(PRESENTATION_URI)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        let added_rels: &[RelsEntry] = ctx
+            .rels_add
+            .get(PRESENTATION_URI)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        // Effective r:id → slide part URI: a queued remove cancels a package
+        // rel; a queued add resolves first (a batch-created slide's rel).
+        let resolves_to = |rid: &str| -> Option<String> {
+            if removed_rels.iter().any(|r| r == rid) {
+                return None;
+            }
+            if let Some(e) = added_rels.iter().find(|e| e.id == rid) {
+                if e.rel_type == REL_SLIDE
+                    && !e
+                        .mode
+                        .as_deref()
+                        .is_some_and(|m| m.eq_ignore_ascii_case("External"))
+                {
+                    return Some(resolve_part_uri(PRESENTATION_URI, &e.target));
+                }
+                return None;
+            }
+            self.package
+                .relationships
+                .get(PRESENTATION_URI)
+                .into_iter()
+                .flatten()
+                .find(|r| r.id == rid)
+                .filter(|r| r.relationship_type == REL_SLIDE && !r.is_external())
+                .map(|r| resolve_part_uri(PRESENTATION_URI, &r.target))
+        };
+        // Effective part existence: an original part not queued for removal,
+        // or a part this batch created.
+        let part_exists = |uri: &str| -> bool {
+            (self.package.parts.iter().any(|p| p.uri == uri) && !ctx.remove_parts.contains(uri))
+                || ctx.new_parts.contains_key(uri)
+        };
+        if let Some(doc) = pres_docs.get(PRESENTATION_URI) {
+            let mut order: Vec<String> = Vec::new();
+            if let XmlNode::Element { children, .. } = &doc.root {
+                for child in children {
+                    if node_local(child) != "sldIdLst" {
+                        continue;
+                    }
+                    if let XmlNode::Element {
+                        children: sld_children,
+                        ..
+                    } = child
+                    {
+                        for sld in sld_children {
+                            let Some(rid) = node_attr_qname(sld, "r:id") else {
+                                continue;
+                            };
+                            if let Some(uri) = resolves_to(rid) {
+                                if part_exists(&uri) && !order.contains(&uri) {
+                                    order.push(uri);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !order.is_empty() {
+                return order;
+            }
+        }
+        start
+            .iter()
+            .filter(|uri| !ctx.remove_parts.contains(*uri))
+            .cloned()
+            .collect()
+    }
+
     /// Load the Presentation IR (the same bytes `inspect` consumes) — only
     /// when some op references an `id-…` element id, to reverse-map IR ids to
     /// slide ordinals / shape ordinals.
     fn load_ir_presentation(&self) -> Option<Presentation> {
         let needs_ir = self.ops.iter().any(|op| {
-            let (slide_id, shape_id): (&str, Option<&str>) = match op {
-                PatchOp::SetSlideText {
-                    slide_id, shape_id, ..
-                } => (slide_id, Some(shape_id)),
-                PatchOp::SetShapeProps {
-                    slide_id, shape_id, ..
-                } => (slide_id, Some(shape_id)),
-                PatchOp::SetTableCellText { slide_id, .. } => (slide_id, None),
-                PatchOp::SetSlideNotes { slide_id, .. } => (slide_id, None),
-                PatchOp::InsertPicture { slide_id, .. } => (slide_id, None),
-                PatchOp::PptxDeleteSlide { slide_id, .. } => (slide_id, None),
-                PatchOp::PptxDuplicateSlide { slide_id, .. } => (slide_id, None),
-                PatchOp::PptxMoveSlide { slide_id, .. } => (slide_id, None),
-                // W5 part 2: shape/table/text ops.
-                PatchOp::PptxAddShape { slide_id, .. } => (slide_id, None),
-                PatchOp::PptxDeleteShape {
-                    slide_id, shape_id, ..
-                } => (slide_id, Some(shape_id)),
-                PatchOp::PptxAddTable { slide_id, .. } => (slide_id, None),
-                PatchOp::PptxDeleteTable {
-                    slide_id, shape_id, ..
-                } => (slide_id, shape_id.as_deref()),
-                PatchOp::PptxAddTableRow {
-                    slide_id, shape_id, ..
-                } => (slide_id, shape_id.as_deref()),
-                PatchOp::PptxAddTableCol {
-                    slide_id, shape_id, ..
-                } => (slide_id, shape_id.as_deref()),
-                PatchOp::PptxSetTableCellProps {
-                    slide_id, shape_id, ..
-                } => (slide_id, shape_id.as_deref()),
-                PatchOp::PptxAddRunText {
-                    slide_id, shape_id, ..
-                } => (slide_id, Some(shape_id)),
-                PatchOp::PptxSetPictureCrop {
-                    slide_id, shape_id, ..
-                } => (slide_id, Some(shape_id)),
-                _ => ("", None),
-            };
+            let (slide_id, shape_id) = pptx_op_slide_shape_ids(op);
             slide_id.starts_with("id-") || shape_id.is_some_and(|s| s.starts_with("id-"))
         });
         if !needs_ir {
@@ -2343,13 +4080,20 @@ impl<'a> PptxPatchWriter<'a> {
     /// Resolve an op's `slide_id` to a slide part URI.
     ///
     /// Accepted forms:
-    ///  * decimal → 0-based ordinal into the `sldIdLst`-ordered slide list;
-    ///    out of range falls back to the `slideN.xml` part name (so "1" hits
-    ///    `slide1.xml` in a single-slide deck);
+    ///  * decimal → 0-based ordinal into the CURRENT `sldIdLst`-ordered slide
+    ///    list (`order` — recomputed after each same-batch slide mutation,
+    ///    A2 sequential semantics); out of range falls back to the
+    ///    `slideN.xml` part name against the batch-start part map (so "1"
+    ///    hits `slide1.xml` in a single-slide deck; the residual
+    ///    snapshot-resolution path — `write()` warns OOX-W-401 when a
+    ///    mutation preceded the op);
     ///  * `slideN` → `ppt/slides/slideN.xml` when that part exists;
     ///  * `ppt/slides/slideN.xml` (full part URI);
     ///  * `id-…` → the deck's IR `slide:N` element id, or any shape IR id
-    ///    belonging to the slide.
+    ///    belonging to the slide. Ids are content addresses minted from the
+    ///    BATCH-START deck, so they map through the batch-start order (never
+    ///    the recomputed one) — a target a same-batch op deleted is caught by
+    ///    the ghost-target refusal (OOX-E-104) downstream.
     /// Unresolvable → Error diagnostic (never a silent no-op).
     fn resolve_slide(
         &self,
@@ -2364,8 +4108,12 @@ impl<'a> PptxPatchWriter<'a> {
         }
         if sid.starts_with("id-") {
             if let Some(pres) = ir {
+                // The IR is the batch-start deck's IR, so id-… mapping uses
+                // the batch-start order (A2: build_slide_order always reads
+                // the original package — mutations live in ctx/pres_docs).
+                let order_start = self.build_slide_order();
                 if let Some(i) = Self::ir_slide_index(pres, sid) {
-                    if let Some(uri) = order.get(i) {
+                    if let Some(uri) = order_start.get(i) {
                         return Ok(uri.clone());
                     }
                 }
@@ -2376,7 +4124,7 @@ impl<'a> PptxPatchWriter<'a> {
                         .iter()
                         .any(|el| el.id.to_string() == sid || shape_derived_id(el, sid))
                     {
-                        if let Some(uri) = order.get(i) {
+                        if let Some(uri) = order_start.get(i) {
                             return Ok(uri.clone());
                         }
                     }
@@ -2387,12 +4135,26 @@ impl<'a> PptxPatchWriter<'a> {
         if sid.chars().all(|c| c.is_ascii_digit()) {
             let n: usize = sid.parse().unwrap_or(usize::MAX);
             if let Some(uri) = order.get(n) {
+                // A2: the recomputed order can name a slide this batch CREATED
+                // (add/duplicate). The package-level lifecycle ops handle
+                // those (delete dequeues, move rewires); part-level ops
+                // cannot — the part bytes live in the batch queue until
+                // commit (chain batches), so refuse instead of the pre-A2
+                // silent wrong-slide resolution.
+                if !self.package.parts.iter().any(|p| p.uri == *uri)
+                    && op != "PptxDeleteSlide"
+                    && op != "PptxMoveSlide"
+                {
+                    return Err(batch_created_slide_target(uri, op));
+                }
                 return Ok(uri.clone());
             }
-            // Out-of-range ordinal: fall back to the positional part name.
-            let candidate = format!("ppt/slides/slide{}.xml", n);
-            if self.package.parts.iter().any(|p| p.uri == candidate) {
-                return Ok(candidate);
+            // Out-of-range ordinal: fall back to the positional part name
+            // (against the batch-start part map).
+            if let Some(candidate) = slide_part_fallback_candidate(sid) {
+                if self.package.parts.iter().any(|p| p.uri == candidate) {
+                    return Ok(candidate);
+                }
             }
             return Err(unresolvable_slide(slide_id, op));
         }
@@ -2991,17 +4753,273 @@ impl<'a> PptxPatchWriter<'a> {
     }
 
     // -----------------------------------------------------------------------
+    // C3 (audit W10/R22/G2): AddHyperlink — the python-pptx `run.hyperlink`
+    // parity route.  Writes `<a:hlinkClick r:id="rIdN" [tooltip="…"/>` into
+    // the target run's `<a:rPr>` (created when absent; hlinkClick lands at
+    // its CT_TextCharacterProperties sequence position) and appends an
+    // EXTERNAL hyperlink relationship to the slide's `.rels` through the
+    // batch rel-add machinery (same pattern as InsertPicture).
+    //
+    // Target resolution — `elem` addresses a SHAPE (the pptx IR carries no
+    // run-level ids; inspect emits shape/slide ids only).  Accepted forms,
+    // mirroring `resolve_shape_mut`, searched across every slide in
+    // presentation order (first match wins):
+    //   * decimal            → `p:cNvPr/@id` (numeric ids also fall back to
+    //                          `p:cNvPr/@name`, as resolve_shape_mut does);
+    //   * `id-…`             → the shape's IR element id (re-derived per
+    //                          `ir_convert::build_slide_node`);
+    //   * anything else      → `p:cNvPr/@name`.
+    // The hyperlink attaches to the FIRST `a:r` run in document order inside
+    // the resolved shape (a table shape's first cell paragraph run included).
+    // An unresolvable `elem`, or a shape carrying no run, refuses OOX-E-081;
+    // an empty/whitespace-only or XML-illegal target refuses OOX-E-091 —
+    // never a silent no-op, never an unloadable rel.
+    // -----------------------------------------------------------------------
+
+    /// Validate an `AddHyperlink` target: non-empty after trim, and free of
+    /// XML 1.0-illegal control characters (escaping cannot repair those).
+    fn validate_hyperlink_target(target: &str) -> Result<String, Diagnostic> {
+        let trimmed = target.trim();
+        let illegal = trimmed
+            .chars()
+            .any(|c| c < '\x20' && c != '\t' && c != '\n' && c != '\r');
+        if trimmed.is_empty() || illegal {
+            return Err(Diagnostic::new(
+                "OOX-E-091",
+                Severity::Error,
+                format!(
+                    "add_hyperlink: invalid hyperlink target {:?} — refusing (empty/whitespace-only, or contains an XML 1.0-illegal control character)",
+                    target
+                ),
+            ));
+        }
+        Ok(trimmed.to_string())
+    }
+
+    /// Resolve the `AddHyperlink` `elem` to `(slide part URI, shape node)`,
+    /// searching every slide in presentation order.  See the C3 block comment
+    /// above `op_add_hyperlink` for the accepted target forms.
+    ///
+    /// Two phases so the borrow checker sees exactly one mutable borrow of the
+    /// part map: Phase 1 scans slides immutably (`find_shape_by_attrs` /
+    /// `nth_shape`) to find the first slide carrying a matching shape; Phase 2
+    /// takes `parts.get_mut` once and resolves the shape with the `_mut`
+    /// twins.  Phase 2 cannot miss what Phase 1 found (same tree, same
+    /// selectors, nothing mutated in between), so its fall-throughs are
+    /// defensive only.
+    fn resolve_hyperlink_shape_mut<'d>(
+        &self,
+        parts: &'d mut BTreeMap<String, XmlDocument>,
+        elem_id: &ElementId,
+        order: &[String],
+        ir: Option<&Presentation>,
+    ) -> Result<(String, &'d mut XmlNode), Diagnostic> {
+        let sid = elem_id.as_str().trim();
+        let by_id = !sid.is_empty() && sid.chars().all(|c| c.is_ascii_digit());
+        let attrs: &[&str] = if by_id { &["id", "name"] } else { &["name"] };
+
+        // Phase 1 — immutable scan for the first slide that carries the shape.
+        let target = order.iter().find(|slide_uri| {
+            let Some(doc) = parts.get(*slide_uri) else {
+                return false;
+            };
+            if sid.starts_with("id-") {
+                // IR element id → the shape's ordinal in the slide's IR
+                // element list (same mapping as `resolve_shape_mut`).
+                let Some(pres) = ir else { return false };
+                let Some(idx) = order.iter().position(|u| u == *slide_uri) else {
+                    return false;
+                };
+                let Some(slide) = pres.slides.get(idx) else {
+                    return false;
+                };
+                let Some(ord) = slide
+                    .elements
+                    .iter()
+                    .position(|el| shape_derived_id(el, sid) || el.id.to_string() == sid)
+                else {
+                    return false;
+                };
+                let mut count = 0usize;
+                return nth_shape(&doc.root, &mut count, ord).is_some();
+            }
+            find_shape_by_attrs(&doc.root, attrs, sid).is_some()
+        });
+
+        let Some(slide_uri) = target else {
+            return Err(Diagnostic::new(
+                "OOX-E-081",
+                Severity::Error,
+                format!(
+                    "add_hyperlink: element '{}' not found on any slide (tried cNvPr/@id, cNvPr/@name, and IR element id) — refusing a silent no-op",
+                    elem_id.as_str()
+                ),
+            ));
+        };
+
+        // Phase 2 — single mutable borrow; resolve the shape the Phase-1 way.
+        let doc = parts
+            .get_mut(slide_uri)
+            .expect("slide found by the Phase-1 scan");
+        if sid.starts_with("id-") {
+            if let Some(pres) = ir {
+                if let Some(idx) = order.iter().position(|u| u == slide_uri) {
+                    if let Some(slide) = pres.slides.get(idx) {
+                        if let Some(ord) = slide
+                            .elements
+                            .iter()
+                            .position(|el| shape_derived_id(el, sid) || el.id.to_string() == sid)
+                        {
+                            let mut count = 0usize;
+                            if let Some(node) = nth_shape_mut(&mut doc.root, &mut count, ord) {
+                                return Ok((slide_uri.clone(), node));
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let Some(node) = find_shape_by_attrs_mut(&mut doc.root, attrs, sid) {
+            return Ok((slide_uri.clone(), node));
+        }
+        // Defensive: Phase 1 proved the shape exists, so this is unreachable
+        // unless the two phases disagree (they share the same selectors).
+        Err(Diagnostic::new(
+            "OOX-E-081",
+            Severity::Error,
+            format!(
+                "add_hyperlink: element '{}' vanished between the resolve scan and the mutation pass — refusing a silent no-op",
+                elem_id.as_str()
+            ),
+        ))
+    }
+
+    /// AddHyperlink (C3): attach an external hyperlink to the first text run
+    /// of the target shape — see the C3 block comment above.
+    fn op_add_hyperlink(
+        &self,
+        parts: &mut BTreeMap<String, XmlDocument>,
+        target: &str,
+        elem_id: &ElementId,
+        tooltip: Option<&str>,
+        order: &[String],
+        ir: Option<&Presentation>,
+        ctx: &mut PkgCtx,
+    ) -> Result<Option<String>, Diagnostic> {
+        let url = Self::validate_hyperlink_target(target)?;
+        let (slide_uri, shape) = self.resolve_hyperlink_shape_mut(parts, elem_id, order, ir)?;
+
+        // The hyperlink carrier: the first `a:r` run in document order inside
+        // the shape (a table shape resolves to its first cell's first run).
+        let run = first_descendant_mut(shape, "r").ok_or_else(|| {
+            Diagnostic::new(
+                "OOX-E-081",
+                Severity::Error,
+                format!(
+                    "add_hyperlink: element '{}' resolved to a shape on {} that carries no text run — nothing can carry a hyperlink; refusing a silent no-op",
+                    elem_id.as_str(),
+                    slide_uri
+                ),
+            )
+        })?;
+
+        // Unique rId within the slide part (counts package rels + batch adds).
+        let rid = next_rid(self.package, &slide_uri, ctx);
+
+        // `first_descendant_mut` matches on local name only and non-element
+        // nodes carry no local name, so `run` is structurally an element.
+        let XmlNode::Element {
+            children: run_ch, ..
+        } = run
+        else {
+            unreachable!("run is an element");
+        };
+        // CT_RegularTextRun sequence: rPr? comes BEFORE the run's t.
+        if !run_ch.iter().any(|c| node_local(c) == "rPr") {
+            run_ch.insert(0, elem(a_tag("rPr"), vec![], vec![]));
+        }
+        let rpr_idx = run_ch
+            .iter()
+            .position(|c| node_local(c) == "rPr")
+            .expect("rPr just ensured");
+        // The rPr just ensured/found by local name is structurally an element.
+        let XmlNode::Element {
+            children: rpr_ch, ..
+        } = &mut run_ch[rpr_idx]
+        else {
+            unreachable!("rPr is an element");
+        };
+        let a_prefix = Some("a".to_string());
+        // Find-or-create: an existing hlinkClick is UPDATED (new r:id), a new
+        // one lands at its CT_TextCharacterProperties sequence position
+        // (after the fill/effects/highlight/underline/font group, before
+        // rtl/extLst — RPR_ORDER).
+        let hlink = ensure_child_in_vec(rpr_ch, "hlinkClick", RPR_ORDER, &a_prefix);
+        // ensure_child_in_vec finds by local name or creates an element, so
+        // the returned node is structurally an element.
+        let XmlNode::Element { attributes, .. } = hlink else {
+            unreachable!("hlinkClick is an element");
+        };
+        set_attr(attributes, "r:id", rid.clone());
+        // Surgical semantics: a tooltip is written only when the op supplies
+        // one; an existing tooltip is never dropped by an op that does not
+        // mention it.
+        if let Some(t) = tooltip {
+            set_attr(attributes, "tooltip", escape_xml_attr(t));
+        }
+
+        // The slide root must declare xmlns:r for the synthesized `r:id`
+        // attribute to stay well-formed (every real generator declares it;
+        // this keeps hand-built fixtures honest too).
+        let doc = parts
+            .get_mut(&slide_uri)
+            .expect("slide part resolved above");
+        if let XmlNode::Element { namespaces, .. } = &mut doc.root {
+            if !namespaces.iter().any(|ns| ns.prefix == "r") {
+                namespaces.push(super::xml::Namespace {
+                    prefix: "r".to_string(),
+                    uri: REL_NS.to_string(),
+                });
+            }
+        }
+
+        // External hyperlink rel on the slide part (append-only machinery).
+        ctx.rels_add
+            .entry(slide_uri.clone())
+            .or_default()
+            .push(RelsEntry {
+                id: rid,
+                rel_type: REL_TYPE_HYPERLINK.to_string(),
+                target: url,
+                mode: Some("External".to_string()),
+            });
+
+        doc.mark_dirty();
+        Ok(Some(format!(
+            "add_hyperlink:{}:{}",
+            slide_uri,
+            elem_id.as_str()
+        )))
+    }
+
+    // -----------------------------------------------------------------------
     // W5: slide lifecycle ops (PptxAddSlide / PptxDeleteSlide /
     // PptxDuplicateSlide / PptxMoveSlide) — package-level surgery: sldIdLst
     // edits on ppt/presentation.xml, OPC rels, part add/remove, and
     // [Content_Types].xml overrides.
     //
-    // Ordering semantics (shared): `slide_order` (build_slide_order) is
-    // computed ONCE per write() against the ORIGINAL package, so ordinals and
-    // part-URI targets inside one op batch always refer to the original deck
-    // (deleting/adding never shifts another op's resolution). Ops compose
-    // through the batch-shared `pres_docs` document: the first lifecycle op
-    // parses ppt/presentation.xml, later ops mutate the same DOM.
+    // Ordering semantics (shared, A2 2026-12-30): `slide_order_start`
+    // (build_slide_order, the ORIGINAL package) is the id-… mapping and the
+    // span-route order; `slide_order` — recomputed by
+    // `effective_slide_order` after EACH lifecycle op — is what decimal
+    // ordinals resolve against, so a later op in the same batch addresses
+    // the post-mutation deck (sequential semantics; the pre-A2
+    // batch-start-snapshot resolution silently mis-targeted
+    // duplicate+move/delete+edit batches, carried G12 / audit 06 N5). Ops
+    // compose through the batch-shared `pres_docs` document: the first
+    // lifecycle op parses ppt/presentation.xml, later ops mutate the same
+    // DOM. Residual snapshot path: an out-of-range ordinal falling back to
+    // the slideN part-name convention warns OOX-W-401; a target resolving
+    // to a part the batch deleted refuses OOX-E-104.
     // -----------------------------------------------------------------------
 
     /// The batch-shared parsed `ppt/presentation.xml`.
@@ -3045,17 +5063,41 @@ impl<'a> PptxPatchWriter<'a> {
     }
 
     /// The presentation rel ids (type REL_SLIDE, internal) pointing at
-    /// `slide_uri` — normally exactly one.
-    fn slide_rel_ids(&self, slide_uri: &str) -> Vec<String> {
-        self.package
+    /// `slide_uri` — normally exactly one. Effective view (A2): package rels
+    /// minus ids this batch queued for removal, plus rels this batch added —
+    /// a later op may target a slide the batch itself created
+    /// (add/duplicate), whose presentation rel lives in `ctx.rels_add`.
+    fn slide_rel_ids(&self, slide_uri: &str, ctx: &PkgCtx) -> Vec<String> {
+        let removed = ctx
+            .rels_remove
+            .get(PRESENTATION_URI)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        let mut ids: Vec<String> = self
+            .package
             .relationships
             .get(PRESENTATION_URI)
             .into_iter()
             .flatten()
             .filter(|r| r.relationship_type == REL_SLIDE && !r.is_external())
             .filter(|r| resolve_part_uri(PRESENTATION_URI, &r.target) == slide_uri)
+            .filter(|r| !removed.contains(&r.id))
             .map(|r| r.id.clone())
-            .collect()
+            .collect();
+        if let Some(entries) = ctx.rels_add.get(PRESENTATION_URI) {
+            for e in entries {
+                if e.rel_type == REL_SLIDE
+                    && !e
+                        .mode
+                        .as_deref()
+                        .is_some_and(|m| m.eq_ignore_ascii_case("External"))
+                    && resolve_part_uri(PRESENTATION_URI, &e.target) == slide_uri
+                {
+                    ids.push(e.id.clone());
+                }
+            }
+        }
+        ids
     }
 
     /// Next `<p:sldId>` id: max(existing ids, 255) + 1 — ECMA-376 §19.2.1.14
@@ -3311,11 +5353,14 @@ impl<'a> PptxPatchWriter<'a> {
     /// sibling; (3) ct_remove the slide's override; (4) cascade the slide's
     /// notesSlide rel (notes are private to the slide); (5) cascade media:
     /// image parts no REMAINING part references anymore (rels queued by this
-    /// batch count as remaining — a duplicate op sharing the media keeps it).
-    /// An Override is ct_removed only when one exists (Defaults cover image
-    /// extensions). Refuses with OOX-E-058 when the slide is the deck's only
-    /// sldIdLst entry (zero-slide packages are invalid — OOX-E-025); an
-    /// unwired (orphan) slide part deletes without touching sldIdLst.
+    /// batch count as remaining — a duplicate op sharing the media keeps it);
+    /// (6) cascade charts (Wave C7a, audit V12 fix): chart parts no remaining
+    /// slide references — plus each chart's private embedded-workbook rels
+    /// (`cascade_chart_part`). An Override is ct_removed only when one exists
+    /// (Defaults cover image extensions). Refuses with OOX-E-058 when the
+    /// slide is the deck's only sldIdLst entry (zero-slide packages are
+    /// invalid — OOX-E-025); an unwired (orphan) slide part deletes without
+    /// touching sldIdLst.
     fn op_pptx_delete_slide(
         &self,
         slide_id: &str,
@@ -3325,13 +5370,20 @@ impl<'a> PptxPatchWriter<'a> {
         ctx: &mut PkgCtx,
     ) -> Result<String, Diagnostic> {
         let slide_uri = self.resolve_slide(slide_id, order, ir, "PptxDeleteSlide")?;
+        // A2 ghost doctrine: a same-batch double delete — the part an earlier
+        // op in this batch already removed — refuses instead of re-cascading
+        // a ghost part (the pre-A2 path re-ran the cascade idempotently and,
+        // for an ordinal fallback, skipped the last-slide guard).
+        if ctx.remove_parts.contains(&slide_uri) {
+            return Err(ghost_target_refused(&slide_uri, "PptxDeleteSlide"));
+        }
 
         let pres = self.lifecycle_presentation(pres_docs)?;
         let lst = Self::sld_id_lst_mut(pres)
             .ok_or_else(|| presentation_unusable("has no <p:sldIdLst>"))?;
 
         // The presentation rel ids pointing at this slide (normally exactly one).
-        let rel_ids = self.slide_rel_ids(&slide_uri);
+        let rel_ids = self.slide_rel_ids(&slide_uri, ctx);
         let is_target = |c: &XmlNode| {
             node_local(c) == "sldId"
                 && node_attr_qname(c, "r:id").is_some_and(|rid| rel_ids.contains(rid))
@@ -3352,16 +5404,45 @@ impl<'a> PptxPatchWriter<'a> {
                 ch.retain(|c| !is_target(c));
             }
             pres.mark_dirty();
+            // A2: rel ids this batch ADDED (add/duplicate of the deleted
+            // slide) are cancelled at the source — a queued remove cannot
+            // cancel a queued add (step 5b appends adds after filtering
+            // removes), which would leave a dangling presentation→slide rel.
+            let batch_added: Vec<String> = ctx
+                .rels_add
+                .get(PRESENTATION_URI)
+                .into_iter()
+                .flatten()
+                .filter(|e| rel_ids.contains(&e.id))
+                .map(|e| e.id.clone())
+                .collect();
+            if !batch_added.is_empty() {
+                if let Some(entries) = ctx.rels_add.get_mut(PRESENTATION_URI) {
+                    entries.retain(|e| !batch_added.contains(&e.id));
+                }
+            }
             ctx.rels_remove
                 .entry(PRESENTATION_URI.to_string())
                 .or_default()
-                .extend(rel_ids.iter().cloned());
+                .extend(
+                    rel_ids
+                        .iter()
+                        .filter(|id| !batch_added.contains(id))
+                        .cloned(),
+                );
         }
 
         // (2)+(3) Slide part + CT override (the slide's `_rels` sibling is
-        // dropped by write() step 5d).
-        ctx.remove_parts.insert(slide_uri.clone());
-        ctx.ct_remove.push(format!("/{}", slide_uri));
+        // dropped by write() step 5d). A2: a slide this batch created
+        // (add/duplicate, then deleted by a later same-batch op) is UNQUEUED
+        // instead — queueing a Remove for a part the output never had, plus
+        // keeping its queued CT override, would leave both behind.
+        if ctx.new_parts.contains_key(&slide_uri) {
+            dequeue_batch_part(ctx, &slide_uri);
+        } else {
+            ctx.remove_parts.insert(slide_uri.clone());
+            ctx.ct_remove.push(format!("/{}", slide_uri));
+        }
 
         // The slide's rels: originals PLUS anything queued against this slide
         // earlier in the same batch (SetSlideNotes / InsertPicture) — both
@@ -3432,6 +5513,21 @@ impl<'a> PptxPatchWriter<'a> {
                 }
                 dequeue_batch_part(ctx, &media_uri);
             }
+        }
+
+        // (6) Cascade charts (Wave C7a, audit V12 fix): chart parts no
+        // remaining slide references anymore — plus each chart's private rel
+        // targets (embedded workbooks). A chart shared with a surviving slide
+        // survives (the still-referenced check inside
+        // `cascade_chart_part`); a chart added earlier in this same batch
+        // (PptxAddChart) dequeues instead. The slide is already in
+        // `remove_parts`, so its chart rels never count as references.
+        for (rel_type, target, external) in &cascade {
+            if rel_type != REL_CHART || *external {
+                continue;
+            }
+            let chart_uri = resolve_part_uri(&slide_uri, target);
+            self.cascade_chart_part(&chart_uri, ctx);
         }
 
         Ok(format!("pptx_delete_slide:{}", slide_uri))
@@ -3588,6 +5684,9 @@ impl<'a> PptxPatchWriter<'a> {
     /// `[0, len-1]` where len is the sldIdLst length BEFORE the move; anything
     /// larger is refused with OOX-E-059 — never a silent clamp. A slide part
     /// not wired into sldIdLst is refused with OOX-E-061 (nothing to reorder).
+    /// A2: `ctx` feeds the effective-rel `slide_rel_ids` view, so a slide the
+    /// batch itself created (add/duplicate) is movable by a later same-batch
+    /// op whose rel lives in `ctx.rels_add`.
     fn op_pptx_move_slide(
         &self,
         slide_id: &str,
@@ -3595,9 +5694,16 @@ impl<'a> PptxPatchWriter<'a> {
         order: &[String],
         ir: Option<&Presentation>,
         pres_docs: &mut BTreeMap<String, XmlDocument>,
+        ctx: &PkgCtx,
     ) -> Result<String, Diagnostic> {
         let slide_uri = self.resolve_slide(slide_id, order, ir, "PptxMoveSlide")?;
-        let rel_ids = self.slide_rel_ids(&slide_uri);
+        // A2 ghost doctrine: moving a slide part an earlier op in this batch
+        // already deleted is a ghost target (the sldIdLst entry is gone) —
+        // refuse instead of the unwired-slide refusal path.
+        if ctx.remove_parts.contains(&slide_uri) {
+            return Err(ghost_target_refused(&slide_uri, "PptxMoveSlide"));
+        }
+        let rel_ids = self.slide_rel_ids(&slide_uri, ctx);
 
         let pres = self.lifecycle_presentation(pres_docs)?;
         let lst = Self::sld_id_lst_mut(pres)
@@ -3667,24 +5773,25 @@ impl<'a> PptxPatchWriter<'a> {
         }
     }
 
-    /// Drop a media part (package part or batch-queued) when no REMAINING part
-    /// references it — the PptxDeleteSlide media-cascade doctrine, reused by
-    /// PptxDeleteShape.
-    fn cascade_media_part(&self, media_uri: &str, ctx: &mut PkgCtx) {
-        if self.package.parts.iter().any(|p| p.uri == media_uri) {
-            if self.media_still_referenced(media_uri, ctx) {
+    /// Drop a part (package part or batch-queued) when no REMAINING part
+    /// references it — the PptxDeleteSlide cascade doctrine (media since W5,
+    /// charts since Wave C7a), reused by PptxDeleteShape. Part-agnostic: the
+    /// still-referenced check is the whole policy.
+    fn cascade_unreferenced_part(&self, part_uri: &str, ctx: &mut PkgCtx) {
+        if self.package.parts.iter().any(|p| p.uri == part_uri) {
+            if self.media_still_referenced(part_uri, ctx) {
                 return;
             }
-            ctx.remove_parts.insert(media_uri.to_string());
+            ctx.remove_parts.insert(part_uri.to_string());
             // Only drop an Override — a Default-covered extension stays.
-            if self.package.content_types.contains_key(media_uri) {
-                ctx.ct_remove.push(format!("/{}", media_uri));
+            if self.package.content_types.contains_key(part_uri) {
+                ctx.ct_remove.push(format!("/{}", part_uri));
             }
-        } else if ctx.new_parts.contains_key(media_uri) {
-            if self.media_still_referenced(media_uri, ctx) {
+        } else if ctx.new_parts.contains_key(part_uri) {
+            if self.media_still_referenced(part_uri, ctx) {
                 return;
             }
-            dequeue_batch_part(ctx, media_uri);
+            dequeue_batch_part(ctx, part_uri);
         }
     }
 
@@ -3714,7 +5821,7 @@ impl<'a> PptxPatchWriter<'a> {
                     continue;
                 }
                 let media_uri = resolve_part_uri(slide_uri, &rel.target);
-                self.cascade_media_part(&media_uri, ctx);
+                self.cascade_unreferenced_part(&media_uri, ctx);
             } else if let Some(entries) = ctx.rels_add.get_mut(slide_uri) {
                 if let Some(pos) = entries.iter().position(|e| &e.id == rid) {
                     let entry = entries.remove(pos);
@@ -3726,7 +5833,77 @@ impl<'a> PptxPatchWriter<'a> {
                         continue;
                     }
                     let media_uri = resolve_part_uri(slide_uri, &entry.target);
-                    self.cascade_media_part(&media_uri, ctx);
+                    self.cascade_unreferenced_part(&media_uri, ctx);
+                }
+            }
+        }
+    }
+
+    /// Wave C7a (audit V12): cascade a chart part dropped with its slide (or
+    /// with its graphicFrame) — the part itself when no REMAINING slide
+    /// references it, PLUS the chart's own internal rel targets (embedded
+    /// workbooks — the corpus fixture's chart rels). Ordering is the whole
+    /// policy: the chart's rel targets are collected from the package FIRST,
+    /// the chart part then goes through [`Self::cascade_unreferenced_part`]
+    /// (entering `remove_parts`/dequeuing), and only THEN do the targets
+    /// cascade — so `media_still_referenced` already excludes the chart's own
+    /// rels when the workbook check runs. A workbook shared with another
+    /// surviving chart survives; one private to this chart goes with it.
+    fn cascade_chart_part(&self, chart_uri: &str, ctx: &mut PkgCtx) {
+        let mut targets: Vec<String> = Vec::new();
+        if let Some(rels) = self.package.relationships.get(chart_uri) {
+            for r in rels {
+                if r.is_external() {
+                    continue;
+                }
+                targets.push(resolve_part_uri(chart_uri, &r.target));
+            }
+        }
+        self.cascade_unreferenced_part(chart_uri, ctx);
+        for target in targets {
+            self.cascade_unreferenced_part(&target, ctx);
+        }
+    }
+
+    /// Wave C7a: cascade the rels + chart parts of a deleted shape's chart
+    /// references — the PptxDeleteShape counterpart of
+    /// [`Self::cascade_shape_media`] (W6 delete_shape doctrine: a removed
+    /// graphicFrame's chart rel goes with it, and the chart part + its private
+    /// embedded-workbook rels cascade when no remaining part references them).
+    /// Same rels_remove-before-reference-check ordering, same batch-queued
+    /// unqueue path, same unresolvable-rid honesty.
+    fn cascade_shape_charts(&self, slide_uri: &str, rids: &[String], ctx: &mut PkgCtx) {
+        for rid in rids {
+            if let Some(rel) = self
+                .package
+                .relationships
+                .get(slide_uri)
+                .into_iter()
+                .flatten()
+                .find(|r| &r.id == rid)
+                .cloned()
+            {
+                ctx.rels_remove
+                    .entry(slide_uri.to_string())
+                    .or_default()
+                    .push(rid.clone());
+                if rel.is_external() {
+                    continue;
+                }
+                let chart_uri = resolve_part_uri(slide_uri, &rel.target);
+                self.cascade_chart_part(&chart_uri, ctx);
+            } else if let Some(entries) = ctx.rels_add.get_mut(slide_uri) {
+                if let Some(pos) = entries.iter().position(|e| &e.id == rid) {
+                    let entry = entries.remove(pos);
+                    if entry
+                        .mode
+                        .as_deref()
+                        .is_some_and(|m| m.eq_ignore_ascii_case("External"))
+                    {
+                        continue;
+                    }
+                    let chart_uri = resolve_part_uri(slide_uri, &entry.target);
+                    self.cascade_chart_part(&chart_uri, ctx);
                 }
             }
         }
@@ -4004,6 +6181,14 @@ impl<'a> PptxPatchWriter<'a> {
         let mut rids = Vec::new();
         collect_blip_rids(&removed, &mut rids);
         self.cascade_shape_media(&slide_uri, &rids, ctx);
+
+        // Chart cascade (Wave C7a, V12 parity): every c:chart r:id in the
+        // removed subtree (groups included) queues its rel for removal and
+        // cascades the chart part — plus the chart's private embedded-workbook
+        // rels — when no remaining part references it (cascade_chart_part).
+        let mut chart_rids = Vec::new();
+        collect_chart_rids(&removed, &mut chart_rids);
+        self.cascade_shape_charts(&slide_uri, &chart_rids, ctx);
 
         doc.mark_dirty();
         Ok(Some(format!(
@@ -4806,6 +6991,870 @@ impl<'a> PptxPatchWriter<'a> {
         )))
     }
 
+    /// PptxSetTableProps (Wave C5, audit S5): column widths / row heights /
+    /// tableStyleId / firstRow+bandRow — python-pptx parity writes:
+    /// `a:tblGrid/a:gridCol/@w` + `a:tr/@h` (EMU), the owning graphicFrame's
+    /// `<p:xfrm>/<a:ext>` cx/cy kept in sync with the grid sums (the
+    /// `notify_width_changed`/`notify_height_changed` behaviour), tblPr
+    /// booleans with python-pptx default-removal semantics, and tableStyleId
+    /// as tblPr's first child (CT_TableProperties sequence). C5-remainder:
+    /// a bare table (frame without `<p:xfrm>`) refuses the dimension fields
+    /// `OOX-E-095` (python-pptx raises InvalidXmlError on that edge; no
+    /// fabricated geometry).
+    fn op_pptx_set_table_props(
+        &self,
+        parts: &mut BTreeMap<String, XmlDocument>,
+        slide_id: &str,
+        shape_id: Option<&str>,
+        table_style_id: Option<&str>,
+        first_row: Option<bool>,
+        band_row: Option<bool>,
+        col_widths_pt: Option<&[f64]>,
+        row_heights_pt: Option<&[f64]>,
+        order: &[String],
+        ir: Option<&Presentation>,
+    ) -> Result<Option<String>, Diagnostic> {
+        const OP: &str = "PptxSetTableProps";
+        let refuse = |reason: String| {
+            Diagnostic::new(
+                "OOX-E-095",
+                Severity::Error,
+                format!("{}: refusing — {}", OP, reason),
+            )
+        };
+        // A no-field "set" is ambiguous input — honest refusal, never a
+        // silent no-op (INV-2; the C2 SetCoreProps doctrine).
+        if table_style_id.is_none()
+            && first_row.is_none()
+            && band_row.is_none()
+            && col_widths_pt.is_none()
+            && row_heights_pt.is_none()
+        {
+            return Err(refuse(
+                "no property field supplied (table_style_id, first_row, band_row, col_widths_pt, row_heights_pt) — nothing to write".to_string(),
+            ));
+        }
+        // GUID validation happens BEFORE any DOM touch (the batch is
+        // all-or-nothing; a malformed operand never leaves a half-edit).
+        let style_id = match table_style_id {
+            Some(g) => Some(validate_table_style_guid(g)?),
+            None => None,
+        };
+        let slide_uri = self.resolve_slide(slide_id, order, ir, OP)?;
+        let ir_slide = self.ir_slide_for(ir, &slide_uri, order).cloned();
+        let doc = parts
+            .get_mut(&slide_uri)
+            .ok_or_else(|| slide_not_parsed(&slide_uri))?;
+
+        // Resolve the table's OWNING node — the graphicFrame (or the resolved
+        // shape) that carries both the `a:tbl` and the `<p:xfrm>/<a:ext>` the
+        // python-pptx setters keep in sync with the grid.
+        let frame = match shape_id {
+            None => find_first_table_frame_mut(&mut doc.root).ok_or_else(|| {
+                Diagnostic::new(
+                    "OOX-E-042",
+                    Severity::Error,
+                    format!("{}: no table (a:tbl) found on {}", OP, slide_uri),
+                )
+            })?,
+            Some(sid) => {
+                let shape = self.resolve_shape_mut(doc, sid, ir_slide.as_ref(), OP)?;
+                if !contains_tbl_imm(shape) {
+                    return Err(shape_has_no_table(sid));
+                }
+                shape
+            }
+        };
+
+        // Validate the width/height vectors against the grid BEFORE any edit:
+        // 1:1 mapping onto gridCol/tr, non-negative values (python-pptx
+        // accepts negatives; stichos refuses to write schema-nonsense —
+        // documented deviation).
+        if let Some(widths) = col_widths_pt {
+            let cols = {
+                let tbl = find_first_tbl_mut(frame).expect("validated: frame carries a tbl");
+                table_col_count(tbl)
+            };
+            if widths.len() != cols {
+                return Err(refuse(format!(
+                    "col_widths_pt has {} value(s) but the table has {} column(s) — the widths map 1:1 onto the a:tblGrid gridCols",
+                    widths.len(),
+                    cols
+                )));
+            }
+            if let Some(neg) = widths.iter().position(|w| *w < 0.0) {
+                return Err(refuse(format!(
+                    "col_widths_pt[{}] is negative ({}) — a column width must be >= 0 pt",
+                    neg, widths[neg]
+                )));
+            }
+        }
+        if let Some(heights) = row_heights_pt {
+            let rows = {
+                let tbl = find_first_tbl_mut(frame).expect("validated: frame carries a tbl");
+                table_dims(tbl).0
+            };
+            if heights.len() != rows {
+                return Err(refuse(format!(
+                    "row_heights_pt has {} value(s) but the table has {} row(s) — the heights map 1:1 onto the a:tr elements",
+                    heights.len(),
+                    rows
+                )));
+            }
+            if let Some(neg) = heights.iter().position(|h| *h < 0.0) {
+                return Err(refuse(format!(
+                    "row_heights_pt[{}] is negative ({}) — a row height must be >= 0 pt",
+                    neg, heights[neg]
+                )));
+            }
+        }
+
+        // C5-remainder: the bare-table edge. A graphicFrame WITHOUT
+        // <p:xfrm> cannot honour the extent-sync contract this op documents
+        // for col_widths_pt/row_heights_pt: ECMA-376's CT_GraphicalObjectFrame
+        // REQUIRES p:xfrm (minOccurs="1"), and python-pptx raises
+        // InvalidXmlError on exactly this edge (measured 1.0.2 —
+        // CT_GraphicalObjectFrame.xfrm is OneAndOnlyOne; its get_or_add_xfrm
+        // override never creates one). Honest refusal (INV-2): stichos does
+        // not fabricate geometry — repair the frame first. The non-extent
+        // fields (tableStyleId / firstRow / bandRow) still work on a bare
+        // table, so the refusal is scoped to the supplied dimensions.
+        if col_widths_pt.is_some() || row_heights_pt.is_some() {
+            let has_xfrm = if let XmlNode::Element { children, .. } = frame {
+                children.iter().any(|c| node_local(c) == "xfrm")
+            } else {
+                false
+            };
+            if !has_xfrm {
+                return Err(refuse(
+                    "target graphicFrame carries no <p:xfrm> — the frame extent cannot be re-synced to the grid sums (a bare table). ECMA-376 requires p:xfrm on a graphicFrame and python-pptx raises InvalidXmlError on this edge (measured 1.0.2); stichos does not fabricate geometry — repair the frame first".to_string(),
+                ));
+            }
+        }
+
+        // --- grid edits (scoped so the frame borrow is released before the
+        // --- extent sync below) ---
+        {
+            let tbl = find_first_tbl_mut(frame).expect("validated: frame carries a tbl");
+            if let Some(widths) = col_widths_pt {
+                let grid = tbl_grid_children_mut(tbl).ok_or_else(|| {
+                    Diagnostic::new(
+                        "OOX-E-042",
+                        Severity::Error,
+                        format!("{}: table on {} is not an element node", OP, slide_uri),
+                    )
+                })?;
+                for (gc, w) in grid.iter_mut().zip(widths.iter()) {
+                    if node_local(gc) != "gridCol" {
+                        continue;
+                    }
+                    if let XmlNode::Element { attributes, .. } = gc {
+                        set_attr(
+                            attributes,
+                            "w",
+                            ((w * EMU_PER_PT).round() as i64).to_string(),
+                        );
+                    }
+                }
+            }
+            if let Some(heights) = row_heights_pt {
+                if let XmlNode::Element { children, .. } = tbl {
+                    let mut r = 0usize;
+                    for tr in children.iter_mut() {
+                        if node_local(tr) != "tr" {
+                            continue;
+                        }
+                        if let Some(h) = heights.get(r) {
+                            if let XmlNode::Element { attributes, .. } = tr {
+                                set_attr(
+                                    attributes,
+                                    "h",
+                                    ((h * EMU_PER_PT).round() as i64).to_string(),
+                                );
+                            }
+                        }
+                        r += 1;
+                    }
+                }
+            }
+            // tblPr: firstRow/bandRow booleans + tableStyleId (first child —
+            // CT_TableProperties sequence: tableStyleId?, extLst?).
+            if first_row.is_some() || band_row.is_some() || style_id.is_some() {
+                let tblpr = ensure_tblpr_mut(tbl).ok_or_else(|| {
+                    Diagnostic::new(
+                        "OOX-E-042",
+                        Severity::Error,
+                        format!("{}: table on {} is not an element node", OP, slide_uri),
+                    )
+                })?;
+                if let XmlNode::Element {
+                    attributes,
+                    children: tpc,
+                    ..
+                } = tblpr
+                {
+                    set_boolean_attr(attributes, "firstRow", first_row);
+                    set_boolean_attr(attributes, "bandRow", band_row);
+                    if let Some(guid) = &style_id {
+                        match tpc.iter().position(|c| node_local(c) == "tableStyleId") {
+                            Some(i) => {
+                                if let XmlNode::Element { children: tsc, .. } = &mut tpc[i] {
+                                    tsc.retain(|c| !matches!(c, XmlNode::Text { .. }));
+                                    tsc.push(XmlNode::Text {
+                                        text: guid.clone(),
+                                        span: ByteSpan {
+                                            offset: 0,
+                                            length: 0,
+                                        },
+                                    });
+                                }
+                            }
+                            None => {
+                                let el = elem(
+                                    a_tag("tableStyleId"),
+                                    vec![],
+                                    vec![XmlNode::Text {
+                                        text: guid.clone(),
+                                        span: ByteSpan {
+                                            offset: 0,
+                                            length: 0,
+                                        },
+                                    }],
+                                );
+                                // tableStyleId precedes extLst (CT_TableProperties).
+                                let at = tpc
+                                    .iter()
+                                    .position(|c| node_local(c) == "extLst")
+                                    .unwrap_or(tpc.len());
+                                tpc.insert(at, el);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // --- frame-extent sync (python-pptx notify_width_changed /
+        // --- notify_height_changed): only the dimension that was supplied is
+        // --- recomputed — from the 1:1-validated vectors, which equal the
+        // --- post-edit grid sums. A frame WITHOUT <p:xfrm> was refused above
+        // --- (C5-remainder: python-pptx raises InvalidXmlError on that edge);
+        // --- an <p:xfrm> without <a:ext> still skips the sync — python-pptx
+        // --- would fabricate a zero-ext there, stichos does not (INV-2).
+        if col_widths_pt.is_some() || row_heights_pt.is_some() {
+            let cx = col_widths_pt.map(|ws| {
+                ws.iter()
+                    .map(|w| (w * EMU_PER_PT).round() as i64)
+                    .sum::<i64>()
+            });
+            let cy = row_heights_pt.map(|hs| {
+                hs.iter()
+                    .map(|h| (h * EMU_PER_PT).round() as i64)
+                    .sum::<i64>()
+            });
+            if let XmlNode::Element { children, .. } = frame {
+                if let Some(xfrm) = children.iter_mut().find(|c| node_local(c) == "xfrm") {
+                    if let XmlNode::Element { children: xch, .. } = xfrm {
+                        if let Some(ext) = xch.iter_mut().find(|c| node_local(c) == "ext") {
+                            if let XmlNode::Element { attributes, .. } = ext {
+                                if let Some(cx) = cx {
+                                    set_attr(attributes, "cx", cx.to_string());
+                                }
+                                if let Some(cy) = cy {
+                                    set_attr(attributes, "cy", cy.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        doc.mark_dirty();
+        Ok(Some(format!("pptx_set_table_props:{}", slide_uri)))
+    }
+
+    /// PptxSetParagraphProps (Wave C5, audit S5/G9; C5-remainder: bullets +
+    /// table-cell addressing): indent level / alignment / line spacing /
+    /// space before+after / buChar+buNone on a shape's (or a table cell's)
+    /// text-frame paragraph — python-pptx parity writes: `a:pPr/@lvl` +
+    /// `@algn` (default-removal for level 0), `a:lnSpc` (spcPct multiple OR
+    /// spcPts points, never both), `a:spcBef`/`a:spcAft` (spcPts
+    /// centipoints), `a:buChar`/`a:buNone` (the EG_TextBullet choice — at
+    /// most one member), all inserted at CT_TextParagraphProperties schema
+    /// order; the pPr itself is created as the paragraph's first child when
+    /// absent. `table_row`/`table_col` (C5-remainder) address the
+    /// `paragraph_index`-th paragraph of a table cell's txBody (python-pptx
+    /// `table.cell(r, c).text_frame.paragraphs[i]`); a graphicFrame target
+    /// WITHOUT them still refuses (never a silent reach into cell txBodies).
+    #[allow(clippy::too_many_arguments)]
+    fn op_pptx_set_paragraph_props(
+        &self,
+        parts: &mut BTreeMap<String, XmlDocument>,
+        slide_id: &str,
+        shape_id: &str,
+        paragraph_index: usize,
+        level: Option<u8>,
+        alignment: Option<&str>,
+        space_before_pt: Option<f64>,
+        space_after_pt: Option<f64>,
+        line_spacing: Option<f64>,
+        line_spacing_pt: Option<f64>,
+        bullet_char: Option<&str>,
+        bullet_none: Option<bool>,
+        table_row: Option<usize>,
+        table_col: Option<usize>,
+        order: &[String],
+        ir: Option<&Presentation>,
+    ) -> Result<Option<String>, Diagnostic> {
+        const OP: &str = "PptxSetParagraphProps";
+        let refuse = |reason: String| {
+            Diagnostic::new(
+                "OOX-E-096",
+                Severity::Error,
+                format!("{}: refusing — {}", OP, reason),
+            )
+        };
+        // A no-field "set" is ambiguous input — honest refusal, never a
+        // silent no-op (INV-2). table_row/table_col are ADDRESSING fields,
+        // not properties: they never count here (an addressing-only op still
+        // refuses — there is nothing to write).
+        if level.is_none()
+            && alignment.is_none()
+            && space_before_pt.is_none()
+            && space_after_pt.is_none()
+            && line_spacing.is_none()
+            && line_spacing_pt.is_none()
+            && bullet_char.is_none()
+            && bullet_none.is_none()
+        {
+            return Err(refuse(
+                "no property field supplied (level, alignment, space_before_pt, space_after_pt, line_spacing, line_spacing_pt, bullet_char, bullet_none) — nothing to write".to_string(),
+            ));
+        }
+        // Operand validation BEFORE any DOM touch (all-or-nothing batch).
+        if let Some(l) = level {
+            if l > 8 {
+                return Err(refuse(format!(
+                    "level {} out of range — ST_TextIndentLevelType allows 0..8",
+                    l
+                )));
+            }
+        }
+        // C5-remainder: the bullet group (buNone/buAutoNum/buChar/buBlip) is
+        // a schema CHOICE — at most one member per paragraph. A payload
+        // setting two bullet fields refuses (INV-2, before any mutation).
+        // bullet_none=false is NOT a bullet write (it removes buNone), so it
+        // never conflicts with bullet_char.
+        if let Some(c) = bullet_char {
+            let n = c.chars().count();
+            if n != 1 {
+                return Err(refuse(format!(
+                    "bullet_char '{}' has {} character(s) — ST_TextBulletChar's char attribute carries exactly ONE character",
+                    c, n
+                )));
+            }
+        }
+        if bullet_char.is_some() && bullet_none == Some(true) {
+            return Err(refuse(
+                "bullet_char and bullet_none=true are mutually exclusive — a paragraph carries AT MOST ONE bullet-group element (buNone/buAutoNum/buChar/buBlip)".to_string(),
+            ));
+        }
+        // C5-remainder: cell addressing — table_row and table_col must be
+        // supplied TOGETHER (half an address is ambiguous input).
+        if table_row.is_some() != table_col.is_some() {
+            return Err(refuse(
+                "table_row and table_col must be supplied together — half a cell address is ambiguous".to_string(),
+            ));
+        }
+        let algn = match alignment {
+            Some(a) => match map_paragraph_alignment(a) {
+                Some(v) => Some(v),
+                None => {
+                    return Err(refuse(format!(
+                        "unknown alignment '{}' — expected left, center, right, justify, distribute, thai_distribute (or the OOXML values l, ctr, r, just, dist, thaiDist, justLow)",
+                        a
+                    )))
+                }
+            },
+            None => None,
+        };
+        if line_spacing.is_some() && line_spacing_pt.is_some() {
+            return Err(refuse(
+                "line_spacing (multiple) and line_spacing_pt (points) are mutually exclusive — a:lnSpc carries EITHER spcPct OR spcPts, never both".to_string(),
+            ));
+        }
+        let spc_pct_val = match line_spacing {
+            Some(m) => {
+                if !(0.0..=MAX_LINE_SPACING_MULTIPLE).contains(&m) {
+                    return Err(refuse(format!(
+                        "line_spacing {} out of range — python-pptx allows 0.0..132.0 multiples",
+                        m
+                    )));
+                }
+                Some((m * 100000.0).round() as i64)
+            }
+            None => None,
+        };
+        let check_pt = |name: &str, pt: f64| -> Result<i64, Diagnostic> {
+            if !(0.0..=MAX_SPACING_PT).contains(&pt) {
+                return Err(refuse(format!(
+                    "{} {} out of range — python-pptx allows 0.0..1584.0 pt",
+                    name, pt
+                )));
+            }
+            Ok((pt * 100.0).round() as i64)
+        };
+        let spc_bef_val = match space_before_pt {
+            Some(pt) => Some(check_pt("space_before_pt", pt)?),
+            None => None,
+        };
+        let spc_aft_val = match space_after_pt {
+            Some(pt) => Some(check_pt("space_after_pt", pt)?),
+            None => None,
+        };
+        let spc_pts_val = match line_spacing_pt {
+            Some(pt) => Some(check_pt("line_spacing_pt", pt)?),
+            None => None,
+        };
+
+        let slide_uri = self.resolve_slide(slide_id, order, ir, OP)?;
+        let ir_slide = self.ir_slide_for(ir, &slide_uri, order).cloned();
+        let doc = parts
+            .get_mut(&slide_uri)
+            .ok_or_else(|| slide_not_parsed(&slide_uri))?;
+
+        // Resolve the target paragraph — inside a table cell when
+        // table_row/table_col are supplied (C5-remainder addressing),
+        // otherwise directly under the shape's own txBody.
+        let p = if table_row.is_some() && table_col.is_some() {
+            let (row, col) = (table_row.unwrap(), table_col.unwrap());
+            // The shape must carry a table (OOX-E-066 — the cell-ops code).
+            let tbl =
+                self.resolve_table_mut(doc, &slide_uri, Some(shape_id), ir_slide.as_ref(), OP)?;
+            let (rows, cols) = table_dims(tbl);
+            let cell = find_cell_mut(tbl, row, col).ok_or_else(|| {
+                Diagnostic::new(
+                    "OOX-E-042",
+                    Severity::Error,
+                    format!(
+                        "{}: cell ({}, {}) out of range on {} (rows={}, cols={})",
+                        OP, row, col, slide_uri, rows, cols
+                    ),
+                )
+            })?;
+            // The paragraph must EXIST within the cell's txBody (the op edits
+            // properties, never creates paragraphs): index against the
+            // txBody's direct a:p children, the python-pptx
+            // `cell.text_frame.paragraphs` indexing.
+            let count = frame_paragraph_count(cell);
+            if paragraph_index >= count {
+                return Err(refuse(format!(
+                    "paragraph_index {} out of range — cell ({}, {}) on shape '{}' has {} paragraph(s)",
+                    paragraph_index, row, col, shape_id, count
+                )));
+            }
+            find_frame_paragraph_mut(cell, paragraph_index)
+                .expect("validated: paragraph_index within range")
+        } else {
+            let shape = self.resolve_shape_mut(doc, shape_id, ir_slide.as_ref(), OP)?;
+            // A graphicFrame target WITHOUT cell addressing still refuses —
+            // the op never silently reaches into cell txBodies (C5's refusal,
+            // now pointing at the addressing fields instead of declaring
+            // cell paragraphs out of scope).
+            if node_local(shape) == "graphicFrame" {
+                return Err(refuse(format!(
+                    "target shape '{}' is a graphicFrame — table-cell paragraphs need explicit cell addressing: supply table_row + table_col (the python-pptx table.cell(r, c) indices) alongside the shape_id",
+                    shape_id
+                )));
+            }
+            let count = frame_paragraph_count(shape);
+            if paragraph_index >= count {
+                return Err(refuse(format!(
+                    "paragraph_index {} out of range — shape '{}' has {} paragraph(s)",
+                    paragraph_index, shape_id, count
+                )));
+            }
+            find_frame_paragraph_mut(shape, paragraph_index)
+                .expect("validated: paragraph_index within range")
+        };
+        let ppr = ensure_ppr_mut(p).ok_or_else(|| {
+            refuse(format!(
+                "paragraph at index {} on shape '{}' is not an element node",
+                paragraph_index, shape_id
+            ))
+        })?;
+
+        if let XmlNode::Element {
+            attributes,
+            children: ppc,
+            ..
+        } = ppr
+        {
+            // level → @lvl (python-pptx default-removal: 0 removes the
+            // attribute, n > 0 writes lvl="n").
+            if let Some(l) = level {
+                if l == 0 {
+                    attributes.retain(|k, _| k.qname() != "lvl");
+                } else {
+                    set_attr(attributes, "lvl", l.to_string());
+                }
+            }
+            // alignment → @algn (OOXML value).
+            if let Some(a) = algn {
+                set_attr(attributes, "algn", a.to_string());
+            }
+            // Spacing: a supplied field REPLACES any existing lnSpc/spcBef/
+            // spcAft wholesale (python-pptx's setters remove the old element
+            // first — spcPct and spcPts never coexist inside one lnSpc).
+            // Children land at CT_TextParagraphProperties schema order.
+            let mut put = |local: &'static str, child: Option<(&'static str, i64)>| {
+                ppc.retain(|c| node_local(c) != local);
+                if let Some((cl, cv)) = child {
+                    let el = elem(
+                        a_tag(local),
+                        vec![],
+                        vec![elem(a_tag(cl), vec![("val", cv.to_string())], vec![])],
+                    );
+                    let rank = ordered_rank(PPR_ORDER, local);
+                    let at = ppc
+                        .iter()
+                        .position(|c| ordered_rank(PPR_ORDER, &node_local(c)) > rank)
+                        .unwrap_or(ppc.len());
+                    ppc.insert(at, el);
+                }
+            };
+            if line_spacing.is_some() || line_spacing_pt.is_some() {
+                let child = spc_pct_val
+                    .map(|v| ("spcPct", v))
+                    .or(spc_pts_val.map(|v| ("spcPts", v)));
+                put("lnSpc", child);
+            }
+            if space_before_pt.is_some() {
+                put("spcBef", spc_bef_val.map(|v| ("spcPts", v)));
+            }
+            if space_after_pt.is_some() {
+                put("spcAft", spc_aft_val.map(|v| ("spcPts", v)));
+            }
+            // C5-remainder: bullet writes. EG_TextBullet is a schema CHOICE
+            // (at most one of buNone/buAutoNum/buChar/buBlip): a supplied
+            // bullet REPLACES any existing bullet-type element; the
+            // independent buClr/buSz*/buFont* groups stay untouched. The
+            // element lands at its PPR_ORDER slot (after the spacing
+            // elements, before tabLst/defRPr/extLst). bullet_none=false
+            // removes an existing buNone and NOTHING else (the
+            // element-form analogue of the firstRow/bandRow default-removal).
+            if bullet_char.is_some() || bullet_none == Some(true) {
+                ppc.retain(|c| {
+                    !matches!(
+                        node_local(c).as_str(),
+                        "buNone" | "buAutoNum" | "buChar" | "buBlip"
+                    )
+                });
+                let (local, attrs): (&'static str, Vec<(&str, String)>) = match bullet_char {
+                    Some(c) => ("buChar", vec![("char", escape_xml_attr(c))]),
+                    None => ("buNone", vec![]),
+                };
+                let el = elem(a_tag(local), attrs, vec![]);
+                let rank = ordered_rank(PPR_ORDER, local);
+                let at = ppc
+                    .iter()
+                    .position(|c| ordered_rank(PPR_ORDER, &node_local(c)) > rank)
+                    .unwrap_or(ppc.len());
+                ppc.insert(at, el);
+            } else if bullet_none == Some(false) {
+                ppc.retain(|c| node_local(c) != "buNone");
+            }
+        }
+        doc.mark_dirty();
+        Ok(Some(format!(
+            "pptx_set_paragraph_props:{}:{}",
+            slide_uri, shape_id
+        )))
+    }
+
+    /// PptxAddChart: add a native chart to a slide (Wave C7a — audit
+    /// 03-python-pptx V11; C7b completes the type matrix). Creates the chart
+    /// part (`ppt/charts/chartN.xml`), its CT Override, the slide→chart rel,
+    /// and the `<p:graphicFrame>` carrying `<c:chart r:id>`. The full contract
+    /// (the 32-type mapping table, emitted structure, geometry defaults,
+    /// refused types, C7b formatting) is documented on the PatchOp variant.
+    /// Operand refusals — unknown/unmappable chart_type, empty series list,
+    /// empty categories (category families), values/categories length
+    /// mismatch, missing/mismatched x_values/bubble_sizes (scatter/bubble),
+    /// non-finite values, negative/zero geometry — all refuse `OOX-E-098`
+    /// (INV-2 honesty, never a silently coerced chart).
+    #[allow(clippy::too_many_arguments)]
+    fn op_pptx_add_chart(
+        &self,
+        parts: &mut BTreeMap<String, XmlDocument>,
+        slide_id: &str,
+        chart_type: &str,
+        title: Option<&str>,
+        categories: &[String],
+        series: &[PptxChartSeries],
+        x_pt: Option<f64>,
+        y_pt: Option<f64>,
+        width_pt: Option<f64>,
+        height_pt: Option<f64>,
+        legend: Option<bool>,
+        legend_position: Option<&str>,
+        category_axis_title: Option<&str>,
+        value_axis_title: Option<&str>,
+        order: &[String],
+        ir: Option<&Presentation>,
+        ctx: &mut PkgCtx,
+    ) -> Result<Option<String>, Diagnostic> {
+        const OP: &str = "PptxAddChart";
+        let refuse = |reason: String| {
+            Diagnostic::new(
+                "OOX-E-098",
+                Severity::Error,
+                format!("{}: refusing — {}", OP, reason),
+            )
+        };
+
+        let spec = parse_chart_spec(chart_type).ok_or_else(|| {
+            refuse(format!(
+                "unknown or unsupported chart_type '{}' — supported types are the snake_case \
+                 names of the python-pptx XL_CHART_TYPE members stichos can round-trip: \
+                 column_clustered/column_stacked/column_stacked_100, bar_clustered/bar_stacked/ \
+                 bar_stacked_100, area/area_stacked/area_stacked_100, line/line_markers/ \
+                 line_stacked/line_markers_stacked/line_stacked_100/line_markers_stacked_100, \
+                 pie/pie_exploded, doughnut/doughnut_exploded, radar/radar_markers/radar_filled, \
+                 xy_scatter/xy_scatter_lines/xy_scatter_lines_no_markers/xy_scatter_smooth/ \
+                 xy_scatter_smooth_no_markers, bubble/bubble_three_d_effect, \
+                 three_d_area/three_d_area_stacked/three_d_area_stacked_100. The surface/stock/ \
+                 3D-bar/line/pie/cone/cylinder/pyramid/of-pie members are refused: python-pptx \
+                 1.0.2 can neither create nor read them back (PlotFactory: 'unsupported plot \
+                 type'), so a create→read-back round-trip is impossible (INV-2 honesty).",
+                chart_type
+            ))
+        })?;
+
+        if series.is_empty() {
+            return Err(refuse(
+                "empty series list — a chart needs at least one series".to_string(),
+            ));
+        }
+        // Category families need a non-empty shared category axis; scatter/
+        // bubble carry their x-axis in the per-series `x_values` instead.
+        let xy_data = matches!(spec.data, SeriesData::Xy | SeriesData::Bubble);
+        if !xy_data && categories.is_empty() {
+            return Err(refuse(
+                "empty categories — a chart needs at least one category".to_string(),
+            ));
+        }
+        for (i, ser) in series.iter().enumerate() {
+            if ser.values.is_empty() {
+                return Err(refuse(format!(
+                    "series {} ('{}') has no values",
+                    i, ser.name
+                )));
+            }
+            // Length contract depends on the data kind.
+            let expected_len = if xy_data {
+                match &ser.x_values {
+                    Some(xv) if !xv.is_empty() => xv.len(),
+                    _ => {
+                        return Err(refuse(format!(
+                            "series {} ('{}') is a {} chart and needs a non-empty `x_values` \
+                             list (the x-axis); got {:?}",
+                            i,
+                            ser.name,
+                            if spec.data == SeriesData::Bubble {
+                                "bubble"
+                            } else {
+                                "scatter"
+                            },
+                            ser.x_values
+                        )));
+                    }
+                }
+            } else {
+                categories.len()
+            };
+            if ser.values.len() != expected_len {
+                return Err(refuse(format!(
+                    "series {} ('{}') has {} values but the {} — the lengths must match",
+                    i,
+                    ser.name,
+                    ser.values.len(),
+                    if xy_data {
+                        format!("series has {} x_values", expected_len)
+                    } else {
+                        format!("the chart has {} categories", categories.len())
+                    }
+                )));
+            }
+            // Bubble sizes: required for bubble, length-checked against values.
+            if spec.data == SeriesData::Bubble {
+                match &ser.bubble_sizes {
+                    Some(bs) if bs.len() == ser.values.len() => {}
+                    Some(bs) => {
+                        return Err(refuse(format!(
+                            "series {} ('{}') has {} bubble_sizes but {} values — the lengths must match",
+                            i,
+                            ser.name,
+                            bs.len(),
+                            ser.values.len()
+                        )));
+                    }
+                    None => {
+                        return Err(refuse(format!(
+                            "series {} ('{}') is a bubble chart and needs a `bubble_sizes` list",
+                            i, ser.name
+                        )));
+                    }
+                }
+            }
+            // Finiteness: values, x_values, bubble_sizes.
+            for (j, v) in ser.values.iter().enumerate() {
+                if !v.is_finite() {
+                    return Err(refuse(format!(
+                        "series {} ('{}') value {} is not finite",
+                        i, ser.name, j
+                    )));
+                }
+            }
+            if let Some(xv) = &ser.x_values {
+                for (j, v) in xv.iter().enumerate() {
+                    if !v.is_finite() {
+                        return Err(refuse(format!(
+                            "series {} ('{}') x_value {} is not finite",
+                            i, ser.name, j
+                        )));
+                    }
+                }
+            }
+            if let Some(bs) = &ser.bubble_sizes {
+                for (j, v) in bs.iter().enumerate() {
+                    if !v.is_finite() {
+                        return Err(refuse(format!(
+                            "series {} ('{}') bubble_size {} is not finite",
+                            i, ser.name, j
+                        )));
+                    }
+                }
+            }
+        }
+
+        // Geometry (points → EMU). x/y accept 0 (a chart at the slide edge);
+        // width/height must be strictly positive. NaN fails every comparison
+        // below (unreachable via the JSON wire — serde_json rejects it — but
+        // honest for the Rust API).
+        let (x_emu, y_emu, cx_emu, cy_emu) = {
+            let x = x_pt.unwrap_or(DEFAULT_CHART_X_PT);
+            let y = y_pt.unwrap_or(DEFAULT_CHART_Y_PT);
+            let w = width_pt.unwrap_or(DEFAULT_CHART_W_PT);
+            let h = height_pt.unwrap_or(DEFAULT_CHART_H_PT);
+            if !(x >= 0.0) || !(y >= 0.0) {
+                return Err(refuse(
+                    "negative x_pt/y_pt — refusing (a chart frame position cannot be negative)"
+                        .to_string(),
+                ));
+            }
+            if !(w > 0.0) || !(h > 0.0) {
+                return Err(refuse(
+                    "zero or negative width_pt/height_pt — refusing (a chart frame needs a positive extent)".to_string(),
+                ));
+            }
+            (
+                (x * EMU_PER_PT).round() as i64,
+                (y * EMU_PER_PT).round() as i64,
+                (w * EMU_PER_PT).round() as i64,
+                (h * EMU_PER_PT).round() as i64,
+            )
+        };
+
+        let slide_uri = self.resolve_slide(slide_id, order, ir, OP)?;
+        let doc = parts
+            .get_mut(&slide_uri)
+            .ok_or_else(|| slide_not_parsed(&slide_uri))?;
+
+        // New chart part + CT Override. python-pptx ALWAYS Overrides a chart
+        // part even though the `.xml` Default exists (the Override is what
+        // makes the part a chart, not generic XML) — mirrored here.
+        let n = self.next_free_chart_number(ctx);
+        let chart_uri = format!("ppt/charts/chart{}.xml", n);
+        let fmt = ChartFormat {
+            legend,
+            legend_position,
+            category_axis_title,
+            value_axis_title,
+        };
+        let chart_bytes = build_chart_part_xml(&spec, title, categories, series, &fmt);
+        ctx.new_parts
+            .insert(chart_uri.clone(), (CHART_CT.to_string(), chart_bytes));
+        ctx.ct_add
+            .push((format!("/{}", chart_uri), CHART_CT.to_string()));
+
+        // Slide → chart rel (append-only, next free rId).
+        let rid = next_rid(self.package, &slide_uri, ctx);
+        ctx.rels_add
+            .entry(slide_uri.clone())
+            .or_default()
+            .push(RelsEntry {
+                id: rid.clone(),
+                rel_type: REL_CHART.to_string(),
+                target: rel_target_between(&slide_uri, &chart_uri),
+                mode: None,
+            });
+
+        // graphicFrame into the spTree — frame id/name follow the
+        // python-pptx convention (id = max cNvPr id + 1, name = "Chart {id-1}").
+        let id = max_cnvpr_id(&doc.root) + 1;
+        let gf = build_chart_graphic_frame(id, &rid, x_emu, y_emu, cx_emu, cy_emu);
+        let tree = find_sp_tree_mut(&mut doc.root).ok_or_else(|| no_sp_tree(OP, &slide_uri))?;
+        if let Some(ch) = children_mut(tree) {
+            ch.push(gf);
+        }
+        doc.mark_dirty();
+
+        Ok(Some(format!("pptx_add_chart:{}:{}", slide_uri, chart_uri)))
+    }
+
+    /// Next free `ppt/charts/chartN.xml` number (W5 `next_free_slide_number`
+    /// pattern: package parts AND batch-queued new parts count, so a batch
+    /// adding two charts gets chart1 + chart2).
+    fn next_free_chart_number(&self, ctx: &PkgCtx) -> usize {
+        let mut max_n = 0usize;
+        let uris: Vec<String> = self
+            .package
+            .parts
+            .iter()
+            .map(|p| p.uri.clone())
+            .chain(ctx.new_parts.keys().cloned())
+            .collect();
+        for uri in uris {
+            if let Some(rest) = uri.strip_prefix("ppt/charts/chart") {
+                if let Some(num) = rest.strip_suffix(".xml") {
+                    if let Ok(n) = num.parse::<usize>() {
+                        max_n = max_n.max(n);
+                    }
+                }
+            }
+        }
+        max_n + 1
+    }
+
+    /// C2 (audit W22): core document properties — merge edit of
+    /// `docProps/core.xml` into the batch-shared core doc.  Refuses
+    /// `OOX-E-090` on a no-fields op, an invalid W3CDTF date, or a
+    /// missing/unparseable core part (this route never fabricates the part).
+    fn op_set_core_props(
+        &self,
+        op: &PatchOp,
+        core_doc: &mut Option<XmlDocument>,
+    ) -> Result<Option<String>, Diagnostic> {
+        let patch = super::core_props::CorePropsPatch::from_op(op)?;
+        if core_doc.is_none() {
+            *core_doc = Some(super::core_props::load_core_doc(self.package)?);
+        }
+        let doc = core_doc.as_mut().expect("core doc set above");
+        super::core_props::apply_to_dom(doc, &patch)?;
+        Ok(None)
+    }
+
     // -----------------------------------------------------------------------
     // Legacy span-mutation route (ReplaceText / Insert / Delete / Track*)
     // -----------------------------------------------------------------------
@@ -4815,14 +7864,24 @@ impl<'a> PptxPatchWriter<'a> {
     fn route_ops(
         &self,
         parts: &BTreeMap<String, XmlDocument>,
+        slide_order: &[String],
+        ir: Option<&Presentation>,
     ) -> Result<BTreeMap<String, Vec<SpanMutation>>, Vec<Diagnostic>> {
         let mut diags = Vec::new();
         let mut mutations_by_part: BTreeMap<String, Vec<SpanMutation>> = BTreeMap::new();
 
         for op in &self.ops {
             match op {
-                PatchOp::ReplaceText { elem, old: _, new } => {
-                    match self.route_replace_text(elem, new, parts, &mut mutations_by_part) {
+                PatchOp::ReplaceText { elem, old, new } => {
+                    match self.route_replace_text(
+                        elem,
+                        old,
+                        new,
+                        parts,
+                        slide_order,
+                        ir,
+                        &mut mutations_by_part,
+                    ) {
                         Ok(_) => {}
                         Err(e) => diags.extend(e),
                     }
@@ -4833,11 +7892,19 @@ impl<'a> PptxPatchWriter<'a> {
                         Err(e) => diags.extend(e),
                     }
                 }
-                PatchOp::Delete { elem } => {
-                    match self.route_delete(elem, parts, &mut mutations_by_part) {
-                        Ok(_) => {}
-                        Err(e) => diags.extend(e),
-                    }
+                // G8/OD7 delete-family audit: the generic physical-id delete
+                // route is REFUSED on pptx (INV-2: honest refusal, never a
+                // corruption accept).  Its `id`/`w:id` attribute matching can
+                // only resolve to nodes whose removal corrupts the deck —
+                // `<p:cNvPr>` is a REQUIRED child of every nv*Pr (removing it
+                // yields python-pptx `InvalidXmlError`), while `<p:sldId>` /
+                // `<p:cTn>` are structural — and pptx inspect emits IR ids
+                // that never match a physical attribute anyway.  The dedicated
+                // W5 ops (pptx_delete_shape / pptx_delete_slide /
+                // pptx_delete_table) carry proper target resolution plus the
+                // media/chart/notes cascade and are the honest delete surface.
+                PatchOp::Delete { .. } => {
+                    diags.push(unroutable_op_diag(op, "pptx"));
                 }
                 PatchOp::SetRunProps { .. } => {
                     // Not applicable to pptx — skip with warning.
@@ -4856,7 +7923,8 @@ impl<'a> PptxPatchWriter<'a> {
                     ));
                 }
                 PatchOp::SetCellRich { .. } => {
-                    // Spreadsheet operation — not applicable to pptx.
+                    // A1 (INV-2): spreadsheet op — honest refusal, never a silent skip.
+                    diags.push(unroutable_op_diag(op, "pptx"));
                 }
                 PatchOp::TrackInsert { anchor, kind, .. } => {
                     match self.route_track_insert(anchor, kind, parts, &mut mutations_by_part) {
@@ -4864,11 +7932,14 @@ impl<'a> PptxPatchWriter<'a> {
                         Err(e) => diags.extend(e),
                     }
                 }
-                PatchOp::TrackDelete { elem, .. } => {
-                    match self.route_track_delete(elem, parts, &mut mutations_by_part) {
-                        Ok(_) => {}
-                        Err(e) => diags.extend(e),
-                    }
+                // G8/OD7 delete-family audit: same refusal as `Delete` above —
+                // and note the old route_track_delete emitted a plain
+                // DeleteNode mutation anyway (no tracked-delete semantics), so
+                // accepting it would have been doubly dishonest.  TrackDelete
+                // is also policy-denied (DeletePart) before this point under
+                // the default policy; the arm refuses for custom-policy callers.
+                PatchOp::TrackDelete { .. } => {
+                    diags.push(unroutable_op_diag(op, "pptx"));
                 }
                 // Structural PPTX ops — applied as DOM edits in write().
                 PatchOp::SetShapeProps { .. }
@@ -4890,10 +7961,22 @@ impl<'a> PptxPatchWriter<'a> {
                 | PatchOp::PptxAddTableCol { .. }
                 | PatchOp::PptxSetTableCellProps { .. }
                 | PatchOp::PptxAddRunText { .. }
-                | PatchOp::PptxSetPictureCrop { .. } => {}
+                | PatchOp::PptxSetPictureCrop { .. }
+                // Wave C5: table/paragraph property parity — slide-DOM
+                // surgery in write().
+                | PatchOp::PptxSetTableProps { .. }
+                | PatchOp::PptxSetParagraphProps { .. }
+                // Wave C7a: chart creation — new chart part + graphicFrame +
+                // rel + CT override in write().
+                | PatchOp::PptxAddChart { .. }
+                // C2 (audit W22): core-props merge edit — docProps/core.xml
+                // DOM surgery in write() (batch-shared core doc).
+                | PatchOp::SetCoreProps { .. }
+                // C3 (audit W10/R22/G2): run hyperlink — slide-DOM surgery
+                // (a:hlinkClick + external rel) in write().
+                | PatchOp::AddHyperlink { .. } => {}
                 PatchOp::SetStyle { .. }
                 | PatchOp::AssignStyle { .. }
-                | PatchOp::AddHyperlink { .. }
                 | PatchOp::SetCellStyle { .. }
                 | PatchOp::SetFreezePane { .. }
                 | PatchOp::SetRowColDim { .. }
@@ -4921,7 +8004,9 @@ impl<'a> PptxPatchWriter<'a> {
                 | PatchOp::InsertCols { .. }
                 | PatchOp::DeleteCols { .. }
                 | PatchOp::SortRange { .. } => {
-                    // DOCX/XLSX-specific ops — not applicable to pptx.
+                    // A1 (INV-2): DOCX/XLSX-specific ops are an honest refusal,
+                    // never a silent skip — the batch must fail with a diagnostic.
+                    diags.push(unroutable_op_diag(op, "pptx"));
                 }
                 PatchOp::XmlPatch { .. } => {
                     // W8 escape hatch — already applied by the executor's
@@ -4941,9 +8026,22 @@ impl<'a> PptxPatchWriter<'a> {
                 | PatchOp::DocxAddNote { .. }
                 | PatchOp::DocxReplyComment { .. }
                 | PatchOp::DocxResolveComment { .. }
+                | PatchOp::DocxAddComment { .. }
                 | PatchOp::DocxSetListProps { .. }
                 | PatchOp::DocxSetStyleExt { .. }
-                | PatchOp::DocxSetCellProps { .. } => {}
+                | PatchOp::DocxSetCellProps { .. }
+                | PatchOp::DocxSetParaProps { .. }
+                // C4 (audit C7/C12): docx section-append + style-delete.
+                | PatchOp::DocxAddSection { .. }
+                | PatchOp::DocxDeleteStyle { .. }
+                // B5/B6 (workplan 2026-12-30): table-level props + nested
+                // tables — DOCX-scoped, same honest refusal as the family.
+                | PatchOp::DocxSetTableProps { .. }
+                | PatchOp::DocxAddNestedTable { .. } => {
+                    // A1 (INV-2): DOCX-specific ops are an honest refusal,
+                    // never a silent skip.
+                    diags.push(unroutable_op_diag(op, "pptx"));
+                }
             }
         }
 
@@ -4955,26 +8053,133 @@ impl<'a> PptxPatchWriter<'a> {
     }
 
     /// Route ReplaceText op.
+    ///
+    /// Id resolution (G2/P1 — the mirrored reader-id index, docx/ODF/xlsx
+    /// precedent): a physically-present XML `id`/`w:id` attribute is tried
+    /// first, then the reader-minted `id-…` ids — BOTH id systems inspect
+    /// emits (the `--detail full` surface id = the IR element id, and the
+    /// `--ids` tagged-tree id = the `ir_convert` shape-derived id) — resolved
+    /// to the shape's span in its slide part via the IR element ordinal.
+    ///
+    /// Corruption guard (G2 follow-up, reverify P1 class): a resolved target
+    /// WITHOUT a text carrier (no `w:t`/`a:t` or text node in its subtree —
+    /// e.g. an empty title placeholder, a `p:cNvPr` matched by its numeric
+    /// `@id`) must never reach `apply_element_text`, whose fallback branch
+    /// injects a RAW text child at the element level (schema-invalid, e.g.
+    /// `<p:sp>ALPHA</p:sp>`, invisible to python-pptx read-backs).  Such
+    /// targets refuse honestly with OOX-E-100 — no mutation, no output.
+    ///
+    /// `old` validation (G5/D4 — report 04 §4.4): a non-empty `old` must
+    /// EQUAL the resolved target's reader-computed current text (the
+    /// `a:t` concatenation `extract_text_recursive` produces — the reader's
+    /// shape-text semantics); a mismatch refuses GP-E-013 (naming the element
+    /// id, the expected and the actual text) at BOTH resolution stages
+    /// instead of blindly overwriting.  An empty `old` is the documented
+    /// unconditional-set form (validation skipped).
     fn route_replace_text(
         &self,
         elem: &ElementId,
+        old: &str,
         new: &str,
         parts: &BTreeMap<String, XmlDocument>,
+        slide_order: &[String],
+        ir: Option<&Presentation>,
         mutations_by_part: &mut BTreeMap<String, Vec<SpanMutation>>,
     ) -> Result<(), Vec<Diagnostic>> {
+        // 1. Physical XML id search (the pre-G2 behaviour) — guarded: the
+        //    first matched node wins (unchanged), but a match WITHOUT a text
+        //    carrier refuses instead of corrupting.
         for (part_uri, doc) in parts {
-            if let Some(span) = self.find_element_span(doc, elem) {
+            if let Some(node) = self.find_node_by_id(&doc.root, elem) {
+                if !node_has_text_carrier(node) {
+                    return Err(vec![element_not_text_editable_diag(elem)]);
+                }
+                if let Err(d) = validate_replace_text_old(elem, old, node) {
+                    return Err(vec![d]);
+                }
                 mutations_by_part
                     .entry(part_uri.clone())
                     .or_default()
                     .push(SpanMutation {
-                        span,
+                        span: node_byte_span(node),
                         kind: MutationKind::ReplaceText(new.to_string()),
                     });
                 return Ok(());
             }
         }
-        Ok(())
+        // 2. Reader-minted `id-…` ids (surface + tagged-tree systems).
+        if elem.as_str().starts_with("id-") {
+            if let Some(ir) = ir {
+                if let Some((part_uri, node)) =
+                    self.resolve_ir_text_target(elem, parts, slide_order, ir)
+                {
+                    if !node_has_text_carrier(node) {
+                        return Err(vec![element_not_text_editable_diag(elem)]);
+                    }
+                    if let Err(d) = validate_replace_text_old(elem, old, node) {
+                        return Err(vec![d]);
+                    }
+                    let span = node_byte_span(node);
+                    mutations_by_part
+                        .entry(part_uri)
+                        .or_default()
+                        .push(SpanMutation {
+                            span,
+                            kind: MutationKind::ReplaceText(new.to_string()),
+                        });
+                    return Ok(());
+                }
+            }
+        }
+        // A1/D1 (INV-2): unmatched element — honest refusal, never a silent
+        // no-op (the pre-D1 behaviour returned Ok(()) with zero mutations).
+        Err(vec![element_not_found_diag(elem)])
+    }
+
+    /// Resolve a reader-minted `id-…` element id to `(part_uri, node)` — the
+    /// pptx analogue of the xlsx `CellIdIndex` / docx `IrIndex` mirrored
+    /// reader-id index (G2/P1).  The caller applies the text-carrier guard
+    /// (`node_has_text_carrier`) before pushing the mutation.
+    ///
+    /// Accepts BOTH inspect-emitted id systems, using the same ordinal mapping
+    /// `resolve_shape_mut` relies on (IR `slide.elements` ordinal ↔ shape
+    /// ordinal in the slide's `spTree`):
+    ///  * the `--detail full` surface id — the IR element's own `id`
+    ///    (`ElementId::derive("slidestext"|"slideimage"|…, …)` in the reader);
+    ///  * the `--ids` tagged-tree id — the `ir_convert::build_slide_node`
+    ///    derivation `ElementId::derive("shape", &["shape:<kind>"], el)`
+    ///    (re-checked via `shape_derived_id`).
+    ///
+    /// Slide-level ids are NOT text-editable and do not resolve here (an
+    /// honest OOX-E-081 refusal, same as any unknown id).
+    fn resolve_ir_text_target<'p>(
+        &self,
+        elem: &ElementId,
+        parts: &'p BTreeMap<String, XmlDocument>,
+        slide_order: &[String],
+        ir: &Presentation,
+    ) -> Option<(String, &'p XmlNode)> {
+        let sid = elem.as_str();
+        for (idx, slide) in ir.slides.iter().enumerate() {
+            let Some(part_uri) = slide_order.get(idx) else {
+                continue;
+            };
+            let Some(doc) = parts.get(part_uri) else {
+                continue;
+            };
+            let Some(ord) = slide
+                .elements
+                .iter()
+                .position(|el| el.id.to_string() == sid || shape_derived_id(el, sid))
+            else {
+                continue;
+            };
+            let mut count = 0usize;
+            if let Some(node) = nth_shape(&doc.root, &mut count, ord) {
+                return Some((part_uri.clone(), node));
+            }
+        }
+        None
     }
 
     /// Route Insert op.
@@ -4998,30 +8203,17 @@ impl<'a> PptxPatchWriter<'a> {
                 return Ok(());
             }
         }
-        Ok(())
+        // A1/D1 (INV-2): unmatched anchor — honest refusal, never a silent
+        // no-op.
+        Err(vec![element_not_found_diag(anchor)])
     }
 
-    /// Route Delete op.
-    fn route_delete(
-        &self,
-        elem: &ElementId,
-        parts: &BTreeMap<String, XmlDocument>,
-        mutations_by_part: &mut BTreeMap<String, Vec<SpanMutation>>,
-    ) -> Result<(), Vec<Diagnostic>> {
-        for (part_uri, doc) in parts {
-            if let Some(span) = self.find_element_span(doc, elem) {
-                mutations_by_part
-                    .entry(part_uri.clone())
-                    .or_default()
-                    .push(SpanMutation {
-                        span,
-                        kind: MutationKind::DeleteNode,
-                    });
-                return Ok(());
-            }
-        }
-        Ok(())
-    }
+    // G8/OD7 delete-family audit: `route_delete` / `route_track_delete` were
+    // REMOVED — both matched physical `id`/`w:id` attributes and emitted a
+    // plain DeleteNode mutation, which on pptx can only corrupt the deck
+    // (required `<p:cNvPr>` children, structural `<p:sldId>`/`<p:cTn>`).
+    // The route_ops match arms now refuse both ops honestly (OOX-E-080);
+    // see the comments there.
 
     /// Route TrackInsert op.
     fn route_track_insert(
@@ -5044,29 +8236,9 @@ impl<'a> PptxPatchWriter<'a> {
                 return Ok(());
             }
         }
-        Ok(())
-    }
-
-    /// Route TrackDelete op.
-    fn route_track_delete(
-        &self,
-        elem: &ElementId,
-        parts: &BTreeMap<String, XmlDocument>,
-        mutations_by_part: &mut BTreeMap<String, Vec<SpanMutation>>,
-    ) -> Result<(), Vec<Diagnostic>> {
-        for (part_uri, doc) in parts {
-            if let Some(span) = self.find_element_span(doc, elem) {
-                mutations_by_part
-                    .entry(part_uri.clone())
-                    .or_default()
-                    .push(SpanMutation {
-                        span,
-                        kind: MutationKind::DeleteNode,
-                    });
-                return Ok(());
-            }
-        }
-        Ok(())
+        // A1/D1 (INV-2): unmatched anchor — honest refusal, never a silent
+        // no-op.
+        Err(vec![element_not_found_diag(anchor)])
     }
 
     /// Surgical Override add/remove in [Content_Types].xml.
@@ -5195,6 +8367,106 @@ fn after_locals_index(children: &[XmlNode], before: &[&str]) -> usize {
     pos
 }
 
+/// A1/D1 (INV-2): the Error diagnostic for a legacy span route whose element
+/// target matched nothing — the batch is refused instead of reporting a
+/// silent no-op (mirrors the docx/xlsx writers' `element_not_found_diag`).
+/// The D1 audit found these five legacy pptx span routes (ReplaceText /
+/// Insert / Delete / TrackInsert / TrackDelete) returning `Ok(())` with zero
+/// mutations and zero diagnostics on an unmatched id — the V4 silent-accept
+/// class that Wave A fixed in the docx/xlsx writers and the executor
+/// catch-alls but which this route table still carried.
+fn element_not_found_diag(elem: &ElementId) -> Diagnostic {
+    Diagnostic::new(
+        "OOX-E-081",
+        Severity::Error,
+        format!(
+            "Element '{}' not found in the target part — refusing a silent no-op",
+            elem.as_str()
+        ),
+    )
+}
+
+/// G2 follow-up (reverify P1 corruption class): the id DID resolve to a real
+/// element, but the element carries no text carrier — `apply_element_text`'s
+/// fallback would inject a RAW text child at the element level (e.g.
+/// `<p:sp>ALPHA</p:sp>` — schema-invalid, and invisible to python-pptx
+/// read-backs, so the corruption slips past load checks).  Honest refusal,
+/// never corruption.
+fn element_not_text_editable_diag(elem: &ElementId) -> Diagnostic {
+    Diagnostic::new(
+        "OOX-E-100",
+        Severity::Error,
+        format!(
+            "Element '{}' is not text-editable — the resolved target has no text carrier; refusing a corrupting raw-text injection",
+            elem.as_str()
+        ),
+    )
+}
+
+/// G5/D4 (report 04 §4.4): the `ReplaceText.old` validation for a resolved
+/// pptx target.  A non-empty `old` must EQUAL the target's reader-computed
+/// current text — the `a:t` concatenation [`extract_text_recursive`] produces
+/// (the reader's shape-text semantics); a mismatch refuses GP-E-013 instead
+/// of blindly overwriting.  An empty `old` is the documented
+/// unconditional-set form (validation skipped — the revision writer's
+/// diff-to-ops and the corpus sweeps rely on it).
+fn validate_replace_text_old(
+    elem: &ElementId,
+    old: &str,
+    node: &XmlNode,
+) -> Result<(), Diagnostic> {
+    if old.is_empty() {
+        return Ok(());
+    }
+    let mut current = String::new();
+    extract_text_recursive(std::slice::from_ref(node), &mut current, 0, 300);
+    if current != old {
+        return Err(gp_core::patch::replace_text_old_mismatch_diag(
+            elem.as_str(),
+            old,
+            &current,
+        ));
+    }
+    Ok(())
+}
+
+/// The byte span carried by any XML node variant.
+fn node_byte_span(node: &XmlNode) -> ByteSpan {
+    match node {
+        XmlNode::Element { span, .. }
+        | XmlNode::Text { span, .. }
+        | XmlNode::Comment { span, .. }
+        | XmlNode::CData { span, .. }
+        | XmlNode::ProcessingInstruction { span, .. } => span.clone(),
+    }
+}
+
+/// Whether a `set_first_text_in_subtree` walk from `node` would find a text
+/// carrier to write into — an exact mirror of the walker's rules in
+/// `span_mut.rs`: a `Text` node, or an element whose local name is `t`
+/// (`w:t`/`a:t` — the walker writes into it, creating the text child when
+/// absent); the property containers `rPr`/`pPr`/`tcPr`/`sectPr` never carry
+/// display text; Comment/CData/PI nodes carry none.
+///
+/// G2 follow-up guard: `route_replace_text` refuses targets whose subtree
+/// has NO carrier (OOX-E-100) instead of letting `apply_element_text` fall
+/// into its raw-text-injection branch.
+fn node_has_text_carrier(node: &XmlNode) -> bool {
+    match node {
+        XmlNode::Text { .. } => true,
+        XmlNode::Element { name, children, .. } => {
+            if matches!(name.local_name.as_str(), "rPr" | "pPr" | "tcPr" | "sectPr") {
+                return false;
+            }
+            if name.local_name == "t" {
+                return true;
+            }
+            children.iter().any(node_has_text_carrier)
+        }
+        _ => false,
+    }
+}
+
 // ===========================================================================
 // Tests
 // ===========================================================================
@@ -5221,6 +8493,628 @@ mod tests {
         let package = super::super::opc::parse_opc(&pkg).expect("should parse pptx");
         let writer = PptxPatchWriter::new(&package, Vec::new());
         assert!(writer.ops.is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // Wave C7a (audit 03-python-pptx V11): chart generator unit tests.
+    // -----------------------------------------------------------------------
+
+    fn chart_test_payload() -> (Vec<String>, Vec<PptxChartSeries>) {
+        let cats = vec!["Jan".to_string(), "Feb".to_string(), "Mar".to_string()];
+        let series = vec![
+            PptxChartSeries {
+                name: "Sales".to_string(),
+                values: vec![1.5, 2.0, 22.0],
+                x_values: None,
+                bubble_sizes: None,
+                color: None,
+            },
+            PptxChartSeries {
+                name: "Costs".to_string(),
+                values: vec![0.5, 7.0, 100.0],
+                x_values: None,
+                bubble_sizes: None,
+                color: None,
+            },
+        ];
+        (cats, series)
+    }
+
+    /// A scatter/bubble payload: two series, each with x_values + (bubble)
+    /// sizes. `categories` stays empty (the x-axis lives in x_values).
+    fn chart_xy_payload(bubble: bool) -> (Vec<String>, Vec<PptxChartSeries>) {
+        let cats = vec![];
+        let mk = |name: &str, base: f64| PptxChartSeries {
+            name: name.to_string(),
+            values: vec![base, base + 1.0, base + 2.0],
+            x_values: Some(vec![1.0, 2.0, 3.0]),
+            bubble_sizes: if bubble {
+                Some(vec![10.0, 20.0, 30.0])
+            } else {
+                None
+            },
+            color: None,
+        };
+        (cats, vec![mk("S0", 1.0), mk("S1", 5.0)])
+    }
+
+    /// Every C7a category family's generated part parses with the crate's own
+    /// XML parser (the B4 reader's front door) and carries the golden
+    /// python-pptx structure: the family element, its grouping/barDir, the
+    /// series caches, and the family-specific axis/marker/varyColors details.
+    #[test]
+    fn test_build_chart_part_xml_all_families() {
+        let (cats, series) = chart_test_payload();
+        let fmt = ChartFormat::default();
+        for (wire, expect) in [
+            (
+                "column_clustered",
+                vec![
+                    "<c:barDir val=\"col\"/>",
+                    "<c:grouping val=\"clustered\"/>",
+                    "<c:catAx>",
+                    "<c:valAx>",
+                    "<c:axPos val=\"b\"/>",
+                    "<c:date1904 val=\"0\"/>",
+                ],
+            ),
+            (
+                "bar_clustered",
+                vec![
+                    "<c:barDir val=\"bar\"/>",
+                    "<c:grouping val=\"clustered\"/>",
+                    "<c:catAx>",
+                    "<c:valAx>",
+                    "<c:axPos val=\"l\"/>",
+                    "<c:date1904 val=\"0\"/>",
+                ],
+            ),
+            (
+                "line",
+                vec![
+                    "<c:lineChart>",
+                    "<c:grouping val=\"standard\"/>",
+                    "<c:varyColors val=\"0\"/>",
+                    "<c:marker val=\"1\"/>",
+                    "<c:smooth val=\"0\"/>",
+                    "<c:catAx>",
+                    "<c:valAx>",
+                    "<c:date1904 val=\"0\"/>",
+                ],
+            ),
+            (
+                "pie",
+                vec![
+                    "<c:pieChart>",
+                    "<c:varyColors val=\"1\"/>",
+                    // Pie carries NO axes and NO date1904 (python-pptx
+                    // template, measured).
+                    "<c:dispBlanksAs val=\"gap\"/>",
+                ],
+            ),
+        ] {
+            let spec = parse_chart_spec(wire).expect("wire maps");
+            let xml = build_chart_part_xml(&spec, Some("T&R <t>"), &cats, &series, &fmt);
+            let s = String::from_utf8_lossy(&xml).to_string();
+            // Structural parse — the same parser the B4 reader uses.
+            super::super::xml::parse_xml(&xml)
+                .unwrap_or_else(|e| panic!("{wire}: generated chart XML does not parse: {e:?}"));
+            for frag in &expect {
+                assert!(s.contains(frag), "{wire}: missing {frag} in:\n{s}");
+            }
+            // Pie exclusions.
+            if wire == "pie" {
+                assert!(!s.contains("<c:catAx>"), "pie must carry no catAx");
+                assert!(!s.contains("<c:valAx>"), "pie must carry no valAx");
+                assert!(!s.contains("<c:date1904"), "pie must carry no date1904");
+            }
+            // Line-family series decorations (python-pptx template, measured):
+            // the per-series `<c:marker><c:symbol val="none"/></c:marker>` is
+            // what python-pptx's chart_type detection reads to map a lineChart
+            // to XL_CHART_TYPE.LINE (not LINE_MARKERS); the per-series smooth
+            // closes the ser (CT_LineSer order). Other families carry neither.
+            if wire == "line" {
+                assert!(
+                    s.contains("<c:marker><c:symbol val=\"none\"/></c:marker>"),
+                    "line: missing per-series marker in:\n{s}"
+                );
+                assert!(
+                    s.contains("<c:smooth val=\"0\"/></c:ser>"),
+                    "line: per-series smooth must close the ser in:\n{s}"
+                );
+            } else {
+                assert!(
+                    !s.contains("<c:marker><c:symbol"),
+                    "{wire}: non-line families must not carry series markers"
+                );
+            }
+            // Series + caches (both series, both names, all values).
+            for frag in [
+                "<c:v>Sales</c:v>",
+                "<c:v>Costs</c:v>",
+                "<c:v>Jan</c:v>",
+                "<c:v>Mar</c:v>",
+                "<c:v>1.5</c:v>",
+                "<c:v>2.0</c:v>",
+                "<c:v>22.0</c:v>",
+                "<c:v>0.5</c:v>",
+                "<c:v>100.0</c:v>",
+                "<c:ptCount val=\"3\"/>",
+                "<c:idx val=\"0\"/><c:order val=\"0\"/>",
+                "<c:idx val=\"1\"/><c:order val=\"1\"/>",
+                // Text escaping (title carries & and <).
+                "T&amp;R &lt;t&gt;",
+            ] {
+                assert!(s.contains(frag), "{wire}: missing {frag} in:\n{s}");
+            }
+            // The formula references mirror python-pptx's Sheet1 layout.
+            assert!(s.contains("<c:f>Sheet1!$B$1</c:f>"), "{wire}");
+            assert!(s.contains("<c:f>Sheet1!$C$1</c:f>"), "{wire}");
+            assert!(
+                s.contains("<c:f>Sheet1!$A$2:$A$4</c:f>"),
+                "{wire}: categories formula wrong in:\n{s}"
+            );
+            assert!(s.contains("<c:f>Sheet1!$B$2:$B$4</c:f>"), "{wire}");
+            assert!(s.contains("<c:f>Sheet1!$C$2:$C$4</c:f>"), "{wire}");
+        }
+    }
+
+    /// C7b: every one of the 32 supported wire names generates a part that
+    /// (a) parses with the crate's XML parser and (b) carries the plot element
+    /// + the read-back-critical decoration for its family. This is the
+    /// generator-side half of the round-trip matrix (the python-pptx half is
+    /// the pyoracle test).
+    #[test]
+    fn test_build_chart_part_xml_c7b_matrix() {
+        let (cats, series) = chart_test_payload();
+        let (xcats, xseries) = chart_xy_payload(false);
+        let (bcats, bseries) = chart_xy_payload(true);
+        let fmt = ChartFormat::default();
+        // (wire, series-to-use, expected plot element, expected fragment)
+        let cases: Vec<(&str, &str, &[&str])> = vec![
+            (
+                "column_stacked",
+                "cat",
+                &[
+                    "<c:barChart>",
+                    "<c:grouping val=\"stacked\"/>",
+                    "<c:overlap val=\"100\"/>",
+                ],
+            ),
+            (
+                "column_stacked_100",
+                "cat",
+                &[
+                    "<c:barChart>",
+                    "<c:grouping val=\"percentStacked\"/>",
+                    "<c:overlap val=\"100\"/>",
+                ],
+            ),
+            (
+                "bar_stacked",
+                "cat",
+                &["<c:barDir val=\"bar\"/>", "<c:grouping val=\"stacked\"/>"],
+            ),
+            (
+                "bar_stacked_100",
+                "cat",
+                &[
+                    "<c:barDir val=\"bar\"/>",
+                    "<c:grouping val=\"percentStacked\"/>",
+                ],
+            ),
+            (
+                "area",
+                "cat",
+                &[
+                    "<c:areaChart>",
+                    "<c:grouping val=\"standard\"/>",
+                    "<c:varyColors val=\"0\"/>",
+                    "<c:catAx>",
+                ],
+            ),
+            (
+                "area_stacked",
+                "cat",
+                &["<c:areaChart>", "<c:grouping val=\"stacked\"/>"],
+            ),
+            (
+                "area_stacked_100",
+                "cat",
+                &["<c:areaChart>", "<c:grouping val=\"percentStacked\"/>"],
+            ),
+            (
+                "three_d_area",
+                "cat",
+                &["<c:area3DChart>", "<c:grouping val=\"standard\"/>"],
+            ),
+            (
+                "three_d_area_stacked",
+                "cat",
+                &["<c:area3DChart>", "<c:grouping val=\"stacked\"/>"],
+            ),
+            (
+                "three_d_area_stacked_100",
+                "cat",
+                &["<c:area3DChart>", "<c:grouping val=\"percentStacked\"/>"],
+            ),
+            (
+                "line_markers",
+                "cat",
+                &["<c:lineChart>", "<c:grouping val=\"standard\"/>"],
+            ),
+            (
+                "line_stacked",
+                "cat",
+                &[
+                    "<c:lineChart>",
+                    "<c:grouping val=\"stacked\"/>",
+                    "<c:marker><c:symbol val=\"none\"/></c:marker>",
+                ],
+            ),
+            (
+                "line_markers_stacked",
+                "cat",
+                &["<c:lineChart>", "<c:grouping val=\"stacked\"/>"],
+            ),
+            (
+                "line_stacked_100",
+                "cat",
+                &["<c:lineChart>", "<c:grouping val=\"percentStacked\"/>"],
+            ),
+            (
+                "line_markers_stacked_100",
+                "cat",
+                &["<c:lineChart>", "<c:grouping val=\"percentStacked\"/>"],
+            ),
+            (
+                "pie_exploded",
+                "cat",
+                &["<c:pieChart>", "<c:explosion val=\"25\"/>"],
+            ),
+            (
+                "doughnut",
+                "cat",
+                &[
+                    "<c:doughnutChart>",
+                    "<c:firstSliceAng val=\"0\"/>",
+                    "<c:holeSize val=\"50\"/>",
+                ],
+            ),
+            (
+                "doughnut_exploded",
+                "cat",
+                &[
+                    "<c:doughnutChart>",
+                    "<c:explosion val=\"25\"/>",
+                    "<c:holeSize val=\"50\"/>",
+                ],
+            ),
+            (
+                "radar",
+                "cat",
+                &[
+                    "<c:radarChart>",
+                    "<c:radarStyle val=\"marker\"/>",
+                    "<c:marker><c:symbol val=\"none\"/></c:marker>",
+                ],
+            ),
+            (
+                "radar_markers",
+                "cat",
+                &["<c:radarChart>", "<c:radarStyle val=\"marker\"/>"],
+            ),
+            (
+                "radar_filled",
+                "cat",
+                &["<c:radarChart>", "<c:radarStyle val=\"filled\"/>"],
+            ),
+            (
+                "xy_scatter",
+                "xy",
+                &[
+                    "<c:scatterChart>",
+                    "<c:scatterStyle val=\"lineMarker\"/>",
+                    "<c:spPr><a:ln w=\"47625\"><a:noFill/></a:ln></c:spPr>",
+                    "<c:xVal>",
+                    "<c:yVal>",
+                ],
+            ),
+            (
+                "xy_scatter_lines",
+                "xy",
+                &[
+                    "<c:scatterChart>",
+                    "<c:scatterStyle val=\"lineMarker\"/>",
+                    "<c:xVal>",
+                ],
+            ),
+            (
+                "xy_scatter_lines_no_markers",
+                "xy",
+                &[
+                    "<c:scatterChart>",
+                    "<c:marker><c:symbol val=\"none\"/></c:marker>",
+                ],
+            ),
+            (
+                "xy_scatter_smooth",
+                "xy",
+                &["<c:scatterChart>", "<c:scatterStyle val=\"smoothMarker\"/>"],
+            ),
+            (
+                "xy_scatter_smooth_no_markers",
+                "xy",
+                &[
+                    "<c:scatterChart>",
+                    "<c:scatterStyle val=\"smoothMarker\"/>",
+                    "<c:marker><c:symbol val=\"none\"/></c:marker>",
+                ],
+            ),
+            (
+                "bubble",
+                "bubble",
+                &[
+                    "<c:bubbleChart>",
+                    "<c:bubbleSize>",
+                    "<c:bubble3D val=\"0\"/>",
+                    "<c:invertIfNegative val=\"0\"/>",
+                    "<c:bubbleScale val=\"100\"/>",
+                ],
+            ),
+            (
+                "bubble_three_d_effect",
+                "bubble",
+                &["<c:bubbleChart>", "<c:bubble3D val=\"1\"/>"],
+            ),
+        ];
+        for (wire, kind, expect) in cases {
+            let spec = parse_chart_spec(wire).unwrap_or_else(|| panic!("{wire} must parse"));
+            let (c, ser) = match kind {
+                "xy" => (&xcats, &xseries[..]),
+                "bubble" => (&bcats, &bseries[..]),
+                _ => (&cats, &series[..]),
+            };
+            let xml = build_chart_part_xml(&spec, None, c, ser, &fmt);
+            let s = String::from_utf8_lossy(&xml).to_string();
+            super::super::xml::parse_xml(&xml)
+                .unwrap_or_else(|e| panic!("{wire}: generated chart XML does not parse: {e:?}"));
+            for frag in expect {
+                assert!(s.contains(frag), "{wire}: missing {frag} in:\n{s}");
+            }
+            // scatter/bubble carry two valAx and no catAx; date1904 absent.
+            if matches!(spec.family, PlotFamily::Scatter | PlotFamily::Bubble) {
+                assert!(
+                    !s.contains("<c:catAx>"),
+                    "{wire}: scatter/bubble must carry no catAx"
+                );
+                assert!(
+                    !s.contains("<c:date1904"),
+                    "{wire}: scatter/bubble must carry no date1904"
+                );
+                assert_eq!(
+                    s.matches("<c:valAx>").count(),
+                    2,
+                    "{wire}: two valAx expected"
+                );
+            }
+            // pie/doughnut carry no axes.
+            if matches!(spec.family, PlotFamily::Pie | PlotFamily::Doughnut) {
+                assert!(
+                    !s.contains("<c:catAx>"),
+                    "{wire}: pie/doughnut must carry no catAx"
+                );
+                assert!(
+                    !s.contains("<c:valAx>"),
+                    "{wire}: pie/doughnut must carry no valAx"
+                );
+            }
+        }
+    }
+
+    /// C7b formatting: legend + axis titles render when requested; the
+    /// per-series color renders as spPr/solidFill.
+    #[test]
+    fn test_build_chart_part_xml_c7b_formatting() {
+        let (cats, mut series) = chart_test_payload();
+        series[0].color = Some("E2483A".to_string());
+        let fmt = ChartFormat {
+            legend: Some(true),
+            legend_position: Some("top"),
+            category_axis_title: Some("Month"),
+            value_axis_title: Some("Units"),
+        };
+        let spec = parse_chart_spec("column_clustered").unwrap();
+        let xml = build_chart_part_xml(&spec, None, &cats, &series, &fmt);
+        let s = String::from_utf8_lossy(&xml).to_string();
+        assert!(
+            s.contains(r#"<c:legend><c:legendPos val="t"/><c:overlay val="0"/></c:legend>"#),
+            "{s}"
+        );
+        assert!(
+            s.contains("<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Month</a:t>"),
+            "{s}"
+        );
+        assert!(s.contains("<a:srgbClr val=\"E2483A\"/>"), "{s}");
+        // legend between plotArea and dispBlanksAs.
+        let pa = s.find("</c:plotArea>").unwrap();
+        let lg = s.find("<c:legend>").unwrap();
+        let db = s.find("<c:dispBlanksAs").unwrap();
+        assert!(pa < lg && lg < db, "legend order: {s}");
+        // No legend when not requested.
+        let fmt2 = ChartFormat::default();
+        let xml2 = build_chart_part_xml(&spec, None, &cats, &series, &fmt2);
+        assert!(!String::from_utf8_lossy(&xml2).contains("<c:legend>"));
+    }
+
+    /// No title → no `<c:title>` element, autoTitleDeleted stays (the
+    /// generator never fabricates a title).
+    #[test]
+    fn test_build_chart_part_xml_no_title() {
+        let (cats, series) = chart_test_payload();
+        let spec = parse_chart_spec("column_clustered").unwrap();
+        let xml = build_chart_part_xml(&spec, None, &cats, &series, &ChartFormat::default());
+        let s = String::from_utf8_lossy(&xml);
+        assert!(!s.contains("<c:title>"), "no title element expected: {s}");
+        assert!(s.contains("<c:autoTitleDeleted val=\"0\"/>"));
+    }
+
+    /// The value formatter mirrors python-pptx's `str(float)` for the common
+    /// cases (integral → ".0"); exponential padding is a documented deviation.
+    #[test]
+    fn test_fmt_chart_value() {
+        assert_eq!(fmt_chart_value(22.0), "22.0");
+        assert_eq!(fmt_chart_value(0.0), "0.0");
+        assert_eq!(fmt_chart_value(-3.0), "-3.0");
+        assert_eq!(fmt_chart_value(123456789.0), "123456789.0");
+        assert_eq!(fmt_chart_value(1.5), "1.5");
+        assert_eq!(fmt_chart_value(0.5), "0.5");
+        assert_eq!(fmt_chart_value(3.25), "3.25");
+        assert_eq!(fmt_chart_value(1e20), "1e20"); // Rust repr; python-pptx: "1e+20"
+    }
+
+    /// Excel column names for the inert `c:f` formulas (0→A … 25→Z, 26→AA).
+    #[test]
+    fn test_excel_col_name() {
+        assert_eq!(excel_col_name(0), "A");
+        assert_eq!(excel_col_name(1), "B");
+        assert_eq!(excel_col_name(25), "Z");
+        assert_eq!(excel_col_name(26), "AA");
+        assert_eq!(excel_col_name(27), "AB");
+        assert_eq!(excel_col_name(51), "AZ");
+        assert_eq!(excel_col_name(52), "BA");
+    }
+
+    /// chart_type parsing is case-insensitive, maps the full C7b supported
+    /// set, and refuses everything else (including the python-pptx-
+    /// unreadable surface/stock/3D-bar/cone/cylinder/pyramid/of-pie members).
+    #[test]
+    fn test_chart_family_parse() {
+        // C7a families still parse.
+        assert_eq!(
+            parse_chart_spec("column_clustered").unwrap().family,
+            PlotFamily::Bar
+        );
+        assert_eq!(
+            parse_chart_spec("  BAR_CLUSTERED ").unwrap().bar_dir,
+            Some("bar")
+        );
+        assert_eq!(parse_chart_spec("Line").unwrap().family, PlotFamily::Line);
+        assert_eq!(parse_chart_spec("pie").unwrap().family, PlotFamily::Pie);
+        // C7b additions.
+        assert_eq!(parse_chart_spec("area").unwrap().family, PlotFamily::Area);
+        assert_eq!(
+            parse_chart_spec("DOUGHNUT_EXPLODED").unwrap().ser_explosion,
+            true
+        );
+        assert_eq!(
+            parse_chart_spec("radar_filled").unwrap().radar_style,
+            Some("filled")
+        );
+        assert_eq!(
+            parse_chart_spec("xy_scatter").unwrap().family,
+            PlotFamily::Scatter
+        );
+        assert_eq!(
+            parse_chart_spec("bubble_three_d_effect").unwrap().bubble3d,
+            Some(true)
+        );
+        assert_eq!(
+            parse_chart_spec("three_d_area").unwrap().family,
+            PlotFamily::Area3D
+        );
+        // The full supported set is exactly 32 names.
+        let supported = [
+            "column_clustered",
+            "column_stacked",
+            "column_stacked_100",
+            "bar_clustered",
+            "bar_stacked",
+            "bar_stacked_100",
+            "area",
+            "area_stacked",
+            "area_stacked_100",
+            "line",
+            "line_markers",
+            "line_stacked",
+            "line_markers_stacked",
+            "line_stacked_100",
+            "line_markers_stacked_100",
+            "pie",
+            "pie_exploded",
+            "doughnut",
+            "doughnut_exploded",
+            "radar",
+            "radar_markers",
+            "radar_filled",
+            "xy_scatter",
+            "xy_scatter_lines",
+            "xy_scatter_lines_no_markers",
+            "xy_scatter_smooth",
+            "xy_scatter_smooth_no_markers",
+            "bubble",
+            "bubble_three_d_effect",
+            "three_d_area",
+            "three_d_area_stacked",
+            "three_d_area_stacked_100",
+        ];
+        assert_eq!(supported.len(), 32);
+        for w in supported {
+            assert!(parse_chart_spec(w).is_some(), "{w} must be supported");
+        }
+        // Refused: python-pptx cannot read these back (PlotFactory ValueError).
+        for refused in [
+            "surface",
+            "surface_wireframe",
+            "stock_hlc",
+            "stock_ohlc",
+            "three_d_bar_clustered",
+            "three_d_column",
+            "three_d_line",
+            "three_d_pie",
+            "cone_col",
+            "cylinder_col",
+            "pyramid_col",
+            "bar_of_pie",
+            "pie_of_pie",
+        ] {
+            assert!(
+                parse_chart_spec(refused).is_none(),
+                "{refused} must be refused"
+            );
+        }
+        // Garbage refuses.
+        assert!(parse_chart_spec("").is_none());
+        assert!(parse_chart_spec("COLUMN-CLUSTERED").is_none());
+        assert!(parse_chart_spec("area").is_some());
+    }
+
+    /// The graphicFrame: inline chart namespace on `<c:chart>`, the r:id
+    /// attribute, the python-pptx "Chart {id-1}" name convention, and the
+    /// CT_GraphicFrame child sequence.
+    #[test]
+    fn test_build_chart_graphic_frame() {
+        let gf = build_chart_graphic_frame(4, "rId7", 914400, 914400, 5486400, 3200400);
+        let s = String::from_utf8_lossy(&gf.to_bytes()).to_string();
+        assert!(s.contains("<p:graphicFrame>"), "{s}");
+        assert!(s.contains(r#"id="4""#), "{s}");
+        assert!(s.contains(r#"name="Chart 3""#), "python-pptx naming: {s}");
+        assert!(s.contains(r#"<a:graphicFrameLocks noGrp="1"/>"#), "{s}");
+        assert!(
+            s.contains(r#"uri="http://schemas.openxmlformats.org/drawingml/2006/chart""#),
+            "{s}"
+        );
+        assert!(
+            s.contains(r#"<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" r:id="rId7"/>"#),
+            "inline-namespaced chart ref: {s}"
+        );
+        assert!(s.contains(r#"<a:off x="914400" y="914400"/>"#), "{s}");
+        assert!(s.contains(r#"<a:ext cx="5486400" cy="3200400"/>"#), "{s}");
+        // Child sequence: nvGraphicFramePr, xfrm, graphic.
+        let nv = s.find("<p:nvGraphicFramePr>").unwrap();
+        let xfrm = s.find("<p:xfrm>").unwrap();
+        let graphic = s.find("<a:graphic>").unwrap();
+        assert!(nv < xfrm && xfrm < graphic, "CT_GraphicFrame order: {s}");
     }
 
     /// test_pptx_write_empty_ops.

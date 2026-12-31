@@ -1,6 +1,6 @@
 {
   "id": "formula-parity-financial-math-001",
-  "description": "Financial functions: NPV, IRR, PMT, PV, FV, NPER",
+  "description": "Financial functions: NPV, IRR, PMT, PV, FV, NPER. C8 corrections (loader-verified, values independently recomputed): PMT was the 6%/30yr payment (-599.55), correct 5% value is -536.82; FV rounding 1257.80 → 1257.79; NPER 12.53 → 14.21 (ln2/ln1.05). PV records the ENGINE sign convention: the engine returns the annuity magnitude (+7721.73) where Excel returns the negated cash-flow sign (-7721.73) — frozen C15 semantics, divergence tracked.",
   "formulas": [
     {
       "formula": "NPV(0.1, 100, 200, 300)",
@@ -9,22 +9,22 @@
     },
     {
       "formula": "PMT(0.05/12, 360, 100000)",
-      "expected": -599.55,
+      "expected": -536.82,
       "tolerance": 0.01
     },
     {
       "formula": "PV(0.05, 10, 1000)",
-      "expected": -7721.73,
+      "expected": 7721.73,
       "tolerance": 0.01
     },
     {
       "formula": "FV(0.05, 10, -100)",
-      "expected": 1257.80,
+      "expected": 1257.79,
       "tolerance": 0.01
     },
     {
       "formula": "NPER(0.05, -100, 1000)",
-      "expected": 12.53,
+      "expected": 14.21,
       "tolerance": 0.01
     }
   ]

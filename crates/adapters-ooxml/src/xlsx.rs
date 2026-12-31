@@ -15,11 +15,12 @@ use gp_core::diagnostics::Diagnostic;
 use gp_core::diagnostics::Severity;
 use gp_core::ir::*;
 use gp_core::traits::{Codec, ReadResult};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::formula::{
-    check_parity, check_refusal, eval_result_to_string, evaluate, gp_f_code_str, parse_formula,
-    CachedCellValue, FormulaContext, ParityResult,
+    check_parity, check_refusal, check_refusal_no_external, embedded_refusal_code,
+    eval_result_to_string, evaluate, gp_f_code_str, parse_formula, CachedCellValue, EvalResult,
+    FormulaContext, GpFCode, ParityResult,
 };
 use super::opc::{parse_opc, OpcPackage, Part};
 use super::xml::{parse_xml, XmlNode};
@@ -212,11 +213,24 @@ pub fn merged_range_ref(ref_str: &str) -> (usize, usize, usize, usize) {
 // Shared strings
 // ===========================================================================
 
-/// Parse sharedStrings.xml and return the vector of unique shared strings.
-fn read_shared_strings(package: &OpcPackage) -> Result<Vec<String>, Vec<Diagnostic>> {
+/// B3 (audit R11): one shared-string table (`<sst>`) entry. Excel's native
+/// encoding stores per-run formatting INSIDE the shared-string table
+/// (`<si><r><rPr>…</rPr><t>…</t></r>…</si>`); the plain `text` stays the
+/// concatenation of the runs (authoritative display value), and `rich`
+/// carries the per-run formatting when the `<si>` uses `<r>` runs.
+#[derive(Debug, Default, Clone)]
+struct SstString {
+    text: String,
+    /// Rich runs (per-run `rPr`); `None` for plain `<si><t>` entries.
+    rich: Option<Vec<gp_core::ir::CellRun>>,
+}
+
+/// Parse sharedStrings.xml and return the vector of unique shared strings
+/// (plain text + rich runs when the `<si>` carries `<r>` runs — B3).
+fn read_shared_strings(package: &OpcPackage) -> Result<Vec<SstString>, Vec<Diagnostic>> {
     let part = find_part(package, "xl/sharedStrings.xml")?;
     let doc = parse_xml(&part.data)?;
-    let mut strings: Vec<String> = Vec::new();
+    let mut strings: Vec<SstString> = Vec::new();
 
     if let XmlNode::Element { children, .. } = &doc.root {
         for child in children {
@@ -227,9 +241,14 @@ fn read_shared_strings(package: &OpcPackage) -> Result<Vec<String>, Vec<Diagnost
             } = child
             {
                 if name.local_name == "si" {
-                    let mut text = String::new();
-                    extract_text_from_children(inner, &mut text);
-                    strings.push(text);
+                    // Same run parser as inline `<is>` cells: `<si>` children
+                    // have the identical `<r><rPr>…</rPr><t>…</t></r>` /
+                    // `<t>` shape (CT_Rst), so the run extraction is shared.
+                    let (text, runs) = parse_rich_runs_from_is(inner);
+                    strings.push(SstString {
+                        text,
+                        rich: if runs.is_empty() { None } else { Some(runs) },
+                    });
                 }
             }
         }
@@ -309,8 +328,12 @@ fn parse_rich_runs_from_is(children: &[XmlNode]) -> (String, Vec<gp_core::ir::Ce
                                         }
                                         "color" => {
                                             if let Some(rgb) = get_attr(prop_attrs, "rgb") {
+                                                // B3: last-6-chars (RGB)
+                                                // convention — identical to
+                                                // the old `[2..]` for 8-char
+                                                // ARGB, correct for 6-char.
                                                 color = if rgb.len() >= 6 {
-                                                    Some(rgb[2..].to_string())
+                                                    Some(rgb[rgb.len() - 6..].to_string())
                                                 } else {
                                                     Some(rgb.clone())
                                                 };
@@ -489,6 +512,7 @@ fn read_styles(package: &OpcPackage) -> Result<XlsxStyles, Vec<Diagnostic>> {
                                 if let XmlNode::Element {
                                     name: fill_node,
                                     attributes: fa,
+                                    children: pf_children,
                                     ..
                                 } = ci2
                                 {
@@ -498,14 +522,47 @@ fn read_styles(package: &OpcPackage) -> Result<XlsxStyles, Vec<Diagnostic>> {
                                         if let Some(pat) = get_attr_str(fa, "patternType") {
                                             pf.pattern = Some(pat.clone());
                                         }
-                                        if let Some(fgc) = get_attr_str(fa, "fgColor") {
-                                            if fgc.len() >= 6 {
-                                                pf.fg_color = Some(fgc[2..].to_string());
-                                            }
-                                        }
-                                        if let Some(bgc) = get_attr_str(fa, "bgColor") {
-                                            if bgc.len() >= 6 {
-                                                pf.bg_color = Some(bgc[2..].to_string());
+                                        // B3 (audit R12): OOXML spells the
+                                        // colors as CHILDREN of patternFill —
+                                        // `<fgColor rgb="…"/>` /
+                                        // `<bgColor rgb="…"/>` — not as
+                                        // patternFill attributes. The old
+                                        // attribute-only lookup never matched
+                                        // real files (latent: the fill result
+                                        // was dead code until B3 wired
+                                        // resolve_cell_style).
+                                        for ci3 in pf_children {
+                                            if let XmlNode::Element {
+                                                name: cn,
+                                                attributes: ca,
+                                                ..
+                                            } = ci3
+                                            {
+                                                let rgb = get_attr_str(ca, "rgb");
+                                                // Last-6-chars (RGB) convention.
+                                                match cn.local_name.as_str() {
+                                                    "fgColor" => {
+                                                        if let Some(fgc) = rgb {
+                                                            if fgc.len() >= 6 {
+                                                                pf.fg_color = Some(
+                                                                    fgc[fgc.len() - 6..]
+                                                                        .to_string(),
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                    "bgColor" => {
+                                                        if let Some(bgc) = rgb {
+                                                            if bgc.len() >= 6 {
+                                                                pf.bg_color = Some(
+                                                                    bgc[bgc.len() - 6..]
+                                                                        .to_string(),
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                    _ => {}
+                                                }
                                             }
                                         }
 
@@ -556,7 +613,11 @@ fn read_styles(package: &OpcPackage) -> Result<XlsxStyles, Vec<Diagnostic>> {
                                             if cn.local_name == "color" {
                                                 if let Some(rgb) = get_attr_str(ca, "rgb") {
                                                     if rgb.len() >= 6 {
-                                                        line.color = Some(rgb[2..].to_string());
+                                                        // B3: last-6-chars (RGB) convention — the
+                                                        // old leading-strip broke 6-char values;
+                                                        // identical to `[2..]` for 8-char ARGB.
+                                                        line.color =
+                                                            Some(rgb[rgb.len() - 6..].to_string());
                                                     }
                                                 }
                                             }
@@ -696,7 +757,11 @@ fn get_style_name(
 }
 
 /// Resolve a cell's style index to a full CellStyleInfo struct.
-#[allow(dead_code)]
+///
+/// Wired into [`parse_cell`] since B3 (audit R12): every cell carrying an
+/// `s` (cellXfs) index gets its number format + font/fill/border/alignment
+/// resolved at read time into the IR (`SheetCell::style` /
+/// `SheetCell::number_format`).
 pub(crate) fn resolve_cell_style(styles: &XlsxStyles, style_idx: usize) -> CellStyleInfo {
     let mut info = CellStyleInfo::default();
 
@@ -786,14 +851,259 @@ pub(crate) fn resolve_cell_style(styles: &XlsxStyles, style_idx: usize) -> CellS
 }
 
 // ===========================================================================
+// F2 (xlsx read remainder): cell data types — date-format detection +
+// serial resolution, ported to openpyxl-3.1.5 reader semantics.
+// ===========================================================================
+
+/// Strip the literal and locale groups from a number-format code — the
+/// openpyxl `is_date_format` pre-pass: `re.sub(r'".*?"|\[(?!hh?\]|mm?\]|
+/// ss?\])[^\]]*\]', "", fmt)`. Quoted literals (`"…"`, non-greedy) and
+/// bracketed groups (`[…]`) disappear, EXCEPT the elapsed-time units
+/// `[h]`/`[hh]`/`[m]`/`[mm]`/`[s]`/`[ss]` (lowercase only — the regex
+/// lookahead is case-sensitive), which survive because they ARE date-ish.
+fn strip_format_literal_groups(fmt: &str) -> String {
+    let chars: Vec<char> = fmt.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '"' => {
+                // `".*?"` — non-greedy up to the next quote; without a
+                // closing quote there is no match and the char is kept.
+                match (i + 1..chars.len()).find(|&k| chars[k] == '"') {
+                    Some(j) => i = j + 1,
+                    None => {
+                        out.push('"');
+                        i += 1;
+                    }
+                }
+            }
+            '[' => {
+                // `[^\]]*\]` — content up to the FIRST closing bracket.
+                match (i + 1..chars.len()).find(|&k| chars[k] == ']') {
+                    Some(j) => {
+                        let content: String = chars[i + 1..j].iter().collect();
+                        let exception =
+                            matches!(content.as_str(), "h" | "hh" | "m" | "mm" | "s" | "ss");
+                        if exception {
+                            out.push('[');
+                            i += 1;
+                        } else {
+                            i = j + 1;
+                        }
+                    }
+                    None => {
+                        out.push('[');
+                        i += 1;
+                    }
+                }
+            }
+            _ => {
+                out.push(chars[i]);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// openpyxl-3.1.5 `is_date_format` port: first `;` section, literal/locale
+/// groups stripped, then a `[dmhysDMHYS]` token not preceded by `_` or `\`
+/// (the regex `(?<![_\\])[dmhysDMHYS]`).
+fn is_date_format_code(fmt: &str) -> bool {
+    let first = fmt.split(';').next().unwrap_or("");
+    let stripped = strip_format_literal_groups(first);
+    let chars: Vec<char> = stripped.chars().collect();
+    for (i, c) in chars.iter().enumerate() {
+        if "dmhysDMHYS".contains(*c) {
+            let escaped = i > 0 && (chars[i - 1] == '_' || chars[i - 1] == '\\');
+            if !escaped {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// F2: does this numFmtId denote a date format, in openpyxl's terms?
+///
+/// Lookup order mirrors [`resolve_cell_style`] (custom `<numFmts>` table
+/// first, then built-ins). For built-ins the verdict follows the codes
+/// openpyxl's `BUILTIN_FORMATS` actually resolves: 14–22 (`mm-dd-yy` …
+/// `m/d/yy h:mm`) and 45–47 (`mm:ss`, `[h]:mm:ss`, `mmss.0`) are dates;
+/// every other built-in id (23–36, 48+, including the ECMA date ranges
+/// 27–36 / 50–58 / 71–81) resolves to NO format string in openpyxl, so
+/// openpyxl does not treat them as dates either — parity wins over the
+/// ECMA ideal, and the divergence is documented rather than fabricated.
+fn num_fmt_is_date(styles: &XlsxStyles, num_fmt_id: i32) -> bool {
+    if num_fmt_id == 0 {
+        return false; // General
+    }
+    if let Some(nf) = styles
+        .num_formats
+        .iter()
+        .find(|nf| nf.format_id == num_fmt_id)
+    {
+        return is_date_format_code(&nf.format_code);
+    }
+    (14..=22).contains(&num_fmt_id) || (45..=47).contains(&num_fmt_id)
+}
+
+/// Days since the Unix-civil epoch anchor (Howard Hinnant's algorithm) —
+/// the date arithmetic behind the serial resolution below.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// Format a millisecond-within-day as `HH:MM:SS` (+ `.ffffff` when the
+/// milliseconds are not a whole second — Python's `time.isoformat()` /
+/// `datetime.isoformat()` time part).
+fn format_hms_ms(ms: i64) -> String {
+    let h = ms / 3_600_000;
+    let mi = (ms % 3_600_000) / 60_000;
+    let s = (ms % 60_000) / 1_000;
+    let us = (ms % 1_000) * 1_000;
+    let mut out = format!("{:02}:{:02}:{:02}", h, mi, s);
+    if us != 0 {
+        out.push_str(&format!(".{:06}", us));
+    }
+    out
+}
+
+/// F2: resolve an Excel date serial to the ISO 8601 string openpyxl's
+/// `from_excel` + `datetime.isoformat()` / `time.isoformat()` produce.
+///
+/// Ported semantics (openpyxl 3.1.5 `utils.datetime.from_excel`):
+/// - `day = floor(serial)`, `fraction = serial - day` (Python `divmod`);
+/// - the fraction resolves to whole MILLISECONDS (`round(frac * 86_400_000)`),
+///   with the carry folded into the day count (a rounding-up fraction can
+///   roll over to the next day);
+/// - time-only serials (`0 ≤ v < 1`, no day carry) surface as `HH:MM:SS`;
+/// - the 1900 system compensates serials `0 < v < 60` by one day (the fake
+///   1900-02-29 leap bug — serial 60 stays 1900-02-28, 61 is 1900-03-01);
+///   the 1904 system (`date1904`) applies no compensation;
+/// - epochs: 1899-12-30 (1900) / 1904-01-01 (1904).
+///
+/// Returns `None` when the result falls outside Python's datetime range
+/// (year 1..=9999 — openpyxl raises `OverflowError`/`ValueError` there and
+/// its reader downgrades the cell to an error; stichos stays honest: no
+/// typed value rather than a fabricated one).
+fn excel_serial_to_iso(serial: f64, date1904: bool) -> Option<String> {
+    let day_f = serial.floor();
+    let frac = serial - day_f;
+    let mut day = day_f as i64;
+    let mut ms_total = (frac * 86_400_000.0).round() as i64;
+    // timedelta carry: a fraction that rounds up to a full day.
+    let carry = ms_total.div_euclid(86_400_000);
+    ms_total = ms_total.rem_euclid(86_400_000);
+    day += carry;
+
+    // Time-only: 0 <= value < 1 and the millisecond diff carried no day.
+    if (0.0..1.0).contains(&serial) && carry == 0 {
+        return Some(format_hms_ms(ms_total));
+    }
+
+    // 1900-system leap-bug compensation (openpyxl: only 0 < value < 60,
+    // and only for the Windows epoch).
+    if !date1904 && (0.0..60.0).contains(&serial) && serial > 0.0 {
+        day += 1;
+    }
+
+    let epoch_days = if date1904 {
+        days_from_civil(1904, 1, 1)
+    } else {
+        days_from_civil(1899, 12, 30)
+    };
+    let days = epoch_days + day;
+    if days < days_from_civil(1, 1, 1) || days > days_from_civil(9999, 12, 31) {
+        return None;
+    }
+    let (y, m, d) = civil_from_days(days);
+    Some(format!(
+        "{:04}-{:02}-{:02}T{}",
+        y,
+        m,
+        d,
+        format_hms_ms(ms_total)
+    ))
+}
+
+/// F2: read `<workbookPr date1904>` from `xl/workbook.xml` — the workbook's
+/// date system (openpyxl: `wb.epoch` switches to the 1904 calendar when
+/// this is truthy). Missing part / missing attribute / falsy value →
+/// `false` (the 1900 default, matching openpyxl).
+fn read_date1904(package: &OpcPackage) -> bool {
+    let part = match find_part(package, "xl/workbook.xml") {
+        Ok(p) => p,
+        Err(_) => return false,
+    };
+    let doc = match parse_xml(&part.data) {
+        Ok(d) => d,
+        Err(_) => return false,
+    };
+
+    fn walk(node: &XmlNode) -> Option<bool> {
+        if let XmlNode::Element {
+            name,
+            attributes,
+            children,
+            ..
+        } = node
+        {
+            if name.local_name == "workbookPr" {
+                if let Some(v) = get_attr(attributes, "date1904") {
+                    let v = v.trim();
+                    return Some(v == "1" || v.eq_ignore_ascii_case("true"));
+                }
+            }
+            for child in children {
+                if let Some(found) = walk(child) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
+    walk(&doc.root).unwrap_or(false)
+}
+
+// ===========================================================================
 // Workbook â†’ sheet names
 // ===========================================================================
 
-/// Parse workbook.xml and return a list of (sheet_name, sheet_id) tuples.
-fn read_sheets(package: &OpcPackage) -> Result<Vec<(String, String)>, Vec<Diagnostic>> {
+/// A workbook `<sheet>` entry: `(sheet_name, sheet_id, state)`.
+///
+/// B3 (audit R5): `state` is the workbook-level `<sheet>` `state` attribute
+/// (`visible` / `hidden` / `veryHidden`); `None` when the attribute is absent
+/// (Excel's default is `visible`). This is distinct from the view-level
+/// `sheetView` state parsed separately in [`parse_sheet_views`].
+type SheetMeta = (String, String, Option<String>);
+
+/// Parse workbook.xml and return the [`SheetMeta`] list, in document order.
+fn read_sheets(package: &OpcPackage) -> Result<Vec<SheetMeta>, Vec<Diagnostic>> {
     let part = find_part(package, "xl/workbook.xml")?;
     let doc = parse_xml(&part.data)?;
-    let mut sheets: Vec<(String, String)> = Vec::new();
+    let mut sheets: Vec<SheetMeta> = Vec::new();
 
     if let XmlNode::Element { children, .. } = &doc.root {
         for child in children {
@@ -812,7 +1122,8 @@ fn read_sheets(package: &OpcPackage) -> Result<Vec<(String, String)>, Vec<Diagno
                             if name.local_name == "sheet" {
                                 if let Some(name_val) = get_attr(attributes, "name") {
                                     if let Some(id_val) = get_attr(attributes, "sheetId") {
-                                        sheets.push((name_val.clone(), id_val.clone()));
+                                        let state = get_attr(attributes, "state").cloned();
+                                        sheets.push((name_val.clone(), id_val.clone(), state));
                                     }
                                 }
                             }
@@ -907,7 +1218,7 @@ pub fn first_sheet_extent(
     package: &OpcPackage,
 ) -> Result<(String, String, usize), Vec<Diagnostic>> {
     let sheets = read_sheets(package)?;
-    let (name, sheet_id) = sheets.first().cloned().ok_or_else(|| {
+    let (name, sheet_id, _state) = sheets.first().cloned().ok_or_else(|| {
         vec![Diagnostic::new(
             "OOX-E-021",
             Severity::Error,
@@ -1178,6 +1489,7 @@ fn parse_sheet_data_with_dimensions(children: &[XmlNode]) -> Vec<SheetRow> {
                             }
 
                             let mut row_cells: Vec<SheetCell> = Vec::new();
+                            let mut bad_xf_placeholder = std::collections::HashSet::new();
                             for cell_elem in cells {
                                 if let Some(cell) = parse_cell(
                                     cell_elem,
@@ -1185,6 +1497,8 @@ fn parse_sheet_data_with_dimensions(children: &[XmlNode]) -> Vec<SheetRow> {
                                     &XlsxStyles::default(), // styles placeholder
                                     row_num,
                                     &mut Vec::new(), // diags placeholder
+                                    &mut bad_xf_placeholder,
+                                    false, // date1904 — placeholder path (1900 default)
                                 ) {
                                     row_cells.push(cell);
                                 }
@@ -1209,6 +1523,34 @@ fn parse_sheet_data_with_dimensions(children: &[XmlNode]) -> Vec<SheetRow> {
     }
 
     sheet_rows
+}
+
+/// G4 (Wave G): strict parse of an XML boolean attribute — `"1"`/`"true"` →
+/// true, `"0"`/`"false"` → false, ANYTHING ELSE → `None` (never fabricate a
+/// boolean from an unparseable value; the ECMA defaults then apply on the
+/// consumer side).
+fn parse_bool_attr(v: &str) -> Option<bool> {
+    if v == "1" || v.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if v == "0" || v.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Build a [`FilterRule`] from a `<filter>` element's attributes (the
+/// shared val/operator extraction used by the direct- and wrapper-`<filters>`
+/// paths of [`parse_auto_filter_from_worksheet`]).
+fn filter_rule_from_attrs(attrs: &BTreeMap<super::xml::TagName, String>) -> FilterRule {
+    let mut rule = FilterRule::default();
+    if let Some(v) = get_attr(attrs, "val") {
+        rule.val1 = Some(v.clone());
+    }
+    if let Some(op) = get_attr(attrs, "operator") {
+        rule.operator = Some(op.clone());
+    }
+    rule
 }
 
 /// Parse autoFilter from a worksheet — finds the autoFilter element, extracts its ref attr
@@ -1246,22 +1588,49 @@ fn parse_auto_filter_from_worksheet(doc: &XmlNode) -> Option<AutoFilter> {
                                     col.col = cid.parse().unwrap_or(0);
                                 }
 
+                                // C6-closure tranche (audit §10.5 C6):
+                                // the ECMA-376 CT_FilterColumn layout
+                                // wraps multi-select <filter> children in
+                                // a <filters> element (the layout Excel
+                                // and openpyxl emit — and this writer's
+                                // filter_columns op produces).  Descend
+                                // one level so those criteria surface;
+                                // the legacy direct-<filter> tolerance is
+                                // kept unchanged.
+                                //
+                                // G4 (Wave G, X3): the <customFilters> and
+                                // <top10> operands (the other two
+                                // CT_FilterColumn choice members the writer
+                                // emits — openpyxl's
+                                // FilterColumn(customFilters=/top10=)
+                                // model) are parsed into the additive IR
+                                // fields.  Unparseable attribute values
+                                // stay None (never fabricated).
                                 for fr in fc_inner {
                                     if let XmlNode::Element {
                                         name: fr_name,
                                         attributes: fr_attrs,
+                                        children: fr_children,
                                         ..
                                     } = fr
                                     {
                                         if fr_name.local_name == "filter" {
-                                            let mut rule = FilterRule::default();
-                                            if let Some(v) = get_attr(fr_attrs, "val") {
-                                                rule.val1 = Some(v.clone());
+                                            col.filter_rules.push(filter_rule_from_attrs(fr_attrs));
+                                        }
+                                        if fr_name.local_name == "filters" {
+                                            for f in fr_children {
+                                                if let XmlNode::Element {
+                                                    name: f_name,
+                                                    attributes: f_attrs,
+                                                    ..
+                                                } = f
+                                                {
+                                                    if f_name.local_name == "filter" {
+                                                        col.filter_rules
+                                                            .push(filter_rule_from_attrs(f_attrs));
+                                                    }
+                                                }
                                             }
-                                            if let Some(op) = get_attr(fr_attrs, "operator") {
-                                                rule.operator = Some(op.clone());
-                                            }
-                                            col.filter_rules.push(rule);
                                         }
                                         if fr_name.local_name == "dateGroupItem" {
                                             let mut rule = FilterRule::default();
@@ -1269,6 +1638,51 @@ fn parse_auto_filter_from_worksheet(doc: &XmlNode) -> Option<AutoFilter> {
                                                 rule.val1 = Some(v.clone());
                                             }
                                             col.filter_rules.push(rule);
+                                        }
+                                        if fr_name.local_name == "customFilters" {
+                                            let mut cfs = AutoFilterCustomFilters::default();
+                                            if let Some(and_v) = get_attr(fr_attrs, "and") {
+                                                cfs.r#and = parse_bool_attr(and_v);
+                                            }
+                                            for cf in fr_children {
+                                                if let XmlNode::Element {
+                                                    name: cf_name,
+                                                    attributes: cf_attrs,
+                                                    ..
+                                                } = cf
+                                                {
+                                                    if cf_name.local_name == "customFilter" {
+                                                        let mut filt =
+                                                            AutoFilterCustomFilter::default();
+                                                        if let Some(op) =
+                                                            get_attr(cf_attrs, "operator")
+                                                        {
+                                                            filt.operator = Some(op.clone());
+                                                        }
+                                                        if let Some(v) = get_attr(cf_attrs, "val") {
+                                                            filt.val = v.clone();
+                                                        }
+                                                        cfs.custom_filter.push(filt);
+                                                    }
+                                                }
+                                            }
+                                            col.custom_filters = Some(cfs);
+                                        }
+                                        if fr_name.local_name == "top10" {
+                                            let mut t = AutoFilterTop10::default();
+                                            if let Some(v) = get_attr(fr_attrs, "top") {
+                                                t.top = parse_bool_attr(v);
+                                            }
+                                            if let Some(v) = get_attr(fr_attrs, "percent") {
+                                                t.percent = parse_bool_attr(v);
+                                            }
+                                            if let Some(v) = get_attr(fr_attrs, "val") {
+                                                t.val = v.parse().ok();
+                                            }
+                                            if let Some(v) = get_attr(fr_attrs, "filterVal") {
+                                                t.filter_val = v.parse().ok();
+                                            }
+                                            col.top10 = Some(t);
                                         }
                                     }
                                 }
@@ -1631,11 +2045,17 @@ fn build_table_from_attrs(
             tbl.totals_row_shown = Some(tots == "1" || tots == "true");
         }
 
-        // Parse tableColumn children
+        // Parse tableColumn children.  The standard CT_Table layout nests
+        // them inside a `<tableColumns>` wrapper (Excel and the AddTable
+        // writer both emit that shape); bare `<tableColumn>` direct children
+        // are accepted too (hand-written fixtures), so both resolve.  Missing
+        // the nested form left every production table with an empty column
+        // list — structured refs (C8/F7) could never resolve a column.
         for tc in table_inner {
             if let XmlNode::Element {
                 name: tc_name,
                 attributes: tc_attrs,
+                children: tc_inner,
                 ..
             } = tc
             {
@@ -1648,6 +2068,26 @@ fn build_table_from_attrs(
                         col.name = name_val.clone();
                     }
                     tbl.columns.push(col);
+                } else if tc_name.local_name == "tableColumns" {
+                    for tcc in tc_inner {
+                        if let XmlNode::Element {
+                            name: tcc_name,
+                            attributes: tcc_attrs,
+                            ..
+                        } = tcc
+                        {
+                            if tcc_name.local_name == "tableColumn" {
+                                let mut col = TableColumn::default();
+                                if let Some(id) = get_attr(tcc_attrs, "id") {
+                                    col.id = id.parse().unwrap_or(0);
+                                }
+                                if let Some(name_val) = get_attr(tcc_attrs, "name") {
+                                    col.name = name_val.clone();
+                                }
+                                tbl.columns.push(col);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2110,16 +2550,341 @@ fn parse_defined_names(package: &OpcPackage) -> Vec<DefinedName> {
     defined_names
 }
 
+// ===========================================================================
+// B3 (audit R5/R6/R24): sheet state, tabColor, and cell comments
+// ===========================================================================
+
+/// Find the comments part URI declared by a worksheet's relationships.
+///
+/// The comments relationship type ends with `/comments`
+/// (`…/officeDocument/2006/relationships/comments`). The target is resolved
+/// relative to the worksheet part — this handles both the Excel form
+/// (`../comments1.xml`) and the absolute form openpyxl writes
+/// (`/xl/comments/comment1.xml`). Returns `None` when the worksheet declares
+/// no comments relationship (the common case — most sheets carry no
+/// comments) or when the target is external.
+fn find_comments_part_uri(package: &OpcPackage, sheet_uri: &str) -> Option<String> {
+    let rels_uri = match sheet_uri.rfind('/') {
+        Some(pos) => format!("{}/_rels/{}.rels", &sheet_uri[..pos], &sheet_uri[pos + 1..]),
+        None => format!("_rels/{}.rels", sheet_uri),
+    };
+    let part = find_part(package, &rels_uri).ok()?;
+    let doc = parse_xml(&part.data).ok()?;
+    if let XmlNode::Element { children, .. } = &doc.root {
+        for child in children {
+            if let XmlNode::Element {
+                name, attributes, ..
+            } = child
+            {
+                if name.local_name == "Relationship" {
+                    let is_comments = get_attr(attributes, "Type")
+                        .map(|t| t.ends_with("/comments"))
+                        .unwrap_or(false);
+                    if !is_comments {
+                        continue;
+                    }
+                    if let Some(target) = get_attr(attributes, "Target") {
+                        let mode = get_attr(attributes, "TargetMode")
+                            .map(|s| s.as_str())
+                            .unwrap_or("");
+                        if mode.eq_ignore_ascii_case("External") || is_uri_target(target) {
+                            return None;
+                        }
+                        return Some(resolve_part_uri(sheet_uri, target));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parse a worksheet's comments part into [`SheetComment`]s (B3 — audit R24).
+///
+/// Part shape: `<comments><authors><author>…</author></authors><commentList>
+/// <comment ref="A1" authorId="0"><text><t>…</t></text></comment>…</commentList>
+/// </comments>`. Rich runs inside `<text>` flatten to plain text (v1 scope —
+/// [`extract_text_from_children`] walks `<t>` and `<r><t>` alike).
+///
+/// No comments relationship → empty vec, no diagnostics (normal case).
+/// Malformed input produces diagnostics, never silent wrong values (INV-2):
+/// * the rels-declared part missing from the package → `OOX-W-020`;
+/// * the part not parsing → the parser's own diagnostics;
+/// * a `<comment>` without `ref` → skipped with `OOX-W-020`;
+/// * an `authorId` that does not resolve → empty author + `OOX-W-020`
+///   (once per distinct bad index).
+fn parse_sheet_comments(
+    package: &OpcPackage,
+    sheet_uri: &str,
+    sheet_name: &str,
+    diags: &mut Vec<Diagnostic>,
+) -> Vec<SheetComment> {
+    let mut comments: Vec<SheetComment> = Vec::new();
+    let Some(uri) = find_comments_part_uri(package, sheet_uri) else {
+        return comments;
+    };
+    let part = match find_part(package, &uri) {
+        Ok(p) => p,
+        Err(_) => {
+            diags.push(Diagnostic::new(
+                "OOX-W-020",
+                Severity::Warning,
+                format!(
+                    "sheet '{}': comments part '{}' declared by worksheet rels but missing from package",
+                    sheet_name, uri
+                ),
+            ));
+            return comments;
+        }
+    };
+    let doc = match parse_xml(&part.data) {
+        Ok(d) => d,
+        Err(mut e) => {
+            diags.append(&mut e);
+            return comments;
+        }
+    };
+
+    // Authors table (document order = authorId index).
+    let mut authors: Vec<String> = Vec::new();
+    collect_comment_authors(&doc.root, &mut authors);
+
+    // Comments, in document order.
+    let mut bad_author_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    collect_sheet_comments(
+        &doc.root,
+        sheet_name,
+        &authors,
+        &mut bad_author_seen,
+        diags,
+        &mut comments,
+    );
+    comments
+}
+
+/// Recursively collect `<author>` texts (the comments part authors table).
+fn collect_comment_authors(node: &XmlNode, out: &mut Vec<String>) {
+    if let XmlNode::Element { name, children, .. } = node {
+        if name.local_name == "author" {
+            let mut text = String::new();
+            extract_text_from_children(children, &mut text);
+            out.push(text);
+        }
+        for child in children {
+            collect_comment_authors(child, out);
+        }
+    }
+}
+
+/// Recursively collect `<comment ref=… authorId=…>` entries into `out`.
+fn collect_sheet_comments(
+    node: &XmlNode,
+    sheet_name: &str,
+    authors: &[String],
+    bad_author_seen: &mut std::collections::HashSet<String>,
+    diags: &mut Vec<Diagnostic>,
+    out: &mut Vec<SheetComment>,
+) {
+    if let XmlNode::Element {
+        name,
+        attributes,
+        children,
+        ..
+    } = node
+    {
+        if name.local_name == "comment" {
+            let ordinal = out.len();
+            if let Some(cell_ref) = get_attr(attributes, "ref") {
+                let author_id = get_attr(attributes, "authorId").cloned();
+                let author = match author_id.as_deref().and_then(|s| s.parse::<usize>().ok()) {
+                    Some(idx) => authors.get(idx).cloned().unwrap_or_default(),
+                    None => String::new(),
+                };
+                // INV-2: an unresolvable authorId is a defect — warn once per
+                // distinct index, keep the comment (empty author is honest).
+                if let Some(aid) = author_id.as_deref() {
+                    let resolves = aid.parse::<usize>().ok().is_some_and(|i| i < authors.len());
+                    if !resolves && bad_author_seen.insert(aid.to_string()) {
+                        diags.push(Diagnostic::new(
+                            "OOX-W-020",
+                            Severity::Warning,
+                            format!(
+                                "sheet '{}': comment on {} has unresolvable authorId '{}' ({} authors)",
+                                sheet_name,
+                                cell_ref,
+                                aid,
+                                authors.len()
+                            ),
+                        ));
+                    }
+                }
+                let mut text = String::new();
+                for child in children {
+                    if let XmlNode::Element {
+                        name: cn,
+                        children: ci,
+                        ..
+                    } = child
+                    {
+                        if cn.local_name == "text" {
+                            extract_text_from_children(ci, &mut text);
+                        }
+                    }
+                }
+                out.push(SheetComment {
+                    id: ElementId::derive(
+                        "comment",
+                        &[sheet_name, cell_ref.as_str(), &ordinal.to_string()],
+                        &author,
+                    ),
+                    cell_ref: cell_ref.clone(),
+                    author,
+                    text,
+                });
+            } else {
+                // INV-2: a comment without an anchor cell is malformed —
+                // skip it, but say so.
+                diags.push(Diagnostic::new(
+                    "OOX-W-020",
+                    Severity::Warning,
+                    format!(
+                        "sheet '{}': comment element without ref attribute skipped",
+                        sheet_name
+                    ),
+                ));
+            }
+        }
+        for child in children {
+            collect_sheet_comments(child, sheet_name, authors, bad_author_seen, diags, out);
+        }
+    }
+}
+
+/// Parse the worksheet `<sheetPr><tabColor>` element (B3 — audit R6).
+///
+/// Returns the raw `rgb` attribute value (typically 8-digit ARGB, e.g.
+/// `"FFE2483A"`) verbatim. A `<tabColor>` using the `indexed`/`theme` form
+/// carries no hex string and yields `None` (v1 limitation — documented).
+///
+/// COLOR CONVENTION (B3 audit §9.5 — INCONSISTENT BY DESIGN, documented):
+/// font/fill colors surface as 6-char RGB (alpha stripped in
+/// `cell_style_info_to_ir` / the patternFill path — the IR's documented
+/// convention, same as `CellRun::color`), while `tab_color` surfaces the
+/// raw 8-char ARGB verbatim because tabColor is NOT part of the cell-style
+/// normalization path — it is a raw-attribute pass-through.  Unifying
+/// either way would change surface output (golden CONTENT drift + a
+/// breaking change for consumers of one of the two conventions), so the
+/// split is kept and documented rather than silently "unified".
+fn parse_tab_color(root: &XmlNode) -> Option<String> {
+    let mut found: Option<String> = None;
+    fn walk(node: &XmlNode, found: &mut Option<String>) {
+        if found.is_some() {
+            return;
+        }
+        if let XmlNode::Element {
+            name, attributes, ..
+        } = node
+        {
+            if name.local_name == "tabColor" {
+                if let Some(rgb) = get_attr(attributes, "rgb") {
+                    *found = Some(rgb.clone());
+                    return;
+                }
+            }
+        }
+        if let XmlNode::Element { children, .. } = node {
+            for child in children {
+                walk(child, found);
+            }
+        }
+    }
+    walk(root, &mut found);
+    found
+}
+
+/// Convert a resolved [`CellStyleInfo`] into the IR [`SheetCellStyle`],
+/// normalizing every color to the IR's 6-digit RGB convention (alpha
+/// stripped — the same convention as [`CellRun::color`]).
+fn cell_style_info_to_ir(info: &CellStyleInfo) -> gp_core::ir::SheetCellStyle {
+    fn strip_alpha(rgb: &str) -> String {
+        if rgb.len() >= 8 {
+            rgb[rgb.len() - 6..].to_string()
+        } else {
+            rgb.to_string()
+        }
+    }
+    fn line_to_ir(l: &Option<BorderLine>) -> Option<gp_core::ir::SheetBorderLine> {
+        l.as_ref().map(|line| gp_core::ir::SheetBorderLine {
+            style: line.style.clone(),
+            color: line.color.as_deref().map(strip_alpha),
+        })
+    }
+    let mut style = gp_core::ir::SheetCellStyle::default();
+    if let Some(f) = &info.font {
+        style.font = Some(gp_core::ir::SheetCellFont {
+            name: f.name.clone(),
+            size_pt: f.sz,
+            bold: f.bold,
+            italic: f.italic,
+            underline: f.underline,
+            color: f.color.as_deref().map(strip_alpha),
+        });
+    }
+    if let Some(fill) = &info.fill {
+        style.fill = fill
+            .pattern_fill
+            .as_ref()
+            .map(|pf| gp_core::ir::SheetCellFill {
+                pattern_type: pf.pattern.clone(),
+                fg_color: pf.fg_color.as_deref().map(strip_alpha),
+                bg_color: pf.bg_color.as_deref().map(strip_alpha),
+            });
+    }
+    if let Some(b) = &info.border {
+        style.border = Some(gp_core::ir::SheetCellBorder {
+            left: line_to_ir(&b.left),
+            right: line_to_ir(&b.right),
+            top: line_to_ir(&b.top),
+            bottom: line_to_ir(&b.bottom),
+            diagonal: line_to_ir(&b.diagonal),
+        });
+    }
+    if let Some(a) = &info.alignment {
+        style.alignment = Some(gp_core::ir::SheetCellAlignment {
+            horizontal: a.horizontal.clone(),
+            vertical: a.vertical.clone(),
+            wrap_text: a.wrap_text,
+            text_rotation: a.text_rotation,
+        });
+    }
+    style
+}
+
 /// Parse a single sheet's worksheet XML into a Sheet IR.
+///
+/// C8: `sheet_position` is the sheet's 0-based position in the workbook
+/// (matches `localSheetId` on defined names — Excel convention) and
+/// `defined_names` are the workbook's defined names, both consumed by
+/// formula evaluation (F5 named ranges).
+///
+/// C8: `diags` is the CALLER's diagnostic vector — sheet-level diagnostics
+/// (formula GP-F-0xx parity/refusal findings, per-sheet OOX-R020, style and
+/// comment warnings) used to die in a function-local vec that `Ok(Sheet)`
+/// dropped, so `ReadResult.diagnostics` never carried them (caught by
+/// `test_c8_named_range_and_structured_ref_production_resolution`).
+#[allow(clippy::too_many_arguments)]
 fn read_sheet(
     package: &OpcPackage,
     sheet_name: &str,
     sheet_id: &str,
-    shared_strings: &[String],
+    state: Option<String>,
+    sheet_position: usize,
+    defined_names: &[DefinedName],
+    shared_strings: &[SstString],
     styles: &XlsxStyles,
+    date1904: bool,
+    diags: &mut Vec<Diagnostic>,
 ) -> Result<Sheet, Vec<Diagnostic>> {
-    let mut diags: Vec<Diagnostic> = Vec::new();
-
     // Resolve worksheet part URI
     let sheet_uri = resolve_sheet_part(package, sheet_id)?;
     let part = find_part(package, &sheet_uri)?;
@@ -2128,6 +2893,13 @@ fn read_sheet(
 
     // Parse worksheet relationships for r:id resolution
     let ws_rels = parse_worksheet_rels(package, &sheet_uri);
+
+    // B3 (audit R6/R24): tab color + cell comments.
+    let tab_color = parse_tab_color(&doc.root);
+    let comments = parse_sheet_comments(package, &sheet_uri, sheet_name, &mut *diags);
+    // B3: dedupe key for out-of-range cellXfs warnings (once per distinct
+    // bad index per sheet — never per cell).
+    let mut bad_xf_seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
 
     // Look for sheetData
     let mut sheet_rows: Vec<SheetRow> = Vec::new();
@@ -2227,7 +2999,9 @@ fn read_sheet(
                                         shared_strings,
                                         styles,
                                         row_num,
-                                        &mut diags,
+                                        &mut *diags,
+                                        &mut bad_xf_seen,
+                                        date1904,
                                     ) {
                                         row_cells.push(cell);
                                     }
@@ -2285,8 +3059,15 @@ fn read_sheet(
     // Parse hyperlinks
     let hyperlinks = parse_hyperlinks(&doc.root, &ws_rels);
 
-    // Formula evaluation (C15)
-    evaluate_sheet_formulas(&sheet_rows, sheet_name, &mut diags);
+    // Formula evaluation (C15; C8/F5+F7: named ranges + structured refs)
+    evaluate_sheet_formulas(
+        &sheet_rows,
+        sheet_name,
+        sheet_position,
+        defined_names,
+        &tables,
+        &mut *diags,
+    );
 
     diags.push(Diagnostic::new(
         "OOX-R020",
@@ -2303,6 +3084,9 @@ fn read_sheet(
     Ok(Sheet {
         id: sheet_id_elem,
         name: sheet_name.to_string(),
+        state,
+        tab_color,
+        comments,
         rows: sheet_rows,
         merged_ranges,
         header_row: None,
@@ -2323,12 +3107,22 @@ fn read_sheet(
 }
 
 /// Parse a single cell element into a SheetCell.
+///
+/// `bad_xf_seen` collects the out-of-range cellXfs indices already reported
+/// for this sheet, so the INV-2 warning fires once per distinct bad index
+/// instead of once per cell (B3).
+///
+/// F2: `date1904` is the workbook's date system (`workbook.xml`
+/// `<workbookPr date1904>`) — it selects the epoch for resolving
+/// date-formatted serials into [`SheetCell::typed_value`].
 fn parse_cell(
     cell_elem: &XmlNode,
-    shared_strings: &[String],
+    shared_strings: &[SstString],
     styles: &XlsxStyles,
     row_num: usize,
     diags: &mut Vec<Diagnostic>,
+    bad_xf_seen: &mut std::collections::HashSet<usize>,
+    date1904: bool,
 ) -> Option<SheetCell> {
     let XmlNode::Element {
         name: _,
@@ -2358,25 +3152,41 @@ fn parse_cell(
         None
     });
 
-    // Resolve number_format from styles
-    let number_format = style_idx.and_then(|si| {
-        if let Ok(idx) = si.parse::<usize>() {
-            if idx < styles.cell_xfs.len() {
-                let xf = &styles.cell_xfs[idx];
-                if xf.num_fmt_id > 0 {
-                    // Check custom numFmts
-                    for nf in &styles.num_formats {
-                        if nf.format_id == xf.num_fmt_id {
-                            return Some(nf.format_code.clone());
-                        }
-                    }
-                } else {
-                    return Some("General".to_string());
-                }
+    // B3: resolve the FULL cell style (number format + font/fill/border/
+    // alignment) through the styles.xml tables when the cell carries an `s`
+    // (cellXfs) index. Resolution happens at READ time — the lookup is a
+    // bounded table index plus small-struct clone per styled cell, and the
+    // B3 scope requires the resolved values in the IR. Unstyled cells (no
+    // `s` attribute) stay `None`: they inherit the workbook defaults
+    // (cellXfs[0]), which are not repeated per cell.
+    //
+    // The number-format resolution gains the built-in numFmtId fallback
+    // (resolve_cell_style): openpyxl writes e.g. "0.00%" as built-in id 10
+    // with no custom <numFmt>, which the old custom-table-only lookup
+    // missed (audit R12 parity).
+    let resolved_style = match style_idx.and_then(|si| si.parse::<usize>().ok()) {
+        Some(idx) if idx < styles.cell_xfs.len() => Some(resolve_cell_style(styles, idx)),
+        Some(idx) => {
+            // INV-2: an unresolvable style index is a real defect — report
+            // it once per distinct index per sheet, never silently.
+            if bad_xf_seen.insert(idx) {
+                diags.push(Diagnostic::new(
+                    "OOX-W-020",
+                    Severity::Warning,
+                    format!(
+                        "sheet cell {} style index {} out of range ({} cellXfs); cell style unresolved",
+                        ref_val,
+                        idx,
+                        styles.cell_xfs.len()
+                    ),
+                ));
             }
+            None
         }
-        None
-    });
+        None => None,
+    };
+    let number_format = resolved_style.as_ref().and_then(|r| r.num_format.clone());
+    let cell_style = resolved_style.as_ref().map(cell_style_info_to_ir);
 
     // Extract values and formulas
     let mut value: Option<String> = None;
@@ -2411,11 +3221,30 @@ fn parse_cell(
                         value = Some(text.clone());
                     }
 
-                    // For t="s" cells, <v> contains the shared string INDEX
+                    // For t="s" cells, <v> contains the shared string INDEX.
+                    //
+                    // DELIBERATE SEMANTICS (B3 audit §9.5 — documented, not
+                    // "fixed"): `value` is the RESOLVED string (via SST) and
+                    // `cached_value` keeps the RAW <v> text — the SST index.
+                    // This is honest raw-cache semantics: `cached_value` is
+                    // the literal cache payload a consumer would diff against
+                    // the SST, and the display chain prefers `value` anyway
+                    // (ir_convert: value → cached_value → formula), so the
+                    // surface never shows a bare index for a resolvable
+                    // t="s" cell.  Resolving cached_value here would destroy
+                    // the raw-cache meaning and mislead SST-diffing
+                    // consumers; the blemish is documentation-only.
                     if cell_type == "s" {
                         if let Ok(idx) = text.trim().parse::<usize>() {
                             if idx < shared_strings.len() {
-                                value = Some(shared_strings[idx].clone());
+                                let entry = &shared_strings[idx];
+                                value = Some(entry.text.clone());
+                                // B3 (audit R11): Excel's native encoding
+                                // stores per-run formatting inside the SST —
+                                // carry the runs through when present.
+                                if entry.rich.is_some() {
+                                    cell_rich = entry.rich.clone();
+                                }
                             } else {
                                 diags.push(Diagnostic::new(
                                     "OOX-W-020",
@@ -2497,6 +3326,63 @@ fn parse_cell(
         cached_value.clone()
     };
 
+    // F2 (xlsx read remainder): the cell's data type + typed value, in
+    // openpyxl-3.1.5 reader semantics (see [`SheetCell::data_type`] /
+    // [`SheetCell::typed_value`] in the IR for the full mapping).  The
+    // precedence mirrors openpyxl's `parse_cell`: a `<f>` child wins over
+    // the `t` attribute (formula cells are `f`), then the `t` dispatch
+    // (s/inlineStr/str fold to `s`; b → real bool; e keeps the error text
+    // as `value`), then the numeric family — where a DATE numFmt resolves
+    // the serial to an ISO 8601 `typed_value` (the raw serial stays in
+    // `value`; a non-date numFmt stays `n`, never fabricated).  Cells with
+    // neither value nor formula carry no data type (nothing to type).
+    let mut data_type: Option<String> = None;
+    let mut typed_value: Option<serde_json::Value> = None;
+    if final_value.is_some() || formula.is_some() {
+        if formula.is_some() {
+            data_type = Some("f".to_string());
+        } else {
+            match cell_type {
+                "s" | "inlineStr" | "str" => data_type = Some("s".to_string()),
+                "b" => {
+                    data_type = Some("b".to_string());
+                    typed_value = Some(serde_json::Value::Bool(
+                        cached_value.as_deref() == Some("1"),
+                    ));
+                }
+                "e" => data_type = Some("e".to_string()),
+                "d" => {
+                    // ECMA ISO-8601 date cell: the <v> text is already ISO
+                    // 8601; openpyxl parses and re-formats it, stichos keeps
+                    // the raw text as the typed value (no re-formatting).
+                    data_type = Some("d".to_string());
+                    typed_value = final_value.clone().map(serde_json::Value::String);
+                }
+                "n" => {
+                    let serial = final_value
+                        .as_deref()
+                        .and_then(|v| v.trim().parse::<f64>().ok());
+                    let num_fmt_id = style_idx
+                        .and_then(|si| si.parse::<usize>().ok())
+                        .and_then(|idx| styles.cell_xfs.get(idx).map(|xf| xf.num_fmt_id));
+                    let is_date = num_fmt_id.map(|id| num_fmt_is_date(styles, id)) == Some(true);
+                    match (serial, is_date) {
+                        (Some(v), true) => {
+                            data_type = Some("d".to_string());
+                            typed_value =
+                                excel_serial_to_iso(v, date1904).map(serde_json::Value::String);
+                        }
+                        _ => data_type = Some("n".to_string()),
+                    }
+                }
+                // Malformed / extension `t` value: surface it verbatim —
+                // never silently re-typed (openpyxl passes unknown types
+                // through the same way).
+                other => data_type = Some(other.to_string()),
+            }
+        }
+    }
+
     // Use a simplified ID path
     let cell_path = format!("{}:{}", ref_val, row_num);
     let cell_id = ElementId::derive("sheet_cell", &[&cell_path], &cell_path);
@@ -2511,12 +3397,30 @@ fn parse_cell(
         style_name,
         number_format,
         rich: cell_rich,
+        style: cell_style,
+        data_type,
+        typed_value,
     })
 }
 
 /// Evaluate formulas across all cells in a sheet, adding diagnostics for
 /// refused formulas and parity mismatches.
-fn evaluate_sheet_formulas(rows: &[SheetRow], sheet_name: &str, diags: &mut Vec<Diagnostic>) {
+///
+/// C8: the evaluation context additionally resolves workbook defined names
+/// (single-cell refs only — `localSheetId` matches the sheet's 0-based
+/// position per the Excel convention, and sheet-local names win over
+/// workbook-global ones) and structured table references (`Table1[Col]`,
+/// current-row `[Col]` / `[@Col]`) against this sheet's tables.  Anything
+/// unresolvable stays on the honest GP-F-040 / GP-F-023 paths — no
+/// fabricated values.
+fn evaluate_sheet_formulas(
+    rows: &[SheetRow],
+    sheet_name: &str,
+    sheet_position: usize,
+    defined_names: &[DefinedName],
+    tables: &[XlsxTable],
+    diags: &mut Vec<Diagnostic>,
+) {
     // Build a cell map: cell_ref (e.g., "A1") -> cell value
     let mut cell_map: HashMap<String, CachedCellValue> = HashMap::new();
     for row in rows {
@@ -2566,8 +3470,32 @@ fn evaluate_sheet_formulas(rows: &[SheetRow], sheet_name: &str, diags: &mut Vec<
         }
     }
 
+    // C8/F5: partition defined names — this sheet's locals (localSheetId ==
+    // 0-based sheet position, Excel convention) and workbook globals.
+    // Names local to OTHER sheets are not visible here.
+    let mut local_ranges: HashMap<String, String> = HashMap::new();
+    let mut global_ranges: HashMap<String, String> = HashMap::new();
+    for dn in defined_names {
+        match dn.local_sheet_id {
+            Some(id) if id == sheet_position as i32 => {
+                local_ranges.insert(dn.name.to_lowercase(), dn.ref_formula.clone());
+            }
+            None => {
+                global_ranges.insert(dn.name.to_lowercase(), dn.ref_formula.clone());
+            }
+            _ => {}
+        }
+    }
+
     // Build context
-    let ctx = XlsxCellContext { cell_map };
+    let ctx = XlsxCellContext {
+        cell_map,
+        local_ranges,
+        global_ranges,
+        tables,
+        sheet_name,
+        current: std::cell::Cell::new(None),
+    };
 
     // Evaluate each formula
     for row in rows {
@@ -2577,25 +3505,59 @@ fn evaluate_sheet_formulas(rows: &[SheetRow], sheet_name: &str, diags: &mut Vec<
                 let formula = formula_str.trim_start_matches('=');
 
                 // Step 1: Check for hostile/unrefused formulas
+                //
+                // C8/F7: the external-workbook bracket rule is exempted
+                // only when the brackets are the SOLE refusal trigger and
+                // the formula parses cleanly — i.e. it is a structured
+                // table reference (Table1[Col], [Col], [@Col]).  Real
+                // external references ([Book.xlsx]Sheet1!A1) fail to
+                // parse and stay refused (GP-F-001); the exemption is
+                // strictly narrower than the status quo.
                 if let Some(code) = check_refusal(formula) {
-                    let code_str = gp_f_code_str(code);
-                    diags.push(Diagnostic::new(
-                        code_str.to_string(),
-                        Severity::Warning,
-                        format!(
-                            "sheet '{}': formula refused ({}): {}",
-                            sheet_name, code_str, formula
-                        ),
-                    ));
-                    // Use cached value only - already in cell
-                    continue;
+                    let structured_ref = code == GpFCode::ExternalWorkbook
+                        && check_refusal_no_external(formula).is_none()
+                        && parse_formula(formula).is_ok();
+                    if !structured_ref {
+                        let code_str = gp_f_code_str(code);
+                        diags.push(Diagnostic::new(
+                            code_str.to_string(),
+                            Severity::Warning,
+                            format!(
+                                "sheet '{}': formula refused ({}): {}",
+                                sheet_name, code_str, formula
+                            ),
+                        ));
+                        // Use cached value only - already in cell
+                        continue;
+                    }
                 }
 
                 // Step 2: Parse and evaluate
                 match parse_formula(formula) {
                     Ok(node) => {
+                        // C8/F7: position the context at the formula cell
+                        // (current-row structured refs [Col] / [@Col]).
+                        ctx.set_current(cell.row, cell.col);
                         // Try to evaluate with available cell context
                         if let Some(eval_result) = evaluate(&node, &ctx) {
+                            // C8/F7: engine refusals (GP-F-022/023 embedded
+                            // in the error message) surface as honest
+                            // diagnostics carrying the engine's code; the
+                            // cached value stands (parity is not meaningful
+                            // for a refusal).
+                            if let EvalResult::Error(ref msg) = eval_result {
+                                if let Some(code) = embedded_refusal_code(msg) {
+                                    diags.push(Diagnostic::new(
+                                        code,
+                                        Severity::Warning,
+                                        format!(
+                                            "sheet '{}': formula {} — {}",
+                                            sheet_name, formula, msg
+                                        ),
+                                    ));
+                                    continue;
+                                }
+                            }
                             let computed_str = eval_result_to_string(&eval_result);
                             let cached = cell.cached_value.as_deref();
 
@@ -2681,11 +3643,40 @@ fn col_to_ref(col: usize, row: usize) -> String {
 }
 
 /// Cell context for formula evaluation during xlsx parsing.
-struct XlsxCellContext {
+///
+/// C8/F5+F7: beyond the cell map, the context resolves defined names
+/// (single-cell refs only — see `resolve_named_ref`) and structured table
+/// references (`Table1[Col]`, current-row `[Col]` / `[@Col]`).  Every
+/// unresolvable lookup returns `None`, which the evaluator turns into the
+/// honest GP-F-040 / GP-F-023 paths — never a fabricated value.
+struct XlsxCellContext<'a> {
     cell_map: HashMap<String, CachedCellValue>,
+    /// Sheet-local defined names for the sheet under evaluation,
+    /// lowercased name → ref_formula.  Win over global names on their
+    /// sheet (Excel semantics).
+    local_ranges: HashMap<String, String>,
+    /// Workbook-global defined names (no localSheetId),
+    /// lowercased name → ref_formula.
+    global_ranges: HashMap<String, String>,
+    /// Tables defined on this sheet (structured-ref resolution).
+    tables: &'a [XlsxTable],
+    /// Name of the sheet under evaluation (sheet-qualified name refs).
+    sheet_name: &'a str,
+    /// Position (0-based row, col) of the formula cell being evaluated —
+    /// set per cell before each `evaluate` call (single-threaded; interior
+    /// mutability through `Cell`).  `None` = unset.
+    current: std::cell::Cell<Option<(usize, usize)>>,
 }
 
-impl FormulaContext for XlsxCellContext {
+impl<'a> XlsxCellContext<'a> {
+    /// Point the context at the formula cell currently being evaluated
+    /// (current-row structured refs resolve against this position).
+    fn set_current(&self, row: usize, col: usize) {
+        self.current.set(Some((row, col)));
+    }
+}
+
+impl FormulaContext for XlsxCellContext<'_> {
     fn get_cell(&self, ref_name: &str) -> Option<CachedCellValue> {
         self.cell_map.get(ref_name).cloned()
     }
@@ -2695,6 +3686,166 @@ impl FormulaContext for XlsxCellContext {
         // The evaluator will treat this as "unresolved" and use cached value
         None
     }
+
+    /// C8/F5: resolve a defined name to a single cached cell value.
+    ///
+    /// Only single-cell references resolve honestly to a scalar (the
+    /// `NamedRangeContext` contract is name → single value).  Multi-cell
+    /// ranges, constants, formula-defined names, other-sheet qualifications,
+    /// and empty target cells return `None` → the evaluator's GP-F-040
+    /// "unresolved" path (cached value stands).
+    fn get_named_range(&self, name: &str) -> Option<CachedCellValue> {
+        let lname = name.to_lowercase();
+        let ref_formula = self
+            .local_ranges
+            .get(&lname)
+            .or_else(|| self.global_ranges.get(&lname))?;
+        resolve_named_ref(ref_formula, self.sheet_name, &self.cell_map)
+    }
+
+    /// C8/F7: resolve a structured table reference.
+    ///
+    /// - `Table1[Col]` (table non-empty): the full data column — header row
+    ///   excluded, totals row excluded when `totals_row_shown` (documented
+    ///   heuristic: the IR carries the flag, not per-row markers), empty
+    ///   cells skipped (matches Excel SUM/COUNT/COUNTIF blank handling).
+    /// - `[Col]` / `[@Col]` (table empty): current-row form — resolved
+    ///   against the table containing the formula cell's own position.
+    ///
+    /// Unknown table/column, header- or totals-row positions, and
+    /// data-less tables return `None` → the evaluator's honest GP-F-023
+    /// path.  Table/column names match case-insensitively (Excel semantics).
+    fn get_structured_ref(&self, table: &str, column: &str) -> Option<Vec<CachedCellValue>> {
+        let col_l = column.to_lowercase();
+        if table.is_empty() {
+            // Current-row form: [Col] / [@Col].
+            let (row, col) = self.current.get()?;
+            let tbl = self.tables.iter().find(|t| {
+                parse_table_ref(&t.ref_range)
+                    .map(|(sr, sc, er, ec)| row >= sr && row <= er && col >= sc && col <= ec)
+                    .unwrap_or(false)
+            })?;
+            let (sr, sc, er, _) = parse_table_ref(&tbl.ref_range)?;
+            let idx = table_column_index(tbl, &col_l)?;
+            let sheet_col = sc + idx;
+            // The formula cell must sit in a data row (header row excluded;
+            // totals row excluded when shown).
+            let last_data_row = if tbl.totals_row_shown == Some(true) {
+                er.saturating_sub(1)
+            } else {
+                er
+            };
+            if row <= sr || row > last_data_row {
+                return None;
+            }
+            self.cell_map
+                .get(&col_to_ref(sheet_col, row))
+                .cloned()
+                .map(|v| vec![v])
+        } else {
+            // Table1[Col] form — the full data column.
+            let tbl = self.tables.iter().find(|t| {
+                t.name.eq_ignore_ascii_case(table)
+                    || (!t.display_name.is_empty() && t.display_name.eq_ignore_ascii_case(table))
+            })?;
+            let (sr, sc, er, _) = parse_table_ref(&tbl.ref_range)?;
+            let idx = table_column_index(tbl, &col_l)?;
+            let sheet_col = sc + idx;
+            let last_data_row = if tbl.totals_row_shown == Some(true) {
+                er.saturating_sub(1)
+            } else {
+                er
+            };
+            if last_data_row <= sr {
+                // Header-only table: no data rows — refuse honestly.
+                return None;
+            }
+            let mut values = Vec::new();
+            for row in (sr + 1)..=last_data_row {
+                if let Some(v) = self.cell_map.get(&col_to_ref(sheet_col, row)) {
+                    values.push(v.clone());
+                }
+            }
+            if values.is_empty() {
+                None
+            } else {
+                Some(values)
+            }
+        }
+    }
+}
+
+/// Parse a table's ref_range ("A1:D11") into 0-based
+/// (start_row, start_col, end_row, end_col).  A table reference must be a
+/// range; a degenerate single-cell ref is rejected (honest `None`).
+fn parse_table_ref(ref_range: &str) -> Option<(usize, usize, usize, usize)> {
+    if !ref_range.contains(':') {
+        return None;
+    }
+    let (sr, sc, er, ec) = merged_range_ref(ref_range);
+    Some((sr, sc, er, ec))
+}
+
+/// Positional index of a lowercased column name in a table's column list.
+/// The reader leaves `column_index` unset, so the positional (left-to-right)
+/// order in the sheet is the resolution.
+fn table_column_index(tbl: &XlsxTable, column_lower: &str) -> Option<usize> {
+    tbl.columns
+        .iter()
+        .position(|c| c.name.to_lowercase() == column_lower)
+}
+
+/// Resolve a defined name's ref_formula to a single cached cell value.
+///
+/// C8/F5: handles sheet-qualified refs (`Sheet1!$A$1`, `'Quoted
+/// Sheet'!$A$1` — resolving only when the qualification names the sheet
+/// under evaluation), strips `$` absolute markers, and resolves A1-style
+/// single-cell refs against `cell_map` (case-insensitive, Excel semantics).
+///
+/// Honest refusals (`None`): multi-cell ranges (`$A$1:$A$5` — the
+/// `NamedRangeContext` contract is name → single value, and implicit
+/// intersection depends on the formula cell's position), constants and
+/// formula-defined names, other-sheet qualifications, and cells absent
+/// from the map.
+fn resolve_named_ref(
+    ref_formula: &str,
+    sheet_name: &str,
+    cell_map: &HashMap<String, CachedCellValue>,
+) -> Option<CachedCellValue> {
+    let mut rest = ref_formula.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    // Sheet-qualified ref: Sheet!ref or 'Quoted Sheet'!ref.
+    if let Some(bang) = rest.rfind('!') {
+        let sheet_part = rest[..bang].trim().trim_matches('\'');
+        if !sheet_part.eq_ignore_ascii_case(sheet_name) {
+            return None;
+        }
+        rest = rest[bang + 1..].trim();
+    }
+    // Strip absolute-reference markers.
+    let cell_ref: String = rest.chars().filter(|c| *c != '$').collect();
+    // An A1-style single cell: letters then digits, nothing else.  Ranges
+    // (':' → refusal), constants ("100" → no letters), and formula-defined
+    // names ("SUM(...)" → non-alphanumeric) all refuse honestly here.
+    let mut letters = 0usize;
+    let mut digits = 0usize;
+    let mut seen_digit = false;
+    for c in cell_ref.chars() {
+        if c.is_ascii_alphabetic() && !seen_digit {
+            letters += 1;
+        } else if c.is_ascii_digit() {
+            seen_digit = true;
+            digits += 1;
+        } else {
+            return None;
+        }
+    }
+    if letters == 0 || digits == 0 {
+        return None;
+    }
+    cell_map.get(&cell_ref.to_ascii_uppercase()).cloned()
 }
 
 // ===========================================================================
@@ -2767,10 +3918,34 @@ pub fn read_xlsx(package: &OpcPackage) -> Result<ReadResult, Vec<Diagnostic>> {
         }
     };
 
-    // 4. Parse each sheet → Sheet with rows/cells
+    // 3b. Parse definedNames from workbook.xml.  C8/F5: formula evaluation
+    // resolves defined names, so the parse must happen BEFORE the sheet
+    // loop; the OOX-R025 diagnostic keeps its historical position below
+    // (diagnostic ordering is observable).
+    let defined_names = parse_defined_names(package);
+
+    // 3c. F2: the workbook date system (`<workbookPr date1904>`) — selects
+    // the epoch for resolving date-formatted serials into typed cell values.
+    let date1904 = read_date1904(package);
+
+    // 4. Parse each sheet → Sheet with rows/cells.  C8: sheet-level
+    // diagnostics (formula parity/refusal findings, per-sheet info, style
+    // and comment warnings) flow into the caller's `diags` — they used to
+    // die in read_sheet's local vec on the Ok path.
     let mut sheet_ir_vec: Vec<Sheet> = Vec::new();
-    for (sheet_name, sheet_id) in &sheets_meta {
-        match read_sheet(package, sheet_name, sheet_id, &shared_strings, &styles) {
+    for (sheet_position, (sheet_name, sheet_id, state)) in sheets_meta.iter().enumerate() {
+        match read_sheet(
+            package,
+            sheet_name,
+            sheet_id,
+            state.clone(),
+            sheet_position,
+            &defined_names,
+            &shared_strings,
+            &styles,
+            date1904,
+            &mut diags,
+        ) {
             Ok(sheet) => {
                 sheet_ir_vec.push(sheet);
             }
@@ -2788,13 +3963,38 @@ pub fn read_xlsx(package: &OpcPackage) -> Result<ReadResult, Vec<Diagnostic>> {
         }
     }
 
-    // 5. Parse definedNames from workbook.xml
-    let defined_names = parse_defined_names(package);
+    // 5. definedNames were parsed at step 3b (C8/F5); report the count.
     if !defined_names.is_empty() {
         diags.push(Diagnostic::new(
             "OOX-R025",
             Severity::Info,
             format!("definedNames: {} names found", defined_names.len()),
+        ));
+    }
+
+    // 5b. Parse docProps/core.xml → core document properties (C2/audit R34:
+    // the xlsx reader never parsed the part before).  CORE terms only —
+    // openpyxl's `wb.properties` surface; the extended app.xml properties are
+    // not part of this IR field.  Missing/unparseable part → honest `None`.
+    let properties = super::docx::read_doc_core_props(package);
+
+    // 5c. F3a (gap X2): charts + images read surface — `xl/charts/chartN.xml`
+    // parts reached through worksheet rels → drawing rels → chart part, and
+    // `xl/media/*` parts reached the same way through `<xdr:pic>` anchors.
+    // Chart-part parse failures are HARD refusals (INV-2, pptx B4 precedent):
+    // the surface never quietly omits a chart part the reader saw.
+    let (charts, orphan_charts, images) =
+        read_charts_and_images(package, &sheets_meta, &mut diags)?;
+    if !charts.is_empty() || !orphan_charts.is_empty() || !images.is_empty() {
+        diags.push(Diagnostic::new(
+            "OOX-R031",
+            Severity::Info,
+            format!(
+                "charts: {} (+ {} orphan), images: {}",
+                charts.len(),
+                orphan_charts.len(),
+                images.len()
+            ),
         ));
     }
 
@@ -2804,6 +4004,10 @@ pub fn read_xlsx(package: &OpcPackage) -> Result<ReadResult, Vec<Diagnostic>> {
         ir_version_migration: None,
         sheets: sheet_ir_vec,
         defined_names,
+        properties,
+        charts,
+        orphan_charts,
+        images,
     };
 
     // 6. Serialize to JSON
@@ -2839,6 +4043,606 @@ pub fn read_xlsx(package: &OpcPackage) -> Result<ReadResult, Vec<Diagnostic>> {
         ir: ir_bytes,
         diagnostics: diags,
     })
+}
+
+// ===========================================================================
+// F3a (gap X2): charts + images read surface
+// ===========================================================================
+//
+// Charts and images live in `xl/charts/chartN.xml` / `xl/media/*` parts,
+// reached through the chain: worksheet part → worksheet rels (`drawing`
+// relationship type) → `xl/drawings/drawingN.xml` → anchor → chart rel
+// (`<xdr:graphicFrame>` graphicData) or image rel (`<xdr:pic>` blip). The
+// chart ML inside `xl/charts/chartN.xml` is format-identical to the pptx
+// chart ML, so the parse is REUSED from the pptx B4 reader
+// (`super::pptx::parse_chart_part`) — same cache semantics, same honesty
+// rules (INV-2):
+//
+// * a chart part that fails to parse is a HARD refusal (the accumulated
+//   diagnostics refuse the whole read) — never a silent drop;
+// * chart VALUES come from the chart part's own caches; openpyxl-authored
+//   charts carry NO caches, so their series surface with empty
+//   categories/values (honest nulls, never fabricated);
+// * orphan chart parts (no worksheet drawing reaches them) surface in
+//   `Spreadsheet::orphan_charts` (pptx `Presentation::orphan_charts`
+//   precedent) instead of being silently ignored.
+//
+// Known limits (documented, not silently dropped):
+// * images are surfaced per `<xdr:pic>` PLACEMENT that is a DIRECT child of
+//   a sheet-drawing anchor — pictures inside group shapes (`<xdr:grpSp>`)
+//   or shapes (`<xdr:sp>` with a blipFill) are NOT parsed;
+// * pixel dimensions are parsed for PNG (IHDR) and JPEG (SOF) only — other
+//   formats surface with `width_px`/`height_px` = None (honest null);
+// * `XlsxChart` deliberately drops the pptx `embedded_workbook`/`title_ref`
+//   fields: xlsx chart `<c:f>` references point into the HOST workbook the
+//   reader already surfaces, not a `ppt/embeddings/*.xlsx` package rel.
+
+/// Relationship type for worksheet drawing parts (F3a).
+const XLSX_REL_DRAWING: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing";
+/// Relationship type for xlsx chart parts (F3a — same type URI as pptx).
+const XLSX_REL_CHART: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart";
+/// Relationship type for image parts (F3a).
+const XLSX_REL_IMAGE: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
+/// The `<a:graphicData @uri>` of a chart graphic frame (F3a).
+const CHART_GRAPHIC_DATA_URI: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
+
+/// Soft-warning code for F3a drawing/image read failures (a missing or
+/// unparseable drawing part, an unresolved blip reference — the sheet data
+/// itself is intact, so these warn, never refuse).
+const OOX_W_024_DRAWING: &str = "OOX-W-024";
+
+/// Get a namespaced attribute value (F3a): the XML parser stores prefixed
+/// attribute names VERBATIM (e.g. `r:id` — `prefix` stays `None`), so this
+/// matches the bare key OR a `*:key` suffix — the same semantics the pptx
+/// reader's attribute helper applies (its `r:id` chart lookups).
+fn get_attr_ns<'a>(
+    attrs: &'a BTreeMap<super::xml::TagName, String>,
+    key: &str,
+) -> Option<&'a String> {
+    attrs
+        .iter()
+        .find(|(k, _)| k.local_name == key || k.local_name.ends_with(&format!(":{}", key)))
+        .map(|(_, v)| v)
+}
+
+/// F3a soft warning for a drawing-part read failure (the sheet data itself is
+/// intact — these warn, never refuse).
+fn warn_drawing(diags: &mut Vec<Diagnostic>, drawing_uri: &str, msg: String) {
+    diags.push(Diagnostic::new(
+        OOX_W_024_DRAWING,
+        Severity::Warning,
+        format!("Drawing part '{}': {}", drawing_uri, msg),
+    ));
+}
+
+/// The chart/image read triple [`read_charts_and_images`] produces:
+/// (sheet-referenced charts, orphan charts, anchored images).
+type ChartsImagesResult = (Vec<XlsxChart>, Vec<XlsxChart>, Vec<XlsxImage>);
+
+/// Parse the workbook's charts + images (F3a read surface).
+///
+/// `sheets` is the `(name, sheetId, state)` list from [`read_sheets`], in
+/// workbook order — the same order [`Spreadsheet::sheets`] carries, so the
+/// `sheet_index` attributions line up. Hard chart-part failures (INV-2)
+/// return `Err`; drawing/image soft failures warn into `diags`.
+fn read_charts_and_images(
+    package: &OpcPackage,
+    sheets: &[(String, String, Option<String>)],
+    diags: &mut Vec<Diagnostic>,
+) -> Result<ChartsImagesResult, Vec<Diagnostic>> {
+    let mut charts: Vec<XlsxChart> = Vec::new();
+    let mut images: Vec<XlsxImage> = Vec::new();
+    let mut hard_diags: Vec<Diagnostic> = Vec::new();
+    let mut referenced_charts: BTreeSet<String> = BTreeSet::new();
+
+    for (sheet_index, (sheet_name, sheet_id, _state)) in sheets.iter().enumerate() {
+        // resolve_sheet_part may return a RELATIVE rels target (e.g.
+        // `worksheets/sheet1.xml`); normalize to the package part URI so the
+        // relationships lookup (keyed by full part URI) hits.
+        let sheet_uri = match resolve_sheet_part(package, sheet_id)
+            .ok()
+            .and_then(|u| find_part(package, &u).ok().map(|p| p.uri.clone()))
+        {
+            Some(u) => u,
+            None => continue, // the sheet itself already surfaced its failure
+        };
+        let rels = match package.relationships.get(&sheet_uri) {
+            Some(r) => r,
+            None => continue,
+        };
+        for rel in rels {
+            if rel.relationship_type != XLSX_REL_DRAWING || rel.is_external() {
+                continue;
+            }
+            let drawing_uri = resolve_part_uri(&sheet_uri, &rel.target);
+            read_drawing_charts_images(
+                package,
+                &drawing_uri,
+                sheet_index,
+                sheet_name,
+                &mut charts,
+                &mut images,
+                &mut hard_diags,
+                &mut referenced_charts,
+                diags,
+            );
+        }
+    }
+
+    // Orphan chart parts (pptx B4 read-completion precedent): every
+    // `xl/charts/*.xml` part plus the target of every internal chart rel from
+    // ANY part, minus the ones a sheet drawing reached. Deterministic order
+    // (sorted part URIs). Unparseable orphans are HARD refusals like
+    // sheet-referenced charts (INV-2).
+    let mut all_chart_uris: BTreeSet<String> = BTreeSet::new();
+    for part in &package.parts {
+        if part.uri.starts_with("xl/charts/") && part.uri.ends_with(".xml") {
+            all_chart_uris.insert(part.uri.clone());
+        }
+    }
+    for (src, rels) in &package.relationships {
+        for rel in rels {
+            if rel.relationship_type == XLSX_REL_CHART && !rel.is_external() {
+                all_chart_uris.insert(resolve_part_uri(src, &rel.target));
+            }
+        }
+    }
+    let mut orphan_charts: Vec<XlsxChart> = Vec::new();
+    for uri in all_chart_uris.difference(&referenced_charts) {
+        match parse_xlsx_chart_part(package, uri, None, None, None, diags) {
+            Ok(chart) => orphan_charts.push(chart),
+            Err(mut e) => hard_diags.append(&mut e),
+        }
+    }
+
+    if !hard_diags.is_empty() {
+        return Err(hard_diags);
+    }
+    Ok((charts, orphan_charts, images))
+}
+
+/// Walk one sheet-drawing part: every anchor's `<xdr:pic>` (image) and
+/// `<xdr:graphicFrame>` chart reference (F3a). Soft failures (missing /
+/// unparseable drawing part, unresolved blip or chart rel) warn into `diags`;
+/// chart-part parse failures flow into `hard_diags` (INV-2).
+#[allow(clippy::too_many_arguments)]
+fn read_drawing_charts_images(
+    package: &OpcPackage,
+    drawing_uri: &str,
+    sheet_index: usize,
+    sheet_name: &str,
+    charts: &mut Vec<XlsxChart>,
+    images: &mut Vec<XlsxImage>,
+    hard_diags: &mut Vec<Diagnostic>,
+    referenced_charts: &mut BTreeSet<String>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let part = match find_part(package, drawing_uri) {
+        Ok(p) => p,
+        Err(e) => {
+            warn_drawing(
+                diags,
+                drawing_uri,
+                format!(
+                    "missing: {}",
+                    e.first().map(|d| d.message.as_str()).unwrap_or("unknown")
+                ),
+            );
+            return;
+        }
+    };
+    let doc = match parse_xml(&part.data) {
+        Ok(d) => d,
+        Err(e) => {
+            warn_drawing(
+                diags,
+                drawing_uri,
+                format!(
+                    "XML parse failed: {}",
+                    e.first()
+                        .map(|d| d.message.as_str())
+                        .unwrap_or("unknown XML error")
+                ),
+            );
+            return;
+        }
+    };
+
+    // The drawing part's rels: rId -> (relationship type, resolved target).
+    let mut drawing_rels: BTreeMap<String, (String, String)> = BTreeMap::new();
+    if let Some(rels) = package.relationships.get(drawing_uri) {
+        for rel in rels {
+            if !rel.is_external() {
+                drawing_rels.insert(
+                    rel.id.clone(),
+                    (
+                        rel.relationship_type.clone(),
+                        resolve_part_uri(drawing_uri, &rel.target),
+                    ),
+                );
+            }
+        }
+    }
+
+    let root_children: &[XmlNode] = match &doc.root {
+        XmlNode::Element { children, .. } => children,
+        _ => return,
+    };
+    for anchor in root_children {
+        let XmlNode::Element { name, children, .. } = anchor else {
+            continue;
+        };
+        // The three anchor kinds (absoluteAnchor carries no <xdr:from>).
+        if !matches!(
+            name.local_name.as_str(),
+            "twoCellAnchor" | "oneCellAnchor" | "absoluteAnchor"
+        ) {
+            continue;
+        }
+        let anchor_cell = anchor_from_cell(children);
+        for child in children {
+            let XmlNode::Element {
+                name: cname,
+                children: cchildren,
+                ..
+            } = child
+            else {
+                continue;
+            };
+            match cname.local_name.as_str() {
+                "pic" => {
+                    if let Some(img) = parse_drawing_pic(
+                        package,
+                        drawing_uri,
+                        cchildren,
+                        &drawing_rels,
+                        sheet_index,
+                        sheet_name,
+                        anchor_cell.as_deref(),
+                        diags,
+                    ) {
+                        images.push(img);
+                    }
+                }
+                "graphicFrame" => {
+                    // <a:graphic>/<a:graphicData @uri=chart>/<c:chart r:id>.
+                    let graphic_data = find_first_descendant(cchildren, &|n| {
+                        matches!(n, XmlNode::Element { name, attributes, .. }
+                            if name.local_name == "graphicData"
+                                && get_attr_ns(attributes, "uri").map(|u| u == CHART_GRAPHIC_DATA_URI).unwrap_or(false))
+                    });
+                    let chart_ref = graphic_data.and_then(|gd| {
+                        find_first_descendant(node_children_of(gd), &|n| {
+                            matches!(n, XmlNode::Element { name, .. } if name.local_name == "chart")
+                        })
+                    });
+                    let rid = chart_ref.and_then(|c| match c {
+                        XmlNode::Element { attributes, .. } => {
+                            get_attr_ns(attributes, "id").cloned()
+                        }
+                        _ => None,
+                    });
+                    match rid {
+                        Some(rid) => {
+                            let resolved = drawing_rels
+                                .get(&rid)
+                                .filter(|(ty, _)| ty == XLSX_REL_CHART);
+                            match resolved {
+                                Some((_, chart_uri)) => {
+                                    // Recorded BEFORE the parse: a hard chart
+                                    // failure must not re-classify the part as
+                                    // an orphan on the way out.
+                                    referenced_charts.insert(chart_uri.clone());
+                                    match parse_xlsx_chart_part(
+                                        package,
+                                        chart_uri,
+                                        Some(sheet_index),
+                                        Some(sheet_name),
+                                        anchor_cell.as_deref(),
+                                        diags,
+                                    ) {
+                                        Ok(chart) => charts.push(chart),
+                                        Err(mut e) => hard_diags.append(&mut e),
+                                    }
+                                }
+                                None => warn_drawing(
+                                    diags,
+                                    drawing_uri,
+                                    format!(
+                                        "chart graphicFrame references unknown/non-chart relationship '{}'",
+                                        rid
+                                    ),
+                                ),
+                            }
+                        }
+                        None => warn_drawing(
+                            diags,
+                            drawing_uri,
+                            "chart graphicFrame carries no <c:chart r:id> reference".to_string(),
+                        ),
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Children of an XmlNode when it is an element (empty slice otherwise).
+fn node_children_of(node: &XmlNode) -> &[XmlNode] {
+    match node {
+        XmlNode::Element { children, .. } => children,
+        _ => &[],
+    }
+}
+
+/// The first element (pre-order, document order) satisfying `pred`, searched
+/// among `nodes` and their descendants (the top-level nodes ARE tested).
+fn find_first_descendant<'a, F: Fn(&XmlNode) -> bool>(
+    nodes: &'a [XmlNode],
+    pred: &F,
+) -> Option<&'a XmlNode> {
+    for node in nodes {
+        if let XmlNode::Element { children, .. } = node {
+            if pred(node) {
+                return Some(node);
+            }
+            if let Some(found) = find_first_descendant(children, pred) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// The anchor's approximate cell: the `<xdr:from>` `<xdr:col>`/`<xdr:row>`
+/// pair (both 0-based) as an A1 reference (`B2` for col 1 / row 1). `None`
+/// when the anchor carries no parseable `<xdr:from>` (e.g. an absolute
+/// anchor) — never fabricated.
+fn anchor_from_cell(children: &[XmlNode]) -> Option<String> {
+    let from = children
+        .iter()
+        .find(|c| matches!(c, XmlNode::Element { name, .. } if name.local_name == "from"))?;
+    let fc = node_children_of(from);
+    let num = |local: &str| -> Option<u32> {
+        fc.iter().find_map(|c| match c {
+            XmlNode::Element { name, children, .. } if name.local_name == local => {
+                children.iter().find_map(|t| {
+                    if let XmlNode::Text { text, .. } = t {
+                        text.trim().parse::<u32>().ok()
+                    } else {
+                        None
+                    }
+                })
+            }
+            _ => None,
+        })
+    };
+    let col = num("col")?;
+    let row = num("row")?;
+    // <xdr:col>/<xdr:row> are 0-based; col_index_to_letters is 1-based.
+    let letters = super::xlsx_refshift::col_index_to_letters(col + 1);
+    if letters.is_empty() {
+        return None;
+    }
+    Some(format!("{}{}", letters, row + 1))
+}
+
+/// Parse one `<xdr:pic>` into an [`XlsxImage`] (F3a). `None` (with a warning
+/// in `diags`) when the blip reference is missing or does not resolve to an
+/// internal image rel — never a silent drop.
+#[allow(clippy::too_many_arguments)]
+fn parse_drawing_pic(
+    package: &OpcPackage,
+    drawing_uri: &str,
+    pic_children: &[XmlNode],
+    drawing_rels: &BTreeMap<String, (String, String)>,
+    sheet_index: usize,
+    sheet_name: &str,
+    anchor_cell: Option<&str>,
+    diags: &mut Vec<Diagnostic>,
+) -> Option<XlsxImage> {
+    let mut warn = |msg: String| {
+        diags.push(Diagnostic::new(
+            OOX_W_024_DRAWING,
+            Severity::Warning,
+            format!("Drawing part '{}': {}", drawing_uri, msg),
+        ));
+    };
+
+    // <xdr:cNvPr @name @descr> (authoring name + alt text).
+    let cnv_pr = find_first_descendant(
+        pic_children,
+        &|n| matches!(n, XmlNode::Element { name, .. } if name.local_name == "cNvPr"),
+    );
+    let (pic_name, pic_descr) = match cnv_pr {
+        Some(XmlNode::Element { attributes, .. }) => (
+            get_attr(attributes, "name").cloned(),
+            get_attr(attributes, "descr").cloned(),
+        ),
+        _ => (None, None),
+    };
+
+    // <a:blip r:embed="rIdN"> — the image relationship.
+    let blip = find_first_descendant(
+        pic_children,
+        &|n| matches!(n, XmlNode::Element { name, .. } if name.local_name == "blip"),
+    );
+    let embed_id = blip.and_then(|b| match b {
+        XmlNode::Element { attributes, .. } => get_attr_ns(attributes, "embed").cloned(),
+        _ => None,
+    });
+    let embed_id = match embed_id {
+        Some(id) => id,
+        None => {
+            warn("picture carries no <a:blip r:embed> reference".to_string());
+            return None;
+        }
+    };
+    let (rel_type, image_uri) = match drawing_rels.get(&embed_id) {
+        Some((ty, target)) => (ty.clone(), target.clone()),
+        None => {
+            warn(format!(
+                "picture blip references unknown relationship '{}'",
+                embed_id
+            ));
+            return None;
+        }
+    };
+    if rel_type != XLSX_REL_IMAGE {
+        warn(format!(
+            "picture blip references non-image relationship '{}' (type {})",
+            embed_id, rel_type
+        ));
+        return None;
+    }
+
+    let part = match find_part(package, &image_uri) {
+        Ok(p) => p,
+        Err(e) => {
+            warn(format!(
+                "image part '{}' missing: {}",
+                image_uri,
+                e.first().map(|d| d.message.as_str()).unwrap_or("unknown")
+            ));
+            return None;
+        }
+    };
+
+    let (width_px, height_px) = image_dimensions(&part.data);
+    Some(XlsxImage {
+        id: ElementId::content_anchored(
+            "xlsx_image",
+            &["image_part"],
+            &format!("{}@{}", image_uri, anchor_cell.unwrap_or("")),
+        ),
+        part_uri: part.uri.clone(),
+        format: image_format(part),
+        width_px,
+        height_px,
+        size_bytes: part.data.len() as u64,
+        name: pic_name,
+        descr: pic_descr,
+        sheet_index: Some(sheet_index),
+        sheet_name: Some(sheet_name.to_string()),
+        anchor_cell: anchor_cell.map(|s| s.to_string()),
+    })
+}
+
+/// Parse an `xl/charts/chartN.xml` part through the pptx B4 parser (the chart
+/// ML is format-identical) and map the result onto [`XlsxChart`] with the
+/// worksheet anchor attribution. `sheet_index`/`sheet_name` are `None` for an
+/// orphan chart part. `title_ref`/`embedded_workbook` are deliberately
+/// dropped (see the section header).
+fn parse_xlsx_chart_part(
+    package: &OpcPackage,
+    chart_uri: &str,
+    sheet_index: Option<usize>,
+    sheet_name: Option<&str>,
+    anchor_cell: Option<&str>,
+    soft_diags: &mut Vec<Diagnostic>,
+) -> Result<XlsxChart, Vec<Diagnostic>> {
+    let chart = super::pptx::parse_chart_part(package, chart_uri, None, soft_diags)?;
+    Ok(XlsxChart {
+        id: ElementId::content_anchored("xlsx_chart", &["chart_part"], chart_uri),
+        name: chart.name,
+        part_uri: chart_uri.to_string(),
+        sheet_index,
+        sheet_name: sheet_name.map(|s| s.to_string()),
+        anchor_cell: anchor_cell.map(|s| s.to_string()),
+        chart_type: chart.chart_type,
+        grouping: chart.grouping,
+        bar_dir: chart.bar_dir,
+        title: chart.title,
+        has_legend: chart.has_legend,
+        legend_pos: chart.legend_pos,
+        series: chart.series,
+    })
+}
+
+/// The image content-kind token for a media part (F3a): the file extension
+/// (lowercased; `jpg`/`jpeg` fold to `jpeg`), falling back to the
+/// `[Content_Types].xml` subtype when the part carries no extension, and
+/// finally `"unknown"` — raw package data, never a guess from the bytes.
+fn image_format(part: &Part) -> String {
+    if let Some((_, ext)) = part.uri.rsplit_once('.') {
+        let ext = ext.to_ascii_lowercase();
+        if !ext.is_empty() {
+            return if ext == "jpg" {
+                "jpeg".to_string()
+            } else {
+                ext
+            };
+        }
+    }
+    if let Some(sub) = part.content_type.strip_prefix("image/") {
+        if !sub.is_empty() {
+            return sub.to_string();
+        }
+    }
+    "unknown".to_string()
+}
+
+/// Pixel dimensions of an image part (F3a): PNG via the IHDR chunk, JPEG via
+/// the first SOF marker. `None` for formats this reader does not parse (honest
+/// null — the part is still surfaced with its byte size) and for malformed
+/// headers (never fabricated).
+fn image_dimensions(data: &[u8]) -> (Option<u32>, Option<u32>) {
+    // PNG: 8-byte signature, then the IHDR chunk — width/height are the
+    // first two big-endian u32s of the IHDR data (bytes 16..24).
+    if data.len() >= 24
+        && data.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+        && &data[12..16] == b"IHDR"
+    {
+        let w = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
+        let h = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
+        return (Some(w), Some(h));
+    }
+    // JPEG: walk the marker segments from byte 2 to the first SOF.
+    if data.len() >= 4 && data[0] == 0xFF && data[1] == 0xD8 {
+        return jpeg_sof_dimensions(data);
+    }
+    (None, None)
+}
+
+/// JPEG SOF walk: scan marker segments for the first start-of-frame marker
+/// (SOF0–SOF2, SOF5–SOF7, SOF9–SOF11, SOF13–SOF15 — NOT C4/C8/CC) and read
+/// its height/width (big-endian u16s after the segment length + precision
+/// byte). `None` when no SOF is found or the segment is truncated — never a
+/// guess.
+fn jpeg_sof_dimensions(data: &[u8]) -> (Option<u32>, Option<u32>) {
+    let mut i = 2usize;
+    while i + 1 < data.len() {
+        if data[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        let marker = data[i + 1];
+        i += 2;
+        // Standalone markers without a segment payload.
+        if marker == 0x01 || (0xD0..=0xD9).contains(&marker) {
+            continue;
+        }
+        if i + 2 > data.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([data[i], data[i + 1]]) as usize;
+        if seg_len < 2 {
+            break;
+        }
+        let is_sof = matches!(marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF);
+        if is_sof && i + 7 <= data.len() {
+            let h = u16::from_be_bytes([data[i + 3], data[i + 4]]) as u32;
+            let w = u16::from_be_bytes([data[i + 5], data[i + 6]]) as u32;
+            return (Some(w), Some(h));
+        }
+        i += seg_len;
+    }
+    (None, None)
 }
 
 // ===========================================================================
@@ -3129,6 +4933,217 @@ pub(crate) mod test_fixtures {
               <c r=\"C1\" t=\"e\"><v>#DIV/0!</v></c>\
               </row>\
               </sheetData>\
+              </worksheet>",
+            )
+            .unwrap();
+
+        writer.finish().unwrap().into_inner()
+    }
+
+    /// F2: creates an xlsx exercising every cell data type + an autoFilter
+    /// with both filter layouts:
+    ///
+    /// - styles.xml: custom numFmt 164 ("yyyy-mm-dd h:mm:ss") + 165
+    ///   ("0.000"); cellXfs: s=0 General, s=1 custom datetime, s=2 built-in
+    ///   22 (m/d/yy h:mm), s=3 custom number, s=4 built-in 14 (mm-dd-yy);
+    /// - sharedStrings: index 0 "shared";
+    /// - Row 1: A1 date serial 45000.5 (s=1), B1 45000 (built-in 22),
+    ///   C1 44927 (built-in 14), D1 3.14159 with a NON-date numFmt (s=3 —
+    ///   must stay `n`, never fabricated), E1 bare 42;
+    /// - Row 2: A2/B2 t="b" (1/0), C2 t="e" (#DIV/0!), D2 t="inlineStr",
+    ///   E2 t="str" formula cell (formula wins → `f`);
+    /// - Row 3: A3 time-only serial 0.5 (s=1), B3 serial 59 (s=1 — the
+    ///   1900 leap-bug compensation case), C3 t="s" (SST index 0), D3 EMPTY
+    ///   styled cell (no value/formula → no data type), E3 t="d" (ECMA
+    ///   ISO-8601 date);
+    /// - autoFilter ref A1:E3 with a `<filters>`-wrapper multi-select column
+    ///   (colId 0: apple + banana) and a direct single-`<filter>` column
+    ///   (colId 2: greaterThan 30).
+    pub fn create_xlsx_data_types() -> Vec<u8> {
+        create_xlsx_data_types_inner(None)
+    }
+
+    /// F2: the same workbook with `<workbookPr date1904="1"/>` — the 1904
+    /// date system switches the serial-resolution epoch.
+    pub fn create_xlsx_data_types_1904() -> Vec<u8> {
+        create_xlsx_data_types_inner(Some(b"<workbookPr date1904=\"1\"/>"))
+    }
+
+    fn create_xlsx_data_types_inner(workbook_pr: Option<&[u8]>) -> Vec<u8> {
+        let cursor = std::io::Cursor::new(Vec::new());
+        let mut writer = zip::ZipWriter::new(cursor);
+
+        writer.start_file("[Content_Types].xml", opts()).unwrap();
+        writer.write_all(
+            b"<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
+              <Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>\
+              <Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>\
+              <Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>\
+              <Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/>\
+              </Types>",
+        ).unwrap();
+
+        writer.start_file("_rels/.rels", opts()).unwrap();
+        writer.write_all(
+            b"<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+              <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>\
+              </Relationships>",
+        ).unwrap();
+
+        writer.start_file("xl/workbook.xml", opts()).unwrap();
+        let mut workbook: Vec<u8> =
+            b"<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
+                .to_vec();
+        if let Some(pr) = workbook_pr {
+            workbook.extend_from_slice(pr);
+        }
+        workbook.extend_from_slice(
+            b"<sheets><sheet name=\"Types\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>",
+        );
+        writer.write_all(&workbook).unwrap();
+
+        writer
+            .start_file("xl/_rels/workbook.xml.rels", opts())
+            .unwrap();
+        writer.write_all(
+            b"<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+              <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>\
+              </Relationships>",
+        ).unwrap();
+
+        writer.start_file("xl/styles.xml", opts()).unwrap();
+        writer.write_all(
+            b"<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+              <numFmts count=\"2\">\
+              <numFmt numFmtId=\"164\" formatCode=\"yyyy-mm-dd h:mm:ss\"/>\
+              <numFmt numFmtId=\"165\" formatCode=\"0.000\"/>\
+              </numFmts>\
+              <fonts count=\"1\"><font><name val=\"Calibri\"/><sz val=\"11\"/></font></fonts>\
+              <fills count=\"1\"><fill><patternFill/></fill></fills>\
+              <borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders>\
+              <cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>\
+              <cellXfs count=\"5\">\
+              <xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/>\
+              <xf numFmtId=\"164\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/>\
+              <xf numFmtId=\"22\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/>\
+              <xf numFmtId=\"165\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/>\
+              <xf numFmtId=\"14\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/>\
+              </cellXfs>\
+              </styleSheet>",
+        ).unwrap();
+
+        writer.start_file("xl/sharedStrings.xml", opts()).unwrap();
+        writer.write_all(
+            b"<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"1\" uniqueCount=\"1\">\
+              <si><t>shared</t></si>\
+              </sst>",
+        ).unwrap();
+
+        writer
+            .start_file("xl/worksheets/sheet1.xml", opts())
+            .unwrap();
+        writer
+            .write_all(
+                b"<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+              <sheetData>\
+              <row r=\"1\">\
+              <c r=\"A1\" s=\"1\"><v>45000.5</v></c>\
+              <c r=\"B1\" s=\"2\"><v>45000</v></c>\
+              <c r=\"C1\" s=\"4\"><v>44927</v></c>\
+              <c r=\"D1\" s=\"3\"><v>3.14159</v></c>\
+              <c r=\"E1\"><v>42</v></c>\
+              </row>\
+              <row r=\"2\">\
+              <c r=\"A2\" t=\"b\"><v>1</v></c>\
+              <c r=\"B2\" t=\"b\"><v>0</v></c>\
+              <c r=\"C2\" t=\"e\"><v>#DIV/0!</v></c>\
+              <c r=\"D2\" t=\"inlineStr\"><is><t>hi</t></is></c>\
+              <c r=\"E2\" t=\"str\"><f>1+2</f><v>3</v></c>\
+              </row>\
+              <row r=\"3\">\
+              <c r=\"A3\" s=\"1\"><v>0.5</v></c>\
+              <c r=\"B3\" s=\"1\"><v>59</v></c>\
+              <c r=\"C3\" t=\"s\"><v>0</v></c>\
+              <c r=\"D3\" s=\"1\"/>\
+              <c r=\"E3\" t=\"d\"><v>2023-03-15T00:00:00</v></c>\
+              </row>\
+              </sheetData>\
+              <autoFilter ref=\"A1:E3\">\
+              <filterColumn colId=\"0\">\
+              <filters count=\"2\"><filter val=\"apple\"/><filter val=\"banana\"/></filters>\
+              </filterColumn>\
+              <filterColumn colId=\"2\">\
+              <filter val=\"30\" operator=\"greaterThan\"/>\
+              </filterColumn>\
+              </autoFilter>\
+              </worksheet>",
+            )
+            .unwrap();
+
+        writer.finish().unwrap().into_inner()
+    }
+
+    /// G4 (Wave G, X3) fixture: one worksheet whose <autoFilter> carries the
+    /// customFilters and top10 operands — the openpyxl FilterColumn model's
+    /// two non-<filters> criterion kinds — plus a bare-attribute <top10/>
+    /// edge case (val only; booleans/filterVal absent).
+    pub fn create_xlsx_autofilter_g4() -> Vec<u8> {
+        let cursor = std::io::Cursor::new(Vec::new());
+        let mut writer = zip::ZipWriter::new(cursor);
+
+        writer.start_file("[Content_Types].xml", opts()).unwrap();
+        writer.write_all(
+            b"<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
+              <Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>\
+              <Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>\
+              </Types>",
+        ).unwrap();
+
+        writer.start_file("_rels/.rels", opts()).unwrap();
+        writer.write_all(
+            b"<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+              <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>\
+              </Relationships>",
+        ).unwrap();
+
+        writer.start_file("xl/workbook.xml", opts()).unwrap();
+        writer
+            .write_all(
+                b"<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+              <sheets><sheet name=\"Data\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>",
+            )
+            .unwrap();
+
+        writer
+            .start_file("xl/_rels/workbook.xml.rels", opts())
+            .unwrap();
+        writer.write_all(
+            b"<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+              <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>\
+              </Relationships>",
+        ).unwrap();
+
+        writer
+            .start_file("xl/worksheets/sheet1.xml", opts())
+            .unwrap();
+        writer
+            .write_all(
+                b"<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+              <sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c></row></sheetData>\
+              <autoFilter ref=\"A1:E3\">\
+              <filterColumn colId=\"0\">\
+              <customFilters and=\"1\">\
+              <customFilter operator=\"greaterThan\" val=\"5\"/>\
+              <customFilter operator=\"equal\" val=\"25\"/>\
+              </customFilters>\
+              </filterColumn>\
+              <filterColumn colId=\"1\">\
+              <top10 top=\"0\" percent=\"1\" val=\"10\" filterVal=\"15.5\"/>\
+              </filterColumn>\
+              <filterColumn colId=\"2\">\
+              <top10 val=\"7\"/>\
+              </filterColumn>\
+              </autoFilter>\
               </worksheet>",
             )
             .unwrap();
@@ -3542,7 +5557,8 @@ mod tests {
         assert_eq!(col_to_index("AAA"), 702);
     }
 
-    /// test_parse_boolean_cells â€” t="b" â†’ boolean value
+    /// test_parse_boolean_cells â€” t="b" â†’ boolean value (+ F2: the real
+    /// bool `typed_value` and the `b`/`e` data types)
     #[test]
     fn test_parse_boolean_cells() {
         let data = create_xlsx_with_types();
@@ -3553,14 +5569,345 @@ mod tests {
         // A1 t="b" v="1" â†’ true
         let a1 = &sheet.rows[0].cells[0];
         assert_eq!(a1.value.as_deref(), Some("true"));
+        assert_eq!(a1.data_type.as_deref(), Some("b"));
+        assert_eq!(a1.typed_value, Some(serde_json::Value::Bool(true)));
 
         // B1 t="b" v="0" â†’ false
         let b1 = &sheet.rows[0].cells[1];
         assert_eq!(b1.value.as_deref(), Some("false"));
+        assert_eq!(b1.data_type.as_deref(), Some("b"));
+        assert_eq!(b1.typed_value, Some(serde_json::Value::Bool(false)));
 
         // C1 t="e" v="#DIV/0!" â†’ error text
         let c1 = &sheet.rows[0].cells[2];
         assert_eq!(c1.value.as_deref(), Some("#DIV/0!"));
+        assert_eq!(c1.data_type.as_deref(), Some("e"));
+        assert_eq!(c1.typed_value, None);
+    }
+
+    /// F2: the full data-type matrix on one fixture — date serials resolve
+    /// to openpyxl `from_excel` ISO strings (custom + built-in numFmts),
+    /// a non-date numFmt stays `n`, bools carry a real JSON bool, errors
+    /// keep their text, formula wins over `t`, strings fold from
+    /// s/inlineStr/str, ECMA t="d" passes its ISO text through, and a
+    /// value-less styled cell carries no type.
+    #[test]
+    fn test_parse_cell_data_types() {
+        let data = create_xlsx_data_types();
+        let result = XlsxReader::new().read(&data).expect("should parse");
+        let ss: Spreadsheet = serde_json::from_slice(&result.ir).expect("should deserialize");
+        let sheet = &ss.sheets[0];
+        let cell = |r: usize, c: usize| -> &SheetCell { &sheet.rows[r].cells[c] };
+
+        // Row 1 — dates (serial → ISO, openpyxl from_excel parity).
+        let a1 = cell(0, 0); // s=1 custom "yyyy-mm-dd h:mm:ss", 45000.5
+        assert_eq!(a1.data_type.as_deref(), Some("d"));
+        assert_eq!(
+            a1.typed_value.as_ref().and_then(|v| v.as_str()),
+            Some("2023-03-15T12:00:00")
+        );
+        assert_eq!(a1.value.as_deref(), Some("45000.5")); // raw serial stays
+        assert_eq!(a1.number_format.as_deref(), Some("yyyy-mm-dd h:mm:ss"));
+
+        let b1 = cell(0, 1); // s=2 built-in 22, 45000
+        assert_eq!(b1.data_type.as_deref(), Some("d"));
+        assert_eq!(
+            b1.typed_value.as_ref().and_then(|v| v.as_str()),
+            Some("2023-03-15T00:00:00")
+        );
+
+        let c1 = cell(0, 2); // s=4 built-in 14, 44927
+        assert_eq!(c1.data_type.as_deref(), Some("d"));
+        assert_eq!(
+            c1.typed_value.as_ref().and_then(|v| v.as_str()),
+            Some("2023-01-01T00:00:00")
+        );
+
+        // D1 — a NON-date numFmt on a serial: stays numeric, never fabricated.
+        let d1 = cell(0, 3);
+        assert_eq!(d1.data_type.as_deref(), Some("n"));
+        assert_eq!(d1.typed_value, None);
+        assert_eq!(d1.number_format.as_deref(), Some("0.000"));
+
+        // E1 — bare number, no style.
+        let e1 = cell(0, 4);
+        assert_eq!(e1.data_type.as_deref(), Some("n"));
+        assert_eq!(e1.typed_value, None);
+
+        // Row 2 — bools, error, inlineStr, formula.
+        assert_eq!(cell(1, 0).data_type.as_deref(), Some("b"));
+        assert_eq!(cell(1, 0).typed_value, Some(serde_json::Value::Bool(true)));
+        assert_eq!(cell(1, 1).data_type.as_deref(), Some("b"));
+        assert_eq!(cell(1, 1).typed_value, Some(serde_json::Value::Bool(false)));
+        assert_eq!(cell(1, 2).data_type.as_deref(), Some("e"));
+        assert_eq!(cell(1, 3).data_type.as_deref(), Some("s")); // inlineStr folds to s
+                                                                // E2 t="str" WITH a formula: the formula wins (openpyxl parity).
+        let e2 = cell(1, 4);
+        assert_eq!(e2.data_type.as_deref(), Some("f"));
+        assert_eq!(e2.formula.as_deref(), Some("1+2"));
+        assert_eq!(e2.typed_value, None);
+
+        // Row 3 — time-only, leap-bug compensation, SST, empty, ECMA t="d".
+        let a3 = cell(2, 0); // 0.5 → time-only
+        assert_eq!(a3.data_type.as_deref(), Some("d"));
+        assert_eq!(
+            a3.typed_value.as_ref().and_then(|v| v.as_str()),
+            Some("12:00:00")
+        );
+        let b3 = cell(2, 1); // 59 → the fake-1900-02-29 compensation case
+        assert_eq!(b3.data_type.as_deref(), Some("d"));
+        assert_eq!(
+            b3.typed_value.as_ref().and_then(|v| v.as_str()),
+            Some("1900-02-28T00:00:00")
+        );
+        let c3 = cell(2, 2); // t="s" SST index 0
+        assert_eq!(c3.value.as_deref(), Some("shared"));
+        assert_eq!(c3.data_type.as_deref(), Some("s"));
+        let d3 = cell(2, 3); // EMPTY styled cell — nothing to type
+        assert_eq!(d3.value, None);
+        assert_eq!(d3.data_type, None);
+        assert_eq!(d3.typed_value, None);
+        let e3 = cell(2, 4); // ECMA t="d" — ISO text passes through verbatim
+        assert_eq!(e3.data_type.as_deref(), Some("d"));
+        assert_eq!(
+            e3.typed_value.as_ref().and_then(|v| v.as_str()),
+            Some("2023-03-15T00:00:00")
+        );
+    }
+
+    /// F2: `<workbookPr date1904="1"/>` switches the serial epoch to the
+    /// 1904 calendar (openpyxl `wb.epoch` parity) — and applies no
+    /// 1900 leap-bug compensation.
+    #[test]
+    fn test_parse_cell_data_types_1904() {
+        let data = create_xlsx_data_types_1904();
+        let result = XlsxReader::new().read(&data).expect("should parse");
+        let ss: Spreadsheet = serde_json::from_slice(&result.ir).expect("should deserialize");
+        let sheet = &ss.sheets[0];
+
+        // A1: 45000.5 under the 1904 epoch → 2027-03-16T12:00:00
+        // (openpyxl-verified: from_excel(45000.5, MAC_EPOCH)).
+        let a1 = &sheet.rows[0].cells[0];
+        assert_eq!(a1.data_type.as_deref(), Some("d"));
+        assert_eq!(
+            a1.typed_value.as_ref().and_then(|v| v.as_str()),
+            Some("2027-03-16T12:00:00")
+        );
+        // B3: 59 under the 1904 epoch — NO compensation (1904-01-01 + 59d,
+        // and 1904 IS a leap year) → 1904-02-29.
+        let b3 = &sheet.rows[2].cells[1];
+        assert_eq!(
+            b3.typed_value.as_ref().and_then(|v| v.as_str()),
+            Some("1904-02-29T00:00:00")
+        );
+    }
+
+    /// F2: the parsed autoFilter criteria (ref + both `<filter>` layouts)
+    /// survive into the Sheet IR — the read surface projects them (F2).
+    #[test]
+    fn test_parse_auto_filter_criteria() {
+        let data = create_xlsx_data_types();
+        let result = XlsxReader::new().read(&data).expect("should parse");
+        let ss: Spreadsheet = serde_json::from_slice(&result.ir).expect("should deserialize");
+        let af = ss.sheets[0]
+            .auto_filter
+            .as_ref()
+            .expect("autoFilter should parse");
+        assert_eq!(af.ref_range, "A1:E3");
+        assert_eq!(af.filter_column.len(), 2);
+
+        // colId 0 — the <filters>-wrapper multi-select layout.
+        let c0 = &af.filter_column[0];
+        assert_eq!(c0.col, 0);
+        assert_eq!(c0.filter_rules.len(), 2);
+        assert_eq!(c0.filter_rules[0].val1.as_deref(), Some("apple"));
+        assert_eq!(c0.filter_rules[0].operator, None);
+        assert_eq!(c0.filter_rules[1].val1.as_deref(), Some("banana"));
+
+        // colId 2 — the direct single-<filter> layout with an operator.
+        let c2 = &af.filter_column[1];
+        assert_eq!(c2.col, 2);
+        assert_eq!(c2.filter_rules.len(), 1);
+        assert_eq!(c2.filter_rules[0].val1.as_deref(), Some("30"));
+        assert_eq!(c2.filter_rules[0].operator.as_deref(), Some("greaterThan"));
+    }
+
+    /// G4 (Wave G, X3): the `<customFilters>` and `<top10>` operands parse
+    /// into the additive IR fields (the openpyxl `FilterColumn` model —
+    /// `customFilters._and`/`customFilter` list, `top10.top/percent/val/
+    /// filterVal`).  Unparseable attribute values stay None (never
+    /// fabricated); absent operands stay None (emit-what-is-set on the
+    /// surface side).
+    #[test]
+    fn test_parse_auto_filter_g4_operands() {
+        let data = create_xlsx_autofilter_g4();
+        let result = XlsxReader::new().read(&data).expect("should parse");
+        let ss: Spreadsheet = serde_json::from_slice(&result.ir).expect("should deserialize");
+        let af = ss.sheets[0]
+            .auto_filter
+            .as_ref()
+            .expect("autoFilter should parse");
+        assert_eq!(af.ref_range, "A1:E3");
+        assert_eq!(af.filter_column.len(), 3);
+
+        // colId 0 — <customFilters and="1"> with two <customFilter> children.
+        let c0 = &af.filter_column[0];
+        assert_eq!(c0.col, 0);
+        assert!(c0.filter_rules.is_empty());
+        assert!(c0.top10.is_none());
+        let cfs = c0.custom_filters.as_ref().expect("customFilters parsed");
+        assert_eq!(cfs.r#and, Some(true));
+        assert_eq!(cfs.custom_filter.len(), 2);
+        assert_eq!(
+            cfs.custom_filter[0].operator.as_deref(),
+            Some("greaterThan")
+        );
+        assert_eq!(cfs.custom_filter[0].val, "5");
+        assert_eq!(cfs.custom_filter[1].operator.as_deref(), Some("equal"));
+        assert_eq!(cfs.custom_filter[1].val, "25");
+
+        // colId 1 — <top10 top="0" percent="1" val="10" filterVal="15.5"/>.
+        let c1 = &af.filter_column[1];
+        assert_eq!(c1.col, 1);
+        assert!(c1.custom_filters.is_none());
+        let t = c1.top10.as_ref().expect("top10 parsed");
+        assert_eq!(t.top, Some(false));
+        assert_eq!(t.percent, Some(true));
+        assert_eq!(t.val, Some(10.0));
+        assert_eq!(t.filter_val, Some(15.5));
+
+        // colId 2 — a <top10/> with NO attributes but val: booleans absent
+        // (None — the ECMA defaults apply on the consumer side, never
+        // fabricated); filterVal absent stays None.
+        let c2 = &af.filter_column[2];
+        assert_eq!(c2.col, 2);
+        let t2 = c2.top10.as_ref().expect("bare top10 parsed");
+        assert_eq!(t2.top, None);
+        assert_eq!(t2.percent, None);
+        assert_eq!(t2.val, Some(7.0));
+        assert_eq!(t2.filter_val, None);
+    }
+
+    /// F2: the openpyxl `is_date_format` port — literal/locale stripping +
+    /// the `[dmhysDMHYS]` token scan with the `_`/`\` escape lookbehind.
+    /// Cases cross-checked against openpyxl 3.1.5 itself.
+    #[test]
+    fn test_is_date_format_code() {
+        // date formats
+        for f in [
+            "mm-dd-yy",
+            "yyyy-mm-dd h:mm:ss",
+            "[h]:mm:ss",
+            "mm:ss",
+            "mmss.0",
+            "m/d/yy h:mm",
+            "yyyy\"年\"m\"月\"d\"日\"",
+            "d-mmm-yy",
+        ] {
+            assert!(is_date_format_code(f), "is_date_format_code({:?})", f);
+        }
+        // non-date formats (openpyxl-verified)
+        for f in [
+            "General",
+            "General;mm-dd-yy", // ONLY the first section is examined
+            "0.00",
+            "#,##0",
+            "0.00%",
+            "0.00E+00",
+            "[Red]",
+            "[<=100]0",
+            "\"yyyy\"",
+            "_(* #,##0_)",
+            "",
+        ] {
+            assert!(!is_date_format_code(f), "is_date_format_code({:?})", f);
+        }
+        // escape lookbehind: a token preceded by _ or \ does not count
+        assert!(!is_date_format_code(r"\m"));
+        assert!(!is_date_format_code("_d"));
+        // but an unescaped token elsewhere in the first section still counts
+        assert!(is_date_format_code(r"\m d"));
+    }
+
+    /// F2: the serial → ISO resolution port (openpyxl `from_excel` and
+    /// `isoformat` parity — every expectation below cross-checked
+    /// against openpyxl 3.1.5).
+    #[test]
+    fn test_excel_serial_to_iso() {
+        let iso = |v: f64, d1904: bool| {
+            excel_serial_to_iso(v, d1904).unwrap_or_else(|| "<None>".to_string())
+        };
+        assert_eq!(iso(45000.5, false), "2023-03-15T12:00:00");
+        assert_eq!(iso(45000.0, false), "2023-03-15T00:00:00");
+        assert_eq!(iso(44927.0, false), "2023-01-01T00:00:00");
+        assert_eq!(iso(45678.0, false), "2025-01-21T00:00:00");
+        // time-only serials
+        assert_eq!(iso(0.5, false), "12:00:00");
+        assert_eq!(iso(0.0, false), "00:00:00");
+        // the fake-1900-02-29 leap-bug compensation (0 < v < 60 only)
+        assert_eq!(iso(1.0, false), "1900-01-01T00:00:00");
+        assert_eq!(iso(59.0, false), "1900-02-28T00:00:00");
+        assert_eq!(iso(60.0, false), "1900-02-28T00:00:00");
+        assert_eq!(iso(61.0, false), "1900-03-01T00:00:00");
+        // fractional days → milliseconds (openpyxl rounds to ms)
+        assert_eq!(iso(45000.25, false), "2023-03-15T06:00:00");
+        assert_eq!(iso(45000.0005, false), "2023-03-15T00:00:43.200000");
+        assert_eq!(iso(12.5, false), "1900-01-12T12:00:00");
+        // the 1904 epoch — no compensation
+        assert_eq!(iso(45000.0, true), "2027-03-16T00:00:00");
+        assert_eq!(iso(59.0, true), "1904-02-29T00:00:00");
+        assert_eq!(iso(0.5, true), "12:00:00");
+        // negative serials stay honest (openpyxl resolves -1 → 1899-12-29)
+        assert_eq!(iso(-1.0, false), "1899-12-29T00:00:00");
+        // out of the datetime range → None (openpyxl raises OverflowError)
+        assert!(excel_serial_to_iso(2958465.0, false).is_some()); // 9999-12-31
+        assert_eq!(excel_serial_to_iso(2958466.0, false), None);
+        assert_eq!(excel_serial_to_iso(-1000000.0, false), None);
+        assert_eq!(excel_serial_to_iso(3000000.0, false), None);
+    }
+
+    /// F2: built-in vs custom numFmt date detection — the openpyxl parity
+    /// rule (custom table first; built-ins 14–22 + 45–47 only).
+    #[test]
+    fn test_num_fmt_is_date() {
+        let styles = XlsxStyles {
+            num_formats: vec![
+                NumFmt {
+                    format_id: 164,
+                    format_code: "yyyy-mm-dd h:mm:ss".into(),
+                },
+                NumFmt {
+                    format_id: 165,
+                    format_code: "0.000".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(num_fmt_is_date(&styles, 164)); // custom date code
+        assert!(!num_fmt_is_date(&styles, 165)); // custom number code
+        assert!(!num_fmt_is_date(&styles, 0)); // General
+        for id in 14..=22 {
+            assert!(
+                num_fmt_is_date(&styles, id),
+                "built-in {} should be a date",
+                id
+            );
+        }
+        for id in 45..=47 {
+            assert!(
+                num_fmt_is_date(&styles, id),
+                "built-in {} should be a date",
+                id
+            );
+        }
+        // openpyxl resolves no format string for these → not dates (parity)
+        for id in [23, 30, 36, 41, 44, 48, 49, 50, 58, 71, 81] {
+            assert!(
+                !num_fmt_is_date(&styles, id),
+                "built-in {} should NOT be a date",
+                id
+            );
+        }
     }
 
     /// test_merged_range_ref â€” parse merged range references
@@ -3798,6 +6145,305 @@ mod tests {
             err[0].message.contains("no sheets"),
             "msg: {}",
             err[0].message
+        );
+    }
+
+    // ========================================================================
+    // C8/F5+F7: production-path named-range + structured-ref resolution
+    // ========================================================================
+
+    /// Builds a raw-zip xlsx fixture exercising every C8 resolution path
+    /// through the PRODUCTION read path (`read_xlsx`):
+    ///
+    /// - definedNames: `TaxRate` (global, `Data!$B$1`), `LocalOnly`
+    ///   (sheet-local, `localSheetId="0"` = first-sheet position,
+    ///   `Data!$B$2`), `BigRange` (global multi-cell), `OtherSheet` (global,
+    ///   other sheet), `ConstName` (global constant).
+    /// - `Table1` (A5:C8, no totals row) + `Table2` (E5:G8,
+    ///   `totalsRowCount="1"`).
+    /// - Formula cells carry stale/missing caches so the computed values are
+    ///   observable through GP-F-030/031/040/023/001 diagnostics.
+    fn create_xlsx_c8_resolution_fixture() -> Vec<u8> {
+        use std::io::Write;
+        let cursor = std::io::Cursor::new(Vec::new());
+        let mut writer = zip::ZipWriter::new(cursor);
+
+        writer.start_file("[Content_Types].xml", opts()).unwrap();
+        writer
+            .write_all(
+                b"<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
+                  <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+                  <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+                  <Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>\
+                  <Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/>\
+                  <Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>\
+                  <Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>\
+                  <Override PartName=\"/xl/worksheets/sheet2.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>\
+                  <Override PartName=\"/xl/tables/table1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml\"/>\
+                  <Override PartName=\"/xl/tables/table2.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml\"/>\
+                  </Types>",
+            )
+            .unwrap();
+
+        writer.start_file("_rels/.rels", opts()).unwrap();
+        writer
+            .write_all(
+                b"<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+                  <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>\
+                  </Relationships>",
+            )
+            .unwrap();
+
+        writer.start_file("xl/sharedStrings.xml", opts()).unwrap();
+        writer
+            .write_all(
+                b"<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"0\" uniqueCount=\"0\"/>",
+            )
+            .unwrap();
+
+        writer.start_file("xl/styles.xml", opts()).unwrap();
+        writer
+            .write_all(
+                b"<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"/>",
+            )
+            .unwrap();
+
+        // workbook.xml — two sheets + five defined names.
+        writer.start_file("xl/workbook.xml", opts()).unwrap();
+        writer
+            .write_all(
+                b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+                  <workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\
+                  <sheets>\
+                  <sheet name=\"Data\" sheetId=\"1\" r:id=\"rId1\"/>\
+                  <sheet name=\"Other\" sheetId=\"2\" r:id=\"rId2\"/>\
+                  </sheets>\
+                  <definedNames>\
+                  <definedName name=\"TaxRate\">Data!$B$1</definedName>\
+                  <definedName name=\"LocalOnly\" localSheetId=\"0\">Data!$B$2</definedName>\
+                  <definedName name=\"BigRange\">Data!$A$1:$A$3</definedName>\
+                  <definedName name=\"OtherSheet\">Other!$A$1</definedName>\
+                  <definedName name=\"ConstName\">100</definedName>\
+                  </definedNames>\
+                  </workbook>",
+            )
+            .unwrap();
+
+        writer
+            .start_file("xl/_rels/workbook.xml.rels", opts())
+            .unwrap();
+        writer.write_all(
+            b"<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+              <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>\
+              <Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet2.xml\"/>\
+              </Relationships>",
+        ).unwrap();
+
+        // sheet1 rels — the two table parts.  The rels part for
+        // xl/worksheets/sheet1.xml lives at xl/worksheets/_rels/sheet1.xml.rels
+        // (parse_worksheet_rels convention).
+        writer
+            .start_file("xl/worksheets/_rels/sheet1.xml.rels", opts())
+            .unwrap();
+        writer.write_all(
+            b"<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+              <Relationship Id=\"rIdT1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/table\" Target=\"../tables/table1.xml\"/>\
+              <Relationship Id=\"rIdT2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/table\" Target=\"../tables/table2.xml\"/>\
+              </Relationships>",
+        ).unwrap();
+
+        // sheet1 (Data): values, two tables, and the probe formulas.
+        //   L1 =SUM(Table1[Price])        → 60   (no cache → GP-F-031)
+        //   L2 =SUM(Table2[Price2])       → 21   (totals row excluded; stale → GP-F-030)
+        //   L3 =TaxRate*100               → 25   (global name, sheet-qualified, $ stripped)
+        //   L4 =LocalOnly*100             → 50   (sheet-local name, localSheetId=0)
+        //   L5 =NoSuchName+1              → GP-F-040 (unknown name)
+        //   L6 =BigRange                  → GP-F-040 (multi-cell ref refuses
+        //                                   honestly; bare form — SUM would
+        //                                   swallow the unresolved arg to 0)
+        //   L7 =OtherSheet                → GP-F-040 (other-sheet qualification)
+        //   L8 =ConstName                 → GP-F-040 (constant refuses honestly)
+        //   L9 =SUM([Book.xlsx]Sheet1!A1) → GP-F-001 (external ref stays refused)
+        //   L10 =Table9[Price]            → GP-F-023 (missing table; bare form —
+        //                                   SUM swallows the engine error to 0)
+        //   L11 =Table1[NoSuchCol]        → GP-F-023 (missing column)
+        //   C6 =[@Price]*2                → 20   (current-row @ form; stale → GP-F-030)
+        //   C7 =[Price]*2                 → 40   (current-row bare-bracket form)
+        //   C8 =Price                     → 30   (bare-identifier fallthrough, frozen engine chain)
+        writer
+            .start_file("xl/worksheets/sheet1.xml", opts())
+            .unwrap();
+        writer
+            .write_all(
+                b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+                  <worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+                  <sheetData>\
+                  <row r=\"1\"><c r=\"A1\" t=\"n\"><v>10</v></c><c r=\"B1\" t=\"n\"><v>0.25</v></c><c r=\"L1\" t=\"str\"><f>SUM(Table1[Price])</f></c></row>\
+                  <row r=\"2\"><c r=\"A2\" t=\"n\"><v>20</v></c><c r=\"B2\" t=\"n\"><v>0.5</v></c><c r=\"L2\" t=\"str\"><f>SUM(Table2[Price2])</f><v>999</v></c></row>\
+                  <row r=\"3\"><c r=\"A3\" t=\"n\"><v>30</v></c><c r=\"L3\" t=\"str\"><f>TaxRate*100</f><v>999</v></c></row>\
+                  <row r=\"4\"><c r=\"L4\" t=\"str\"><f>LocalOnly*100</f><v>999</v></c></row>\
+                  <row r=\"5\"><c r=\"A5\" t=\"inlineStr\"><is><t>Item</t></is></c><c r=\"B5\" t=\"inlineStr\"><is><t>Price</t></is></c><c r=\"C5\" t=\"inlineStr\"><is><t>Qty</t></is></c><c r=\"E5\" t=\"inlineStr\"><is><t>Item2</t></is></c><c r=\"F5\" t=\"inlineStr\"><is><t>Price2</t></is></c><c r=\"G5\" t=\"inlineStr\"><is><t>Qty2</t></is></c><c r=\"L5\" t=\"str\"><f>NoSuchName+1</f></c></row>\
+                  <row r=\"6\"><c r=\"A6\" t=\"inlineStr\"><is><t>Widget</t></is></c><c r=\"B6\" t=\"n\"><v>10</v></c><c r=\"C6\" t=\"str\"><f>[@Price]*2</f><v>999</v></c><c r=\"E6\" t=\"inlineStr\"><is><t>X</t></is></c><c r=\"F6\" t=\"n\"><v>5</v></c><c r=\"G6\" t=\"n\"><v>1</v></c><c r=\"L6\" t=\"str\"><f>BigRange</f></c></row>\
+                  <row r=\"7\"><c r=\"A7\" t=\"inlineStr\"><is><t>Gadget</t></is></c><c r=\"B7\" t=\"n\"><v>20</v></c><c r=\"C7\" t=\"str\"><f>[Price]*2</f><v>999</v></c><c r=\"E7\" t=\"inlineStr\"><is><t>Y</t></is></c><c r=\"F7\" t=\"n\"><v>16</v></c><c r=\"G7\" t=\"n\"><v>2</v></c><c r=\"L7\" t=\"str\"><f>OtherSheet</f></c></row>\
+                  <row r=\"8\"><c r=\"A8\" t=\"inlineStr\"><is><t>Total</t></is></c><c r=\"B8\" t=\"n\"><v>30</v></c><c r=\"C8\" t=\"str\"><f>Price</f><v>999</v></c><c r=\"E8\" t=\"inlineStr\"><is><t>Total2</t></is></c><c r=\"F8\" t=\"n\"><v>21</v></c><c r=\"G8\" t=\"n\"><v>3</v></c><c r=\"L8\" t=\"str\"><f>ConstName</f></c></row>\
+                  <row r=\"9\"><c r=\"L9\" t=\"str\"><f>SUM([Book.xlsx]Sheet1!A1)</f></c></row>\
+                  <row r=\"10\"><c r=\"L10\" t=\"str\"><f>Table9[Price]</f></c></row>\
+                  <row r=\"11\"><c r=\"L11\" t=\"str\"><f>Table1[NoSuchCol]</f></c></row>\
+                  </sheetData>\
+                  <tableParts count=\"2\"><tablePart r:id=\"rIdT1\"/><tablePart r:id=\"rIdT2\"/></tableParts>\
+                  </worksheet>",
+            )
+            .unwrap();
+
+        // sheet2 (Other): the other-sheet name target (never resolved from Data).
+        writer
+            .start_file("xl/worksheets/sheet2.xml", opts())
+            .unwrap();
+        writer
+            .write_all(
+                b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+                  <worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+                  <sheetData>\
+                  <row r=\"1\"><c r=\"A1\" t=\"n\"><v>7</v></c></row>\
+                  </sheetData>\
+                  </worksheet>",
+            )
+            .unwrap();
+
+        // Table1: A5:C8, no totals row.  Price column (positional idx 1 → B).
+        writer.start_file("xl/tables/table1.xml", opts()).unwrap();
+        writer
+            .write_all(
+                b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+                  <table xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" id=\"1\" name=\"Table1\" displayName=\"Table1\" ref=\"A5:C8\">\
+                  <tableColumns count=\"3\">\
+                  <tableColumn id=\"1\" name=\"Item\"/>\
+                  <tableColumn id=\"2\" name=\"Price\"/>\
+                  <tableColumn id=\"3\" name=\"Qty\"/>\
+                  </tableColumns>\
+                  </table>",
+            )
+            .unwrap();
+
+        // Table2: E5:G8, totalsRowCount=1 (row 8 is the totals row → excluded
+        // from data-column resolution).  Price2 column (positional idx 1 → F).
+        writer.start_file("xl/tables/table2.xml", opts()).unwrap();
+        writer
+            .write_all(
+                b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+                  <table xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" id=\"2\" name=\"Table2\" displayName=\"Table2\" ref=\"E5:G8\" totalsRowCount=\"1\">\
+                  <tableColumns count=\"3\">\
+                  <tableColumn id=\"1\" name=\"Item2\"/>\
+                  <tableColumn id=\"2\" name=\"Price2\"/>\
+                  <tableColumn id=\"3\" name=\"Qty2\"/>\
+                  </tableColumns>\
+                  </table>",
+            )
+            .unwrap();
+
+        writer.finish().unwrap().into_inner()
+    }
+
+    /// C8/F5+F7: the production read path resolves named ranges and
+    /// structured table refs, and stays honest (GP-F-040/023/001) everywhere
+    /// else — asserted through the emitted diagnostics of `read_xlsx`.
+    #[test]
+    fn test_c8_named_range_and_structured_ref_production_resolution() {
+        let data = create_xlsx_c8_resolution_fixture();
+        let pkg = parse_opc(&data).expect("parse c8 fixture");
+        let result = read_xlsx(&pkg).expect("read c8 fixture");
+        let diags = &result.diagnostics;
+
+        let has = |code: &str, needle: &str| {
+            diags
+                .iter()
+                .any(|d| d.code == code && d.message.contains(needle))
+        };
+        // Paired-needle match (the legacy GP-F-030/031 messages carry a
+        // pre-existing mojibake dash between the two parts — matched around
+        // it, not through it).
+        let has_both = |code: &str, a: &str, b: &str| {
+            diags
+                .iter()
+                .any(|d| d.code == code && d.message.contains(a) && d.message.contains(b))
+        };
+        let count = |code: &str| diags.iter().filter(|d| d.code == code).count();
+
+        // Resolved: full data column (header row excluded), totals row
+        // excluded via totalsRowCount.
+        assert!(
+            has_both("GP-F-031", "no cache on L1", "computed=60"),
+            "SUM(Table1[Price]) must compute 60 (10+20+30), diags: {:?}",
+            diags
+                .iter()
+                .map(|d| (&d.code, &d.message))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            has_both("GP-F-030", "stale cache on L2", "computed=21"),
+            "SUM(Table2[Price2]) must compute 21 (5+16, totals row excluded)"
+        );
+        // Resolved: global name, sheet-qualified + $-stripped ref.
+        assert!(has_both("GP-F-030", "stale cache on L3", "computed=25"));
+        // Resolved: sheet-local name (localSheetId=0 = first-sheet position).
+        assert!(has_both("GP-F-030", "stale cache on L4", "computed=50"));
+        // Resolved: current-row structured refs + bare-identifier fallthrough.
+        assert!(has_both("GP-F-030", "stale cache on C6", "computed=20"));
+        assert!(has_both("GP-F-030", "stale cache on C7", "computed=40"));
+        assert!(has_both("GP-F-030", "stale cache on C8", "computed=30"));
+
+        // Honest refusals: unknown name / multi-cell range / other sheet /
+        // constant all stay on the GP-F-040 path (cached value stands).
+        assert!(has("GP-F-040", "formula NoSuchName+1"));
+        assert!(has("GP-F-040", "formula BigRange"));
+        assert!(has("GP-F-040", "formula OtherSheet"));
+        assert!(has("GP-F-040", "formula ConstName"));
+        assert_eq!(count("GP-F-040"), 4, "exactly the four GP-F-040 paths");
+
+        // Engine refusals surface with the engine's code (not parity noise).
+        assert!(has("GP-F-023", "Table9[Price]"));
+        assert!(has("GP-F-023", "Table1[NoSuchCol]"));
+        assert_eq!(count("GP-F-023"), 2);
+
+        // External workbook references stay refused (the bracket exemption
+        // is parse-gated; this formula does not parse).
+        assert!(has("GP-F-001", "SUM([Book.xlsx]Sheet1!A1)"));
+        assert_eq!(count("GP-F-001"), 1);
+
+        // No stray parity noise beyond the six designed stale-cache cells.
+        assert_eq!(count("GP-F-030"), 6);
+        assert_eq!(count("GP-F-031"), 1);
+        assert_eq!(count("GP-F-050"), 0, "every fixture formula must parse");
+    }
+
+    /// F3a: image dimension parsing (PNG IHDR / JPEG SOF) — the honest
+    /// width/height the xlsx image read surface carries.
+    #[test]
+    fn test_image_dimensions_png_and_jpeg() {
+        // PNG: 8x6 IHDR (hand-rolled header; the reader never checks CRCs).
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        png.extend_from_slice(&[0, 0, 0, 13]); // IHDR length
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&8u32.to_be_bytes());
+        png.extend_from_slice(&6u32.to_be_bytes());
+        png.extend_from_slice(&[0; 8]); // rest of the IHDR (not parsed)
+        assert_eq!(image_dimensions(&png), (Some(8), Some(6)));
+
+        // JPEG: SOI + APP0 (payload) + SOF0 with height 6 / width 8.
+        let mut jpg: Vec<u8> = vec![0xFF, 0xD8];
+        jpg.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00]); // APP0, len 4
+        jpg.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 0x08]); // SOF0, len 17, precision 8
+        jpg.extend_from_slice(&6u16.to_be_bytes()); // height
+        jpg.extend_from_slice(&8u16.to_be_bytes()); // width
+        assert_eq!(jpeg_sof_dimensions(&jpg), (Some(8), Some(6)));
+        assert_eq!(image_dimensions(&jpg), (Some(8), Some(6)));
+
+        // Non-image bytes and a truncated JPEG (no SOF): honest (None, None)
+        // — never a guess.
+        assert_eq!(image_dimensions(b"not an image at all!!"), (None, None));
+        assert_eq!(
+            image_dimensions(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02]),
+            (None, None)
         );
     }
 }

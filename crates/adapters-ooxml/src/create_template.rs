@@ -788,6 +788,7 @@ mod tests {
                 items: vec![SectionItem::Paragraph(Paragraph {
                     id: ElementId::content_anchored("paragraph", &["para:0"], "test"),
                     runs: vec![Run {
+                        color: None,
                         id: ElementId::content_anchored("run", &["run:0"], "test"),
                         text: "Hello from template".to_string(),
                         bold: Some(true),
@@ -908,6 +909,7 @@ mod tests {
                 items: vec![SectionItem::Paragraph(Paragraph {
                     id: ElementId::content_anchored("paragraph", &["para:0"], "test"),
                     runs: vec![Run {
+                        color: None,
                         id: ElementId::content_anchored("run", &["run:0"], "test"),
                         text: "Template replaced content".to_string(),
                         bold: Some(true),
@@ -1022,6 +1024,7 @@ mod tests {
                     SectionItem::Paragraph(Paragraph {
                         id: ElementId::content_anchored("paragraph", &["para:0"], "p1"),
                         runs: vec![Run {
+                            color: None,
                             id: ElementId::content_anchored("run", &["run:0"], "p1"),
                             text: "First paragraph".to_string(),
                             bold: None,
@@ -1041,6 +1044,7 @@ mod tests {
                     SectionItem::Paragraph(Paragraph {
                         id: ElementId::content_anchored("paragraph", &["para:1"], "p2"),
                         runs: vec![Run {
+                            color: None,
                             id: ElementId::content_anchored("run", &["run:1"], "p2"),
                             text: "Second paragraph".to_string(),
                             bold: Some(true),
@@ -1124,6 +1128,7 @@ mod tests {
             content: vec![SectionItem::Paragraph(Paragraph {
                 id: ElementId::content_anchored("paragraph", &["para:0"], "hdr"),
                 runs: vec![Run {
+                    color: None,
                     id: ElementId::content_anchored("run", &["run:0"], "hdr"),
                     text: "Template header".to_string(),
                     bold: None,
@@ -1148,6 +1153,7 @@ mod tests {
             content: vec![SectionItem::Paragraph(Paragraph {
                 id: ElementId::content_anchored("paragraph", &["para:0"], "ftr"),
                 runs: vec![Run {
+                    color: None,
                     id: ElementId::content_anchored("run", &["run:0"], "ftr"),
                     text: "Template footer page".to_string(),
                     bold: None,

@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "id": "charts-pptx-001",
+  "title": "Charts pptx 001",
+  "source": "generated",
+  "generator": {
+    "name": "harness/generator",
+    "version": "0.1.0"
+  },
+  "format": "pptx",
+  "categories": [
+    "charts"
+  ],
+  "features": {
+    "w:tbl": 0,
+    "w:drawing": 0,
+    "w:fldSimple": 0,
+    "w:commentReference": 0,
+    "w:comment": 0,
+    "w:instrText": 0
+  },
+  "reference_text": "corpus/reference/charts-pptx-001.txt",
+  "expected": {
+    "page_count_min": null,
+    "page_count_max": null
+  },
+  "render": {
+    "dpis": [
+      150
+    ],
+    "engines": [
+      "soffice-26.2.5"
+    ]
+  },
+  "notes": "B4 chart-read fixture (alignment audit V11: charts:Read overstated — Presentation.charts never populated). Two real chart parts reached through slide relationships: chart1.xml = COLUMN_CLUSTERED (c:barChart + c:barDir col + c:grouping clustered), title 'Quarterly Revenue vs Expenses', legend bottom (c:legendPos b), series Revenue/Expenses over categories Q1-Q4; chart2.xml = PIE, title 'Market Share by Region', legend right (c:legendPos r), series Share over categories Alpha/Beta/Gamma. Generated with python-pptx (the read-side ground truth library) with fixed core properties; the embedded worksheets (ppt/embeddings/*.xlsx) are NOT parsed by the reader — every value comes from the chart part's own caches (c:strCache/c:numCache). reference_text lists the fixture's chart data in reading order (chart titles, series names, categories, raw cached values); the deck carries no slide text shapes, so text-extraction harnesses see this data only via the chart parts. Core properties: title 'Charts corpus fixture 001', creator/lastModifiedBy 'stichos-corpus', revision 1, created/modified 2026-12-14T12:00:00Z.",
+  "sha256": "b7f4293cfd57a1cea37399ca525648762dcbef57e3763be7e292b626aff3c013"
+}

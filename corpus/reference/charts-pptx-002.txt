@@ -1,0 +1,51 @@
+Stacked Area Totals
+North
+South
+Q1
+Q2
+Q3
+10.0
+20.0
+30.0
+15.0
+25.0
+35.0
+Doughnut Share
+Share
+Alpha
+Beta
+Gamma
+0.5
+0.3
+0.2
+Radar Signal
+Signal
+Mon
+Tue
+Wed
+Thu
+4.0
+7.0
+3.0
+5.0
+Scatter Trajectory
+Trajectory
+1.0
+2.0
+3.0
+4.0
+2.0
+4.0
+9.0
+16.0
+Bubble Sizes
+Bubbles
+1.0
+2.0
+3.0
+2.0
+4.0
+6.0
+10.0
+20.0
+30.0

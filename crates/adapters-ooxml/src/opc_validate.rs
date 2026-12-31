@@ -277,7 +277,54 @@ pub fn validate_package(pkg: &OpcPackage) -> Vec<Diagnostic> {
         }
     }
 
+    // 9. Relationships root-namespace check (audit V2 root cause).
+    // Every `.rels` part's root `<Relationships>` element must carry the OPC
+    // package relationships namespace as its DEFAULT namespace.  Using the
+    // officeDocument/2006/relationships namespace as the rels root (or any
+    // other value) makes the package unloadable by strict consumers such as
+    // python-pptx, even though stichos's own lenient parser still reads it.
+    for part in &pkg.parts {
+        if !part.uri.ends_with(".rels") {
+            continue;
+        }
+        if let Some(ns) = rels_root_default_ns(&part.data) {
+            if ns != PKG_RELS_NAMESPACE {
+                diagnostics.push(Diagnostic::new(
+                    "OOX-E-085",
+                    Severity::Error,
+                    format!(
+                        "Relationships part `{}` uses root namespace `{}` instead of the OPC package relationships namespace `{}` — strict consumers (e.g. python-pptx) will fail to load the package",
+                        part.uri, ns, PKG_RELS_NAMESPACE
+                    ),
+                ));
+            }
+        }
+    }
+
     diagnostics
+}
+
+/// The OPC package relationships namespace — the mandatory ROOT namespace of
+/// every `.rels` file (ECMA-376 Part 2 §10.2.8 / §12.2).
+const PKG_RELS_NAMESPACE: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+
+/// Extract the DEFAULT `xmlns` of the root `<Relationships ...>` element.
+///
+/// Returns `None` when the root element declares no default namespace (only
+/// prefixed ones) or cannot be located.  The default-namespace attribute is
+/// matched as the literal `xmlns="` so prefixed `xmlns:foo="` declarations are
+/// not confused with it.
+fn rels_root_default_ns(data: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(data);
+    let start = text.find("<Relationships")?;
+    let tag = &text[start..];
+    let tag_end = tag.find('>')?;
+    let tag = &tag[..tag_end];
+    const PAT: &str = "xmlns=\"";
+    let ns_start = tag.find(PAT)? + PAT.len();
+    let rest = &tag[ns_start..];
+    let ns_end = rest.find('"')?;
+    Some(rest[..ns_end].to_string())
 }
 
 /// Validate a package from raw bytes — parses OPC and runs integrity checks.

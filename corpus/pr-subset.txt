@@ -1,6 +1,8 @@
-# HAR-07 PR subset — one fixture per generated category (20 of 35).
+# HAR-07 PR subset — one fixture per generated category (20 of 40).
 # Deferred (heavy for PR loops, run nightly only): long-deck-300, huge-cell-text,
-# and all PDF (9 categories) + revision (6 categories) fixtures added in D3.
+# and all PDF (9 categories) + revision (6 categories) fixtures added in D3,
+# plus the three D2 corpus-expansion categories (charts, shared-strings,
+# multi-master) whose fixtures are exercised by the nightly corpus sweeps.
 # — exactly the exclusion frozen in corpus/PLAN.md §3 ("PR-subset (HAR-07) excludes ...").
 # Selection rule (deterministic): per included category, the lowest fixture whose
 # format comes first in PLAN.md §3 column order (docx, xlsx, pptx, odt, ods, odp, pdf),

@@ -650,6 +650,176 @@ fn limitation_xml_patch_refused_for_odf() {
     }
 }
 
+/// C2 (alignment-audit §9.5 B1): `set_core_props` is routed for ALL THREE
+/// ODF formats — the executor merge-edits (or creates) `meta.xml`.  The
+/// create path runs here: the minimal fixtures carry no `meta.xml`, so the
+/// writer must add the part AND wire the manifest.
+#[test]
+fn route_set_core_props_accepted_for_odf() {
+    for (format, src) in [
+        ("odt", minimal_odt()),
+        ("ods", grid_fixture()),
+        ("odp", minimal_odp()),
+    ] {
+        let res = OdfPatchExecutor::new().execute(
+            &src,
+            format_type(format),
+            &[PatchOp::SetCoreProps {
+                title: Some("Guard".to_string()),
+                creator: None,
+                subject: None,
+                description: None,
+                keywords: None,
+                category: None,
+                last_modified_by: None,
+                revision: None,
+                created: None,
+                modified: None,
+                last_printed: None,
+                language: None,
+            }],
+        );
+        assert!(
+            res.accepted,
+            "{format}: set_core_props must be accepted, got {:?}",
+            res.diagnostics
+                .iter()
+                .map(|d| (&d.code, &d.message))
+                .collect::<Vec<_>>()
+        );
+        // The created part carries the term and the manifest is wired
+        // (parse_odf would fail on an unwired part).
+        let meta = part_text(&res.output, "meta.xml");
+        assert!(
+            meta.contains("<dc:title>Guard</dc:title>"),
+            "{format}: meta.xml missing dc:title, got {meta}"
+        );
+        let pkg = parse_odf(&res.output)
+            .unwrap_or_else(|d| panic!("{format}: output does not parse: {d:?}"));
+        reparse(format, &pkg).unwrap_or_else(|e| panic!("{format}: {e}"));
+    }
+}
+
+/// Operand honesty on the routed `set_core_props` op: operands with no ODF
+/// equivalent (`category`, `revision`, `last_modified_by`), an empty op, and
+/// an invalid W3CDTF date all refuse with `ODF-E-022` (same operand codes as
+/// the OOXML route — no new diagnostics).
+#[test]
+fn limitation_set_core_props_unsupported_terms_refused() {
+    let cases: Vec<(&str, PatchOp)> = vec![
+        (
+            "last_modified_by",
+            PatchOp::SetCoreProps {
+                title: None,
+                creator: None,
+                subject: None,
+                description: None,
+                keywords: None,
+                category: None,
+                last_modified_by: Some("someone".to_string()),
+                revision: None,
+                created: None,
+                modified: None,
+                last_printed: None,
+                language: None,
+            },
+        ),
+        (
+            "category",
+            PatchOp::SetCoreProps {
+                title: None,
+                creator: None,
+                subject: None,
+                description: None,
+                keywords: None,
+                category: Some("memo".to_string()),
+                last_modified_by: None,
+                revision: None,
+                created: None,
+                modified: None,
+                last_printed: None,
+                language: None,
+            },
+        ),
+        (
+            "revision",
+            PatchOp::SetCoreProps {
+                title: None,
+                creator: None,
+                subject: None,
+                description: None,
+                keywords: None,
+                category: None,
+                last_modified_by: None,
+                revision: Some(7),
+                created: None,
+                modified: None,
+                last_printed: None,
+                language: None,
+            },
+        ),
+        (
+            "empty-op",
+            PatchOp::SetCoreProps {
+                title: None,
+                creator: None,
+                subject: None,
+                description: None,
+                keywords: None,
+                category: None,
+                last_modified_by: None,
+                revision: None,
+                created: None,
+                modified: None,
+                last_printed: None,
+                language: None,
+            },
+        ),
+        (
+            "bad-date",
+            PatchOp::SetCoreProps {
+                title: None,
+                creator: None,
+                subject: None,
+                description: None,
+                keywords: None,
+                category: None,
+                last_modified_by: None,
+                revision: None,
+                created: Some("not-a-date".to_string()),
+                modified: None,
+                last_printed: None,
+                language: None,
+            },
+        ),
+    ];
+    for (format, src) in [
+        ("odt", minimal_odt()),
+        ("ods", grid_fixture()),
+        ("odp", minimal_odp()),
+    ] {
+        for (name, op) in &cases {
+            let res = OdfPatchExecutor::new().execute(
+                &src,
+                format_type(format),
+                std::slice::from_ref(op),
+            );
+            assert!(
+                !res.accepted,
+                "{format}/{name}: set_core_props must be refused, got accepted output"
+            );
+            assert!(
+                res.diagnostics.iter().any(|d| d.code == "ODF-E-022"),
+                "{format}/{name}: refusal must carry ODF-E-022, got {:?}",
+                res.diagnostics
+                    .iter()
+                    .map(|d| (&d.code, &d.message))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Limitation registry — the 13 known limitations (W6.5 + W8), cross-checked
 // ---------------------------------------------------------------------------
@@ -823,6 +993,7 @@ fn odf_op_coverage() {
         ("copy_sheet", "CopySheet", "ods"),
         ("set_shape_props", "SetShapeProps", "odp"),
         ("set_slide_text", "SetSlideText", "odp"),
+        ("set_core_props", "SetCoreProps", "odt+ods+odp"),
     ];
 
     let sweep_src = include_str!("real_corpus_apply.rs");

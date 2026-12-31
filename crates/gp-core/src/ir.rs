@@ -470,8 +470,16 @@ pub struct Footer {
 pub struct Footnote {
     pub id: ElementId,
     pub content: Vec<SectionItem>,
+    /// The numeric `w:id` of the `w:footnote` entry (the write side feeds
+    /// the same value to `<w:footnote w:id>`; B3 read side mirrors it).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub reference_id: Option<String>,
+    /// B3: the raw `w:type` attribute of the entry (ST_FootnoteType —
+    /// `"separator"` / `"continuationSeparator"` mark Word's machinery
+    /// rows).  `None` = a normal footnote (the ECMA default when the
+    /// attribute is absent).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub note_type: Option<String>,
 }
 
 /// An endnote attached to a section.
@@ -515,7 +523,7 @@ pub struct Paragraph {
 }
 
 /// A run of text with optional formatting.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Run {
     pub id: ElementId,
     pub text: String,
@@ -533,6 +541,11 @@ pub struct Run {
     pub strikethrough: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub style_name: Option<String>,
+    /// Font color exactly as written in the source markup (e.g. docx
+    /// `w:color/@w:val` — `"FF0000"` or `"auto"`); `None` when unset.
+    /// B1 (OD2-C): additive wire field, C7 schema 1.9.0.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub color: Option<String>,
     /// Inline drawings parsed from w:drawing inside w:r (run-level images).
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub drawings: Vec<Drawing>,
@@ -1058,6 +1071,145 @@ pub struct Spreadsheet {
     pub sheets: Vec<Sheet>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub defined_names: Vec<DefinedName>,
+    /// Core document properties (`docProps/core.xml`), when present (C2 read
+    /// surface — audit R34: the xlsx reader never parsed the part before).
+    /// `None` when the package carries no core-properties part — an honest
+    /// null, never a fabricated default.  Same OPC schema as the docx
+    /// [`Document::properties`] / pptx [`Presentation::core_props`] fields;
+    /// only the CORE terms are parsed here (openpyxl's `wb.properties`
+    /// surface), not the extended app.xml properties.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub properties: Option<Properties>,
+    /// Charts extracted from `xl/charts/chartN.xml` parts (F3a read surface,
+    /// gap X2), reached through worksheet rels → drawing rels → chart part.
+    /// Values come from the chart part's own caches (`c:strCache`/`c:numCache`)
+    /// — the same source the pptx B4 chart surface reads; openpyxl-authored
+    /// charts carry NO caches, so their series surface with empty
+    /// categories/values (honest nulls, never fabricated).
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub charts: Vec<XlsxChart>,
+    /// Chart parts no worksheet drawing reaches (F3a read completion, pptx
+    /// `Presentation::orphan_charts` precedent) — surfaced honestly instead of
+    /// silently ignored.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub orphan_charts: Vec<XlsxChart>,
+    /// Images anchored on worksheets (F3a read surface, gap X2): `xl/media/*`
+    /// parts reached through worksheet rels → drawing rels → `<xdr:pic>`.
+    /// Presence + format + byte size always; pixel dimensions only where the
+    /// image format carries them (PNG IHDR / JPEG SOF — other formats honestly
+    /// carry `None`).
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub images: Vec<XlsxImage>,
+}
+
+/// A chart extracted from an xlsx chart part (F3a read surface, gap X2).
+///
+/// The xlsx analogue of the pptx B4 [`Chart`]: same cache-backed series data
+/// (reuses [`ChartSeries`]), but the anchor attribution is a WORKSHEET, not a
+/// slide. Deliberately narrower than the pptx surface: no `embedded_workbook`
+/// (xlsx chart `<c:f>` references point into the HOST workbook the reader
+/// already surfaces, not a `ppt/embeddings/*.xlsx` package rel) and no
+/// `title_ref` (the title's `<c:f>` link resolves against the host workbook).
+/// Read-only surface — no chart write route exists; edits preserve chart parts
+/// byte-identically.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct XlsxChart {
+    pub id: ElementId,
+    /// Chart display name — the chart part's file stem (e.g. `chart1` from
+    /// `xl/charts/chart1.xml`); chart parts carry no name of their own.
+    pub name: String,
+    /// The chart part's package URI (e.g. `xl/charts/chart1.xml`).
+    pub part_uri: String,
+    /// Index into [`Spreadsheet::sheets`] of the sheet whose drawing anchors
+    /// this chart (0-based, workbook order); `None` for an orphan chart part.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub sheet_index: Option<usize>,
+    /// Name of the anchoring sheet (workbook `<sheet @name>`); `None` for an
+    /// orphan chart part.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub sheet_name: Option<String>,
+    /// Approximate anchor cell (A1 form, e.g. `B2`) — the anchor's
+    /// `<xdr:from>` cell (0-based `col`/`row` converted). `None` when the
+    /// anchor carries no parseable `<xdr:from>` (e.g. an absolute anchor).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub anchor_cell: Option<String>,
+    /// Chart type: the raw local name of the plot-area chart element (e.g.
+    /// `barChart`, `lineChart`, `pieChart`, …) — the pptx B4 semantics: an
+    /// unrecognized family still surfaces its raw name, never a fabricated
+    /// enum. `None` when the plot area carries no chart element.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub chart_type: Option<String>,
+    /// Raw `<c:grouping @val>` (e.g. `clustered`, `stacked`); `None` when
+    /// absent or for families without grouping.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub grouping: Option<String>,
+    /// Raw `<c:barDir @val>` (bar-family charts only: `col` or `bar`).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub bar_dir: Option<String>,
+    /// Chart title text (rich runs, or a strRef title's `<c:strCache>` labels
+    /// newline-joined — the pptx B4 title semantics); `None` when the chart
+    /// part carries no `<c:title>` element.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub title: Option<String>,
+    /// Whether the chart part carries a `<c:legend>` element (element
+    /// presence, not `c:delete` — the pptx B4 `has_legend` semantics).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub has_legend: Option<bool>,
+    /// Raw `<c:legendPos @val>` (e.g. `r`, `l`, `t`, `b`); `None` when absent
+    /// — never a library's implicit default.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub legend_pos: Option<String>,
+    /// Chart series data (one entry per `c:ser` in the first plot-area chart
+    /// element; combo charts surface only their first plot — the pptx B4
+    /// semantics).
+    pub series: Vec<ChartSeries>,
+}
+
+/// An image anchored on a worksheet (F3a read surface, gap X2): an
+/// `xl/media/*` part reached through a sheet drawing's `<xdr:pic>`. One entry
+/// per PLACEMENT — the same media part anchored twice surfaces twice (each
+/// entry carries its own anchor). Read-only surface — no image write route
+/// exists; edits preserve media parts byte-identically.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct XlsxImage {
+    pub id: ElementId,
+    /// The image part's package URI (e.g. `xl/media/image1.png`).
+    pub part_uri: String,
+    /// Content kind token derived from the part's file extension
+    /// (`png`, `jpeg`, `gif`, `bmp`, `tiff`, `emf`, `wmf`, …); an unknown
+    /// extension surfaces verbatim (raw package data, never a fabricated
+    /// guess from the bytes).
+    pub format: String,
+    /// Pixel width — parsed from the image bytes where the format carries
+    /// them (PNG IHDR / JPEG SOF). `None` for formats this reader does not
+    /// parse (honest null — the part is still surfaced with its size).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub width_px: Option<u32>,
+    /// Pixel height (PNG IHDR / JPEG SOF); `None` when the format's dims are
+    /// not parsed (see [`XlsxImage::width_px`]).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub height_px: Option<u32>,
+    /// The image part's byte size.
+    pub size_bytes: u64,
+    /// The picture's `<xdr:cNvPr @name>` (authoring name); `None` when the
+    /// attribute is absent.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub name: Option<String>,
+    /// The picture's `<xdr:cNvPr @descr>` (alternative text); `None` when
+    /// absent — never the `name` as a fallback.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub descr: Option<String>,
+    /// Index into [`Spreadsheet::sheets`] of the sheet whose drawing anchors
+    /// this image (0-based, workbook order).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub sheet_index: Option<usize>,
+    /// Name of the anchoring sheet (workbook `<sheet @name>`).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub sheet_name: Option<String>,
+    /// Approximate anchor cell (A1 form) — the anchor's `<xdr:from>` cell;
+    /// `None` when the anchor carries no parseable `<xdr:from>`.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub anchor_cell: Option<String>,
 }
 
 /// A single sheet in a spreadsheet.
@@ -1065,6 +1217,26 @@ pub struct Spreadsheet {
 pub struct Sheet {
     pub id: ElementId,
     pub name: String,
+    /// B3 (xlsx read surface): workbook sheet visibility state from the
+    /// `<sheet>` element's `state` attribute — one of `visible`, `hidden`,
+    /// `veryHidden`. `None` when the attribute is absent (Excel's default is
+    /// `visible`; the inspect surface reports the default explicitly). This is
+    /// the WORKBOOK-level state, distinct from [`SheetView::state`], which
+    /// reads the rarely-set view-level attribute.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub state: Option<String>,
+    /// B3 (xlsx read surface): sheet tab color from the worksheet's
+    /// `<sheetPr><tabColor>` element, as the raw `rgb` attribute value
+    /// (typically 8-digit ARGB, e.g. `"FFE2483A"`). `None` when absent or
+    /// when the tabColor uses the `indexed`/`theme` form (no hex string to
+    /// carry).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub tab_color: Option<String>,
+    /// B3 (xlsx read surface): cell comments anchored on this sheet, parsed
+    /// from the sheet's comments part (resolved through the worksheet
+    /// relationships). Empty when the sheet carries no comments.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub comments: Vec<SheetComment>,
     pub rows: Vec<SheetRow>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub merged_ranges: Vec<MergedRange>,
@@ -1130,6 +1302,178 @@ pub struct SheetCell {
     /// When Some, the cell contains mixed formatting (e.g. CellRichText).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub rich: Option<Vec<CellRun>>,
+    /// B3 (xlsx read surface): the cell's RESOLVED style — font/fill/border/
+    /// alignment looked up through the styles.xml cellXfs/font/fill/border
+    /// tables. Populated only when the cell carries an explicit `s` index
+    /// that resolves; `None` for unstyled cells (they inherit the workbook
+    /// defaults, cellXfs[0], which are not repeated per cell) or when the
+    /// index does not resolve (the reader emits a diagnostic for that case).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub style: Option<SheetCellStyle>,
+    /// F2 (xlsx read remainder): the cell's data type, in openpyxl-3.1.5
+    /// `cell.data_type` semantics (the read-side parity target):
+    /// - `"s"` — string: shared (`t="s"`), inline (`t="inlineStr"`), or
+    ///   formula string result (`t="str"`) — openpyxl folds all three to `s`;
+    /// - `"n"` — number (the ECMA-376 `t` default);
+    /// - `"d"` — numeric cell whose number format is a DATE format
+    ///   (openpyxl reports `data_type == 'n'` + `is_date == True` for these;
+    ///   stichos folds `is_date` into the type — a serial whose numFmt is
+    ///   NOT a date stays `"n"`, never fabricated);
+    /// - `"b"` — boolean;
+    /// - `"e"` — error (the `value` carries the error text, e.g. `"#DIV/0!"`);
+    /// - `"f"` — formula cell (a `<f>` child wins over the `t` attribute —
+    ///   openpyxl's reader does the same; the cached result stays in
+    ///   `value`/`cached_value`);
+    /// - any other raw ECMA-376 `t` value is surfaced verbatim (malformed
+    ///   input — never silently re-typed).
+    ///
+    /// `None` when the cell carries neither a value nor a formula (openpyxl
+    /// would report the raw `t` default `n` for such cells; stichos omits —
+    /// there is nothing to type).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub data_type: Option<String>,
+    /// F2: the cell's TYPED value — present only for the types where the
+    /// raw `value` string is not the honest typed form:
+    /// - `data_type == "d"` — a JSON string: the ISO 8601 datetime resolved
+    ///   from the serial per openpyxl `from_excel` semantics (1900 date
+    ///   system — serial 61 = 1900-03-01, the fake-1900-02-29 leap bug
+    ///   included; the 1904 system when `workbook.xml` carries
+    ///   `<workbookPr date1904>`; fractional days resolved to milliseconds;
+    ///   time-only serials (0 ≤ v < 1) surface as `HH:MM:SS`), formatted
+    ///   like Python's `datetime.isoformat()` / `time.isoformat()`. The key
+    ///   is absent when the serial is outside the resolvable datetime range
+    ///   (openpyxl raises there — stichos stays honest: no typed value
+    ///   rather than a fabricated one);
+    /// - `data_type == "b"` — a JSON boolean (the historical `"true"` /
+    ///   `"false"` string stays in `value`);
+    /// - absent for every other type: the `value` string IS the typed form
+    ///   for `s` / `n` / `e` / `f`.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub typed_value: Option<serde_json::Value>,
+}
+
+/// B3 (xlsx read surface): a spreadsheet cell's resolved style — the product
+/// of looking a cell's `s` (cellXfs) index up through the styles.xml tables.
+///
+/// Color convention: all color fields carry 6-digit RGB hex (`RRGGBB`, alpha
+/// stripped) — the same convention as [`CellRun::color`]. Exceptions are
+/// documented per field where the source carries a wider form.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SheetCellStyle {
+    /// Font properties resolved through the xf's `fontId`.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub font: Option<SheetCellFont>,
+    /// Fill resolved through the xf's `fillId`. Present whenever the fill
+    /// index resolves, even when the fill is empty (no pattern) — an empty
+    /// fill has all-`None` fields, matching the reference reader's
+    /// "fill exists, patternType None" shape.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub fill: Option<SheetCellFill>,
+    /// Border resolved through the xf's `borderId`. Sides with no line are
+    /// `None`; a line present with all-`None` fields is an empty line.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub border: Option<SheetCellBorder>,
+    /// Alignment resolved from the xf's `<alignment>` child. `None` when the
+    /// xf carries no alignment element.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub alignment: Option<SheetCellAlignment>,
+}
+
+/// B3: a spreadsheet cell's resolved font (styles.xml `<font>`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SheetCellFont {
+    /// Font name (e.g. `"Calibri"`).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub name: Option<String>,
+    /// Font size in POINTS (styles.xml stores points, unlike docx half-points).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub size_pt: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub bold: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub italic: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub underline: Option<bool>,
+    /// Font color as 6-digit RGB hex (`RRGGBB`, alpha stripped).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub color: Option<String>,
+}
+
+/// B3: a spreadsheet cell's resolved fill (styles.xml `<fill>`/`<patternFill>`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SheetCellFill {
+    /// The `patternType` attribute (e.g. `"solid"`); `None` for an empty fill.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub pattern_type: Option<String>,
+    /// Foreground color as 6-digit RGB hex (`RRGGBB`, alpha stripped).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub fg_color: Option<String>,
+    /// Background color as 6-digit RGB hex (`RRGGBB`, alpha stripped).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub bg_color: Option<String>,
+}
+
+/// B3: a spreadsheet cell's resolved border (styles.xml `<border>`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SheetCellBorder {
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub left: Option<SheetBorderLine>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub right: Option<SheetBorderLine>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub top: Option<SheetBorderLine>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub bottom: Option<SheetBorderLine>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub diagonal: Option<SheetBorderLine>,
+}
+
+/// B3: one side of a spreadsheet cell's resolved border.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SheetBorderLine {
+    /// Line style (e.g. `"thin"`, `"double"`); `None` for an empty line.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub style: Option<String>,
+    /// Line color as 6-digit RGB hex (`RRGGBB`, alpha stripped).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub color: Option<String>,
+}
+
+/// B3: a spreadsheet cell's resolved alignment (styles.xml xf `<alignment>`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SheetCellAlignment {
+    /// Horizontal alignment (e.g. `"center"`, `"right"`, `"justify"`).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub horizontal: Option<String>,
+    /// Vertical alignment (e.g. `"center"`, `"bottom"`).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub vertical: Option<String>,
+    /// Wrap-text flag.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub wrap_text: Option<bool>,
+    /// Text rotation in degrees (the raw `textRotation` attribute value).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub text_rotation: Option<i32>,
+}
+
+/// B3 (xlsx read surface): a cell comment from a worksheet's comments part
+/// (`xl/comments*.xml`). The xlsx comment model is flat (author + text on an
+/// anchor cell), so this does NOT reuse the Word-family [`Comment`] type —
+/// that one carries paragraph-structured `content` and has no anchor-cell
+/// field.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SheetComment {
+    pub id: ElementId,
+    /// The anchor cell reference (e.g. `"A1"`) — the comment's `ref`
+    /// attribute.
+    pub cell_ref: String,
+    /// The comment author, resolved through the part's `<authors>` table via
+    /// the comment's `authorId` index. Empty (with a reader diagnostic) when
+    /// the index does not resolve.
+    pub author: String,
+    /// The comment text. Rich runs inside a comment (`<text><r>...`) are
+    /// flattened to plain text — v1 scope.
+    pub text: String,
 }
 
 /// A single rich text run in a spreadsheet cell (T2 — CellRichText).
@@ -1248,6 +1592,69 @@ pub struct AutoFilterColumn {
     pub col: u32,
     pub blank: Option<bool>,
     pub filter_rules: Vec<FilterRule>,
+    /// G4 (Wave G): the column's `<customFilters>` wrapper — parsed when the
+    /// worksheet carries one (additive; `None` when absent). The `<filter>`
+    /// criteria above and this operand are mutually exclusive in valid
+    /// ECMA-376 (CT_FilterColumn is a choice); a malformed document may
+    /// carry both, and both are surfaced (no fabrication, no dropping).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub custom_filters: Option<AutoFilterCustomFilters>,
+    /// G4: the column's `<top10>` operand — parsed when the worksheet
+    /// carries one (additive; `None` when absent).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub top10: Option<AutoFilterTop10>,
+}
+
+/// G4: a `<customFilters>` wrapper on a `<filterColumn>` — one or two
+/// `<customFilter>` conditions joined by AND/OR (ECMA-376 CT_CustomFilters;
+/// the openpyxl `FilterColumn.customFilters` model).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct AutoFilterCustomFilters {
+    /// The `@and` flag: `true` = both conditions must hold (AND), `false` =
+    /// either (OR). `None` when the attribute is absent or unparseable
+    /// (the ECMA default is false; never fabricated).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub r#and: Option<bool>,
+    /// The `<customFilter>` children (1–2 in valid documents).
+    #[serde(default)]
+    pub custom_filter: Vec<AutoFilterCustomFilter>,
+}
+
+/// G4: one `<customFilter>` condition (ECMA-376 CT_CustomFilter; the
+/// openpyxl `CustomFilter` model).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct AutoFilterCustomFilter {
+    /// The comparison operator (ST_FilterOperator: equal / lessThan /
+    /// lessThanOrEqual / notEqual / greaterThanOrEqual / greaterThan);
+    /// `None` when the attribute is absent (the ECMA default is equal).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub operator: Option<String>,
+    /// The filter value (the `@val` attribute; empty when absent — the
+    /// schema leaves it optional).
+    pub val: String,
+}
+
+/// G4: a `<top10>` operand on a `<filterColumn>` (ECMA-376 CT_Top10; the
+/// openpyxl `Top10` model — `val` is the top/bottom VALUE, not a `rank`
+/// attribute; openpyxl-verified).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct AutoFilterTop10 {
+    /// `@top` — true = top-ranked, false = bottom-ranked; `None` when
+    /// absent/unparseable (the ECMA default is true).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub top: Option<bool>,
+    /// `@percent` — true = val is a percentage, false = an item count;
+    /// `None` when absent/unparseable (the ECMA default is false).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub percent: Option<bool>,
+    /// `@val` — the top/bottom value (xsd:double, required by the schema);
+    /// `None` when absent or unparseable.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub val: Option<f64>,
+    /// `@filterVal` — the boundary cell value Excel preserves (optional);
+    /// `None` when absent or unparseable.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub filter_val: Option<f64>,
 }
 
 /// A single filter condition.
@@ -1541,15 +1948,43 @@ pub struct Placeholder {
     pub h: f64,
 }
 
-/// A chart series extracted from a PPTX chart part.
+/// A chart series extracted from a PPTX chart part (B4 read surface).
+///
+/// Values are the raw `<c:v>` cache strings (numeric text as stored — the
+/// reader never re-formats them). An empty `name` means the series carries no
+/// `<c:tx>` cache (an honest empty, matching python-pptx `series.name == ""`);
+/// empty `categories`/`values` mean the corresponding cache is absent or
+/// empty. Categories/values are emitted in `<c:pt @idx>` order when every
+/// point carries an idx (the cache's own ordering), else document order —
+/// missing idx slots are NOT fabricated (python-pptx pads them; this reader
+/// emits only the points the cache actually holds).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChartSeries {
-    /// Series display name.
+    /// Series display name (first `<c:tx>//<c:pt>/<c:v>` text; `""` when absent).
     pub name: String,
-    /// Category labels (x-axis).
+    /// Category labels (x-axis), from the series' own `<c:cat>` cache. Empty
+    /// for the scatter/bubble families (their x-axis is `<c:xVal>`, surfaced in
+    /// [`ChartSeries::x_values`]).
     pub categories: Vec<String>,
-    /// Numeric values (y-axis).
+    /// Numeric values (y-axis), from the series' own `<c:val>` cache, as raw
+    /// `<c:v>` strings. For the scatter/bubble families (which carry `<c:yVal>`
+    /// instead of `<c:val>`) this is the `<c:yVal>` cache — the y-axis data.
     pub values: Vec<String>,
+    /// X-axis values from the series' `<c:xVal>` cache (scatter/bubble only;
+    /// C7b read completion). `None` for the category families (no `<c:xVal>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x_values: Option<Vec<String>>,
+    /// Bubble diameters from the series' `<c:bubbleSize>` cache (bubble family
+    /// only; C7b read completion). `None` for every family except `bubble*`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bubble_sizes: Option<Vec<String>>,
+    /// ALL levels of a multi-level (`<c:multiLvlStrRef>`/`<c:multiLvlStrCache>`)
+    /// category axis — one [`Vec`] of labels per `<c:lvl>`, in document order
+    /// (B4 read completion). `None` for the common single-level case (no
+    /// `c:multiLvlStrCache`); [`ChartSeries::categories`] keeps carrying
+    /// level 1 either way (the pre-existing behaviour).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multi_level_categories: Option<Vec<Vec<String>>>,
 }
 
 /// Font information extracted from a PPTX theme's font scheme.
@@ -1567,14 +2002,267 @@ pub struct ThemeFont {
     pub minor_font: String,
 }
 
-/// Chart data extracted from a PPTX chart part.
+/// One cell a chart's `<c:f>` reference points at inside its embedded
+/// worksheet workbook (B4 read completion). See [`ChartEmbeddedWorkbook`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChartEmbeddedCell {
+    /// Normalized reference: `<sheet>!<COL><ROW>` (the `$` anchors stripped,
+    /// surrounding quotes removed from the sheet name; a `<c:f>` range such as
+    /// `Sheet1!$A$2:$A$4` expands to one entry per cell).
+    pub reference: String,
+    /// The cell's value as the embedded workbook stores it, or `None` when the
+    /// referenced cell is absent/empty in the parsed workbook (an honest null —
+    /// the reference itself is package data either way).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+/// The embedded worksheet workbook of a chart part (`ppt/embeddings/*.xlsx`,
+/// reached through the chart part's `.../relationships/package` rel; B4 read
+/// completion). The workbook is parsed with the crate's own xlsx reader; the
+/// surface carries its presence, sheet names, and the cells the chart's
+/// `<c:f>` references point at — enough for a tool to resolve a cell-link
+/// without re-parsing the workbook. The chart's own caches remain the
+/// source for [`ChartSeries`] values (this workbook is the LINK TARGET, not
+/// an alternative data source).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChartEmbeddedWorkbook {
+    /// The resolved part URI (e.g. `ppt/embeddings/Microsoft_Excel_Sheet1.xlsx`).
+    pub part_uri: String,
+    /// Sheet names in workbook order (empty when the workbook part could not
+    /// be parsed — a warning diagnostic then names the failure).
+    pub sheets: Vec<String>,
+    /// The cells the chart's `<c:f>` references point at, in first-reference
+    /// document order (deduplicated). Empty when the chart XML carries no
+    /// `<c:f>` references.
+    pub referenced_cells: Vec<ChartEmbeddedCell>,
+}
+
+/// Chart data extracted from a PPTX chart part (B4 read surface).
+///
+/// Populated by the pptx reader from `ppt/charts/chartN.xml` parts discovered
+/// through slide relationships (orphan chart parts — not reachable from any
+/// slide rel — land in [`Presentation::orphan_charts`] instead). Chart values
+/// come from the chart part's own caches (`c:strCache`/`c:numCache`); the
+/// embedded worksheet workbook (`ppt/embeddings/*.xlsx`) is parsed since the
+/// B4 read completion and surfaced as [`Chart::embedded_workbook`] (presence +
+/// sheet names + the cells the `<c:f>` references point at) — the caches
+/// remain the data source, the workbook is the cell-link target.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Chart {
     pub id: ElementId,
-    /// Chart display name.
+    /// Chart display name — the chart part's file stem (e.g. `chart1` from
+    /// `ppt/charts/chart1.xml`); chart parts carry no name of their own.
     pub name: String,
-    /// Chart series data.
+    /// Chart series data (one entry per `c:ser` in the first plot-area chart
+    /// element; combo charts surface only their first plot — python-pptx
+    /// `chart_type` semantics).
     pub series: Vec<ChartSeries>,
+    /// Chart type: the raw local name of the plot-area chart element (e.g.
+    /// `barChart`, `lineChart`, `pieChart`, `areaChart`, `doughnutChart`,
+    /// `scatterChart`, `radarChart`, `bar3DChart`, …). An unrecognized chart
+    /// element still surfaces its raw element name — an honest marker, never
+    /// a fabricated enum. `None` when the plot area carries no chart element.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chart_type: Option<String>,
+    /// Raw `<c:grouping @val>` of the chart element (e.g. `clustered`,
+    /// `stacked`, `percentStacked`, `standard`); `None` for chart families
+    /// without grouping (e.g. pie/doughnut) or when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grouping: Option<String>,
+    /// Raw `<c:barDir @val>` (bar-family charts only: `col` or `bar` — this
+    /// is what separates python-pptx `COLUMN_*` from `BAR_*`); `None` for
+    /// other chart families.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bar_dir: Option<String>,
+    /// Chart title text (`<c:title>/<c:tx>/<c:rich>` runs, paragraphs
+    /// newline-joined; for a `<c:strRef>`-linked title, the `<c:strCache>`
+    /// labels newline-joined — the text python-pptx reads from the cache);
+    /// `None` when the chart part carries no `c:title` element (python-pptx
+    /// `has_title == False`). A strRef title WITHOUT a cache is honestly
+    /// unreadable-as-text (the empty string); its `<c:f>` link surfaces in
+    /// [`Chart::title_ref`] instead of fabricating text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The `<c:title>/<c:tx>/<c:strRef>/<c:f>` cell-link of the title (e.g.
+    /// `Sheet1!$B$1`); `None` for rich-text titles or when the title carries
+    /// no `<c:f>` (B4 read completion). Resolve it against
+    /// [`Chart::embedded_workbook`] to recover the linked cell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_ref: Option<String>,
+    /// The chart's embedded worksheet workbook (`ppt/embeddings/*.xlsx` via
+    /// the chart part's package rel; B4 read completion) — presence, sheet
+    /// names, and the cells the chart's `<c:f>` references point at. `None`
+    /// when the chart carries no package rel or the workbook part cannot be
+    /// parsed (a warning diagnostic then names the failure; the part URI is
+    /// still known from the rel, so this is an honest parse failure, not an
+    /// absence claim).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedded_workbook: Option<ChartEmbeddedWorkbook>,
+    /// Whether the chart part carries a `<c:legend>` element (python-pptx
+    /// `has_legend` semantics — element presence, not `c:delete`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_legend: Option<bool>,
+    /// Raw `<c:legend>/<c:legendPos @val>` (e.g. `r`, `l`, `t`, `b`, `tr`);
+    /// `None` when the attribute/element is absent — never python-pptx's
+    /// implicit `RIGHT` default (that is a library default, not package data).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legend_pos: Option<String>,
+    /// Index into [`Presentation::slides`] of the slide whose relationships
+    /// reference this chart part (0-based, deck order); `None` when the chart
+    /// was not reached through a slide relationship.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slide_index: Option<usize>,
+}
+
+/// A single run of text within a PowerPoint paragraph, carrying its run-level
+/// formatting as parsed from `<a:r>` (B2 read surface). Additive; the flat
+/// `SlideElement.text` field is kept unchanged for the tagged tree / census.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct PptxRun {
+    /// The run's text (`<a:t>` content). An `<a:br>` line break is carried as
+    /// a run whose text is `"\n"` AND [`PptxRun::line_break`] is `Some(true)`
+    /// (B2 remainder — python-pptx renders the same break as `"\v"` inside
+    /// `paragraph.text`; the runs there stay 1:1 with `<a:r>`, while the
+    /// stichos run stream keeps the break at its exact position).
+    #[serde(default)]
+    pub text: String,
+    /// `Some(true)` when this entry represents an `<a:br>` line-break element
+    /// rather than an `<a:r>` run (B2 remainder). Its [`PptxRun::text`] is the
+    /// `"\n"` representation and any `<a:rPr>` the break element carries is
+    /// applied like a run's. `None` for regular `<a:r>` runs (emit-what-is-set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_break: Option<bool>,
+    /// Bold (`<a:rPr b="1">`; `"0"`/absent → `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bold: Option<bool>,
+    /// Italic (`<a:rPr i="1">`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub italic: Option<bool>,
+    /// Underline (`<a:rPr u="sng">`; any non-`none` value → `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub underline: Option<bool>,
+    /// Font name (`<a:latin typeface="...">`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_name: Option<String>,
+    /// Font size in points (`<a:rPr sz="1800">` → 18.0; the OOXML `sz`
+    /// attribute is hundredths of a point).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size_pt: Option<f64>,
+    /// Run color exactly as the reader parses it: an sRGB value (`RRGGBB` or
+    /// `AARRGGBB`) for `<a:srgbClr val="...">`, or `scheme:<name>` (e.g.
+    /// `scheme:accent1`) for `<a:schemeClr val="...">`. The inspect surface
+    /// resolves `scheme:<name>` against the theme accents when possible and
+    /// emits the honest scheme name otherwise — never a fabricated hex.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// Run-level hyperlink (C3 read side, alignment-audit §10.5): the
+    /// relationship this run's `<a:rPr><a:hlinkClick r:id="..."/>` points at,
+    /// resolved against the SLIDE part's `.rels`. Mirrors the docx/xlsx
+    /// hyperlink IR shape ([`Hyperlink`]): `target` is the rel `Target`
+    /// verbatim for an External rel (the URL), and the resolved package part
+    /// URI for an internal (slide-jump) rel — the xlsx W7c / docx convention;
+    /// `tooltip` is the `hlinkClick @tooltip` (when present); `rid` is the
+    /// `hlinkClick @r:id` (when present). `None` when the run carries no
+    /// `hlinkClick` — honest absence, never fabricated. python-pptx parity:
+    /// `run.hyperlink.address` is the same target (the URL for external links;
+    /// for internal jumps python-pptx surfaces the RAW rel target, which this
+    /// reader resolves to its package part URI).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hyperlink: Option<Hyperlink>,
+}
+
+/// A paragraph within a PowerPoint text body (B2 read surface): its runs plus
+/// paragraph-level properties from `<a:pPr>`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct PptxParagraph {
+    /// The paragraph's runs, in document order.
+    #[serde(default)]
+    pub runs: Vec<PptxRun>,
+    /// Horizontal alignment mapped from `<a:pPr algn="...">`
+    /// (`l`→`left`, `ctr`→`center`, `r`→`right`, `just`→`justify`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alignment: Option<String>,
+    /// Bullet/indent level from `<a:pPr lvl="...">` (0–8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<u32>,
+    /// Line spacing as a MULTIPLE from `<a:lnSpc><a:spcPct val="...">`
+    /// (val ÷ 100000; e.g. 150000 → 1.5). Wave C5 read surface (C5).
+    /// Mutually exclusive with `line_spacing_pt` in valid markup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_spacing: Option<f64>,
+    /// Line spacing in POINTS from `<a:lnSpc><a:spcPts val="...">`
+    /// (centipoints ÷ 100). Wave C5 read surface (C5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_spacing_pt: Option<f64>,
+    /// Space before the paragraph in POINTS from
+    /// `<a:spcBef><a:spcPts val="...">` (centipoints ÷ 100). Wave C5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_before_pt: Option<f64>,
+    /// Space after the paragraph in POINTS from
+    /// `<a:spcAft><a:spcPts val="...">` (centipoints ÷ 100). Wave C5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_after_pt: Option<f64>,
+    /// Bullet character (`<a:buChar char="...">`, Wave F4 read-back —
+    /// alignment-audit §14.5): the bullet glyph verbatim as stored. `None`
+    /// when the paragraph's `<a:pPr>` carries no `buChar` — honest absence
+    /// (the bullet may be inherited from lstStyle/master, which is not
+    /// package data on this paragraph). The element-form analogue of the
+    /// C5-remainder write route's `bullet_char` operand (pptx_writer.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bullet_char: Option<String>,
+    /// Auto-numbered bullet type — the raw `<a:buAutoNum @type>` value
+    /// (e.g. `arabicPeriod`, `alphaLcPeriod`; Wave F4). `None` when absent
+    /// or when the element carries no `@type` (honest absence, never
+    /// fabricated).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bullet_autonum_type: Option<String>,
+    /// `<a:buNone/>` — an EXPLICIT "no bullet" (Wave F4). `Some(true)` only
+    /// when the paragraph carries the element: `buNone` is a distinct
+    /// bullet-group choice, NOT the absence of one — a paragraph with no
+    /// bullet element at all honestly carries `None` (its bullet may be
+    /// inherited). The element-form analogue of the C5-remainder write
+    /// route's `bullet_none` operand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bullet_none: Option<bool>,
+    /// Bullet size as a PERCENT from `<a:buSzPct @val>` (val ÷ 1000; e.g.
+    /// 90000 → 90.0; Wave F4). `None` when the paragraph carries no
+    /// `buSzPct` (`buSzTx`/`buSzPts`/`buFont` are not parsed — documented
+    /// limit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bullet_size_pct: Option<f64>,
+}
+
+/// A PowerPoint table grid (B2 read surface): column widths, style id, and
+/// per-cell text. Additive to `SlideElement`; the flat `text` field (tab/newline
+/// joined cell text) is kept unchanged for the tagged tree / census.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct PptxTable {
+    /// Column widths in points (`<a:gridCol w="...">` EMU ÷ 12700).
+    #[serde(default)]
+    pub col_widths_pt: Vec<f64>,
+    /// The table style GUID (`<a:tblPr><a:tableStyleId>` text), when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style_id: Option<String>,
+    /// `<a:tblPr firstRow="...">` (emphasize header row).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_row: Option<bool>,
+    /// `<a:tblPr bandRow="...">` (banded rows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub band_row: Option<bool>,
+    /// Per-cell text, row-major (`rows[row][col]`). Each cell holds its flat
+    /// text (the paragraph texts within the cell joined by newlines).
+    #[serde(default)]
+    pub rows: Vec<Vec<String>>,
+    /// Per-cell structured paragraphs (Wave F4, alignment-audit §14.5
+    /// table-cell hyperlinks): `cell_paragraphs[row][col]` → the cell's
+    /// `<a:p>` paragraphs WITH their runs — including run hyperlinks
+    /// (`<a:hlinkClick>` resolved against the slide part's rels, the same
+    /// parse path as shape text-body runs). PARALLEL to `rows` (the flat
+    /// cell-text projection, kept unchanged): same row-major indexing, one
+    /// entry per `<a:tc>`, in document order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cell_paragraphs: Vec<Vec<Vec<PptxParagraph>>>,
 }
 
 /// A presentation (PowerPoint-like).
@@ -1591,6 +2279,14 @@ pub struct Presentation {
     /// Chart data extracted from `ppt/charts/chartN.xml` parts.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub charts: Vec<Chart>,
+    /// Chart parts the package carries but NO slide relationship reaches
+    /// (B4 read completion). Surfaced honestly instead of silently ignored —
+    /// their `slide_index` is `None` (they belong to no slide); `validate`
+    /// reports them separately as OPC orphans. Unparseable orphan parts are
+    /// HARD refusals like slide-referenced charts (INV-2: the list never
+    /// quietly omits a chart part the reader saw).
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub orphan_charts: Vec<Chart>,
     /// Slide width in points (parsed from `<p:sldSz>` in presentation.xml).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub width_pt: Option<f64>,
@@ -1603,6 +2299,11 @@ pub struct Presentation {
     /// Accent colors extracted from theme (accent1–accent6).
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub accent_colors: Vec<String>,
+    /// Core document properties (`docProps/core.xml`), when present (B2 read
+    /// surface). `None` when the package carries no core-properties part — an
+    /// honest null, never a fabricated default.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub core_props: Option<Properties>,
 }
 
 /// A single slide in a presentation.
@@ -1613,6 +2314,15 @@ pub struct Slide {
     /// Speaker notes text (from embedded `<p:notes>` or `ppt/notesSlides/` parts).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub notes: Option<String>,
+    /// The slide's layout part URI, resolved from the slide part's `.rels`
+    /// (relationship type `slideLayout`) — the slide→layout link (B2 read
+    /// surface). `None` when the slide carries no layout relationship.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub layout_ref: Option<String>,
+    /// The slide's layout name — the layout part's root `<p:sldLayout @name>`,
+    /// when the linked layout part declares one (B2 read surface).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub layout_name: Option<String>,
 }
 
 /// A single element on a slide.
@@ -1668,6 +2378,75 @@ pub struct SlideElement {
     /// Parent element ID (for grouped shapes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<ElementId>,
+    /// Structured paragraph/run text (B2 read surface), populated for shapes
+    /// with a text body (`<p:txBody>`). Empty otherwise; the flat `text` field
+    /// above is kept unchanged for the tagged tree / census.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paragraphs: Vec<PptxParagraph>,
+    /// Placeholder index (`<p:ph idx="...">`), when this shape is a placeholder
+    /// with an explicit `idx` attribute (B2 read surface).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder_idx: Option<i32>,
+    /// Placeholder TYPE — the raw `<p:ph @type>` attribute value (e.g. `title`,
+    /// `body`, `ctrTitle`, `obj`, `dt`, `sldNum`; B2 remainder). `None` when the
+    /// shape's `<p:ph>` carries no `type` attribute: a typeless placeholder's
+    /// type is INHERITED from the layout/master chain, which is not package data
+    /// on the shape — an honest `None`, never python-pptx's implicit `OBJECT`
+    /// default (a library default, not package data — the `Chart::legend_pos`
+    /// precedent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder_type: Option<String>,
+    /// The shape's display name (`<p:cNvPr name="...">`), when present (B2 read
+    /// surface).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape_name: Option<String>,
+    /// Structured table grid (column widths / style id / per-cell text) when
+    /// this element is a table (B2 read surface). The flat `text` field is kept
+    /// alongside it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<PptxTable>,
+    /// Shape rotation in DEGREES (`<a:xfrm @rot>` ÷ 60 000 — CT_Transform2D
+    /// stores 60 000ths of a degree; the writer's `CDEG_PER_DEG` convention,
+    /// pptx_writer.rs — the A8 EMU→pt ÷12 700 precedent; Wave F4 read
+    /// surface, python-pptx `shape.rotation` parity). `None` when the shape's
+    /// `<a:xfrm>` carries no `@rot` (honest absence — never python-pptx's
+    /// implicit 0.0 default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<f64>,
+    /// Picture crop fractions (0.0–1.0) from `<a:blipFill><a:srcRect>` (Wave
+    /// F4): `crop_left` ← `@l`, `crop_top` ← `@t`, `crop_right` ← `@r`,
+    /// `crop_bottom` ← `@b`. srcRect stores DrawingML thousandths-of-percent
+    /// (÷ 100 000 → fraction — mirrors the W5 `PptxSetPictureCrop` write
+    /// representation, so a written crop reads back as the written fraction;
+    /// python-pptx `picture.crop_left` parity). `None` per side when the
+    /// picture carries no srcRect or that attribute (honest absence).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop_left: Option<f64>,
+    /// See [`SlideElement::crop_left`] (`@r`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop_right: Option<f64>,
+    /// See [`SlideElement::crop_left`] (`@t`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop_top: Option<f64>,
+    /// See [`SlideElement::crop_left`] (`@b`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop_bottom: Option<f64>,
+    /// Geometry provenance (Wave F4, alignment-audit §14.5 placeholder
+    /// inheritance): `"layout"` when this placeholder shape carries NO
+    /// explicit `<a:xfrm>` and its `x_pt`/`y_pt`/`width_pt`/`height_pt` were
+    /// resolved from the matching placeholder of the slide's LINKED LAYOUT
+    /// part; `"master"` when the layout match carried no geometry and the
+    /// values came from the matching placeholder of the LAYOUT's slide master
+    /// (the full slide→layout→master chain — package data, never fabricated).
+    /// `None` when the geometry is the shape's own explicit `<a:xfrm>`, or
+    /// when nothing in the chain carries geometry (honest `None`). Matching
+    /// uses RAW package attributes only (idx-first for slide→layout, raw type
+    /// for layout→master) — python-pptx's implicit idx-0 / OBJECT defaults
+    /// are library defaults, not package data (the `Chart::legend_pos`
+    /// precedent), so a bare `<p:ph/>` never matches and a typeless layout
+    /// placeholder never folds to the master's BODY placeholder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geometry_source: Option<String>,
 }
 
 impl SlideElement {
@@ -1698,6 +2477,21 @@ pub struct Layout {
     pub placeholders: Vec<Placeholder>,
 }
 
+/// A slide layout belonging to a slide master (B2 remainder — the multi-master
+/// read surface). Reached through the master part's `slideLayout`
+/// relationships (the same source python-pptx `master.slide_layouts` reads).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct MasterLayout {
+    /// The layout part URI (e.g. `ppt/slideLayouts/slideLayout2.xml`),
+    /// resolved against the master part's directory.
+    pub part_uri: String,
+    /// The layout's `<p:cSld @name>` — raw, `None` when the attribute is
+    /// absent (honest, never a fabricated fallback; the same source
+    /// [`Slide::layout_name`] and python-pptx `SlideLayout.name` read).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
 /// A master slide.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Master {
@@ -1705,6 +2499,16 @@ pub struct Master {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background_color: Option<String>,
+    /// The master part URI (e.g. `ppt/slideMasters/slideMaster1.xml`; B2
+    /// remainder — the multi-master read surface). `None` when the IR was
+    /// synthesized without a backing part (create path) — honest null.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_uri: Option<String>,
+    /// The layouts belonging to this master, in master-part-relationship
+    /// order (B2 remainder). Empty when the master part carries no
+    /// `slideLayout` relationship or the IR was synthesized without parts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layouts: Vec<MasterLayout>,
 }
 
 // ====================================================================
@@ -2218,6 +3022,7 @@ mod tests {
     #[test]
     fn test_paragraph_with_run() {
         let run = Run {
+            color: None,
             id: ElementId::content_anchored("run", &["run:0"], "hello"),
             text: "hello".into(),
             bold: Some(true),
@@ -2306,6 +3111,7 @@ mod tests {
                 items: vec![SectionItem::Paragraph(Paragraph {
                     id: ElementId::content_anchored("paragraph", &["para:0"], "test"),
                     runs: vec![Run {
+                        color: None,
                         id: ElementId::content_anchored("run", &["run:0"], "hello"),
                         text: "hello".into(),
                         bold: Some(true),

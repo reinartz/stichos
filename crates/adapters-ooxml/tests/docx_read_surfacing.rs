@@ -26,7 +26,7 @@ use std::path::PathBuf;
 
 use adapters_ooxml::docx::{docx_feature_nodes, DocxReader};
 use gp_core::diagnostics::Severity;
-use gp_core::ir::{Document, TaggedNode};
+use gp_core::ir::{Document, SectionItem, TaggedNode};
 use gp_core::traits::Codec;
 
 /// Resolve the corpus blobs directory (same pattern as real_corpus_apply.rs).
@@ -104,6 +104,114 @@ fn comments_surfaced_with_author() {
         5,
         "002 must surface 5 comment nodes"
     );
+}
+
+/// B3 (workplan 2026-12-30): the reader IR carries footnotes — the data
+/// behind the CLI `--detail full` `surface.docx.footnotes[]` block.  The
+/// pre-B3 reader never parsed `word/footnotes.xml` (every section shipped
+/// `footnotes: vec![]`).  Corpus-backed: footnotes-endnotes-docx-001 carries
+/// the two Word machinery entries (separator id -1, continuationSeparator
+/// id 0) plus three real footnotes (ids 2/3/4) whose bodies must surface.
+#[test]
+fn footnotes_ir_carries_id_type_text() {
+    if !corpus_blobs().is_dir() {
+        eprintln!("skip: corpus blobs are gitignored and not generated in this environment");
+        return;
+    }
+    let bytes = read_blob("footnotes-endnotes-docx-001.docx");
+    let result = DocxReader::new().read(&bytes).expect("read footnotes docx");
+    let doc: Document = serde_json::from_slice(&result.ir).expect("deserialize");
+    let footnotes: Vec<&gp_core::ir::Footnote> = doc
+        .sections
+        .iter()
+        .flat_map(|s| s.footnotes.iter())
+        .collect();
+    assert_eq!(footnotes.len(), 5, "expected 5 w:footnote entries");
+    let by_id: std::collections::BTreeMap<String, &gp_core::ir::Footnote> = footnotes
+        .iter()
+        .map(|f| (f.reference_id.clone().expect("numeric id"), *f))
+        .collect();
+    // The Word machinery entries keep their raw w:type.
+    assert_eq!(
+        by_id["-1"].note_type.as_deref(),
+        Some("separator"),
+        "separator entry must carry its raw w:type"
+    );
+    assert_eq!(
+        by_id["0"].note_type.as_deref(),
+        Some("continuationSeparator"),
+        "continuationSeparator entry must carry its raw w:type"
+    );
+    // The three real footnotes: normal (no w:type), with body text.
+    for (id, marker) in [("2", "alpha"), ("3", "beta"), ("4", "gamma")] {
+        let f = by_id[id];
+        assert!(
+            f.note_type.is_none(),
+            "footnote {id} has no w:type in the fixture"
+        );
+        let text = f
+            .content
+            .iter()
+            .filter_map(|item| match item {
+                SectionItem::Paragraph(p) => {
+                    Some(p.runs.iter().map(|r| r.text.as_str()).collect::<String>())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains(marker),
+            "footnote {id} body must mention {marker}, got {text:?}"
+        );
+    }
+}
+
+/// F1 (D2): the reader IR carries comment author AND body text — the data
+/// behind the CLI `--detail full` `surface.<fmt>.comments[]` block (the
+/// feature nodes above carry the author only). Corpus-backed: every comment
+/// of comments-annotations-docx-001 must surface a non-empty author and its
+/// body text (plus date/initials, which the fixture carries).
+#[test]
+fn comments_ir_carries_author_and_text() {
+    if !corpus_blobs().is_dir() {
+        eprintln!("skip: corpus blobs are gitignored and not generated in this environment");
+        return;
+    }
+    let bytes = read_blob("comments-annotations-docx-001.docx");
+    let result = DocxReader::new().read(&bytes).expect("read comments docx");
+    let doc: Document = serde_json::from_slice(&result.ir).expect("deserialize");
+    assert_eq!(doc.comments.len(), 3, "expected 3 IR comments");
+    for c in &doc.comments {
+        assert!(
+            c.author.starts_with("bot-"),
+            "comment {} must carry the fixture author, got {:?}",
+            c.comment_id,
+            c.author
+        );
+        assert!(
+            c.date.is_some() && c.initials.is_some(),
+            "comment {} must carry the fixture date/initials",
+            c.comment_id
+        );
+        let text: String = c
+            .content
+            .iter()
+            .filter_map(|item| match item {
+                SectionItem::Paragraph(p) => {
+                    Some(p.runs.iter().map(|r| r.text.as_str()).collect::<String>())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains(&format!("Comment {}", c.comment_id)),
+            "comment {} must carry its body text, got {:?}",
+            c.comment_id,
+            text
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

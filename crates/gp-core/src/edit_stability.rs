@@ -264,7 +264,7 @@ mod tests {
     proptest! {
         #[test]
         fn random_patch_sets_never_renumber_untouched(
-            old_text in "(hello|world|foo|bar|baz|test|doc|edit|patch|run)",
+            _old_text in "(hello|world|foo|bar|baz|test|doc|edit|patch|run)",
             new_text in "(modified|updated|changed|revised|edited|fixed|patched|reworked|adjusted|rewritten)",
         ) {
             let before = sample_ir_document();
@@ -272,10 +272,13 @@ mod tests {
             let run_id = before.root.children[0].children[0].id.clone();
             let root_id = before.root.id.clone();
 
-            // Create a ReplaceText op on the run (leaf node)
+            // Create a ReplaceText op on the run (leaf node).  G5 (D4): the
+            // sample node carries no text (alt_text None), so the op uses the
+            // documented unconditional-set form (`old: ""`) — a non-empty old
+            // against an empty current text refuses GP-E-013.
             let op = PatchOp::ReplaceText {
                 elem: run_id.clone(),
-                old: old_text.to_string(),
+                old: String::new(),
                 new: new_text.to_string(),
             };
 
@@ -300,15 +303,16 @@ mod tests {
 
         #[test]
         fn touched_nodes_keep_id_with_hash_roll(
-            old_text in "(hello|world|foo|bar|baz|test|doc|edit|patch|run)",
+            _old_text in "(hello|world|foo|bar|baz|test|doc|edit|patch|run)",
             new_text in "(modified|updated|changed|revised|edited|fixed|patched|reworked|adjusted|rewritten)",
         ) {
             let before = sample_ir_document();
             let run_id_before = before.root.children[0].children[0].id.clone();
 
+            // G5 (D4): unconditional-set form — the sample node carries no text.
             let op = PatchOp::ReplaceText {
                 elem: run_id_before.clone(),
-                old: old_text.to_string(),
+                old: String::new(),
                 new: new_text.to_string(),
             };
 
@@ -323,16 +327,17 @@ mod tests {
 
         #[test]
         fn unchanged_ids_preserved_after_patch(
-            old_text in "(hello|world|foo|bar|baz|test|doc|edit|patch|run)",
+            _old_text in "(hello|world|foo|bar|baz|test|doc|edit|patch|run)",
             new_text in "(modified|updated|changed|revised|edited|fixed|patched|reworked|adjusted|rewritten)",
         ) {
             let before = sample_ir_document();
             let para_id = before.root.children[0].id.clone();
             let root_id = before.root.id.clone();
 
+            // G5 (D4): unconditional-set form — the sample node carries no text.
             let op = PatchOp::ReplaceText {
                 elem: before.root.children[0].children[0].id.clone(),
-                old: old_text.to_string(),
+                old: String::new(),
                 new: new_text.to_string(),
             };
 
@@ -355,15 +360,16 @@ mod tests {
 
         #[test]
         fn changed_ids_captures_touched_elements(
-            old_text in "(hello|world|foo|bar|baz|test|doc|edit|patch|run)",
+            _old_text in "(hello|world|foo|bar|baz|test|doc|edit|patch|run)",
             new_text in "(modified|updated|changed|revised|edited|fixed|patched|reworked|adjusted|rewritten)",
         ) {
             let before = sample_ir_document();
             let run_id_before = before.root.children[0].children[0].id.clone();
 
+            // G5 (D4): unconditional-set form — the sample node carries no text.
             let op = PatchOp::ReplaceText {
                 elem: run_id_before.clone(),
-                old: old_text.to_string(),
+                old: String::new(),
                 new: new_text.to_string(),
             };
 
@@ -382,16 +388,17 @@ mod tests {
 
         #[test]
         fn anchor_healing_preserves_parent_id(
-            old_text in "(hello|world|foo|bar|baz|test|doc|edit|patch|run)",
+            _old_text in "(hello|world|foo|bar|baz|test|doc|edit|patch|run)",
             new_text in "(modified|updated|changed|revised|edited|fixed|patched|reworked|adjusted|rewritten)",
         ) {
             let before = sample_ir_document();
             let para_id = before.root.children[0].id.clone();
 
-            // Apply a patch that only touches the child run
+            // Apply a patch that only touches the child run.
+            // G5 (D4): unconditional-set form — the sample node carries no text.
             let op = PatchOp::ReplaceText {
                 elem: before.root.children[0].children[0].id.clone(),
-                old: old_text.to_string(),
+                old: String::new(),
                 new: new_text.to_string(),
             };
 
@@ -431,17 +438,21 @@ mod tests {
 
         #[test]
         fn multiple_ops_accumulate_changes(
-            old_text in "(hello|world|foo|bar)",
+            _old_text in "(hello|world|foo|bar)",
             new_text in "(modified|updated|changed|revised)",
             another_new in "(fixed|patched|reworked|adjusted)",
         ) {
             let before = sample_ir_document();
             let run_id = before.root.children[0].children[0].id.clone();
 
-            // Apply two ReplaceText ops on the same element
+            // Apply two ReplaceText ops on the same element.
+            // G5 (D4): op1 uses the unconditional-set form (the sample node
+            // carries no text); op2's `old` then MATCHES the text op1 just
+            // set — pinning that the validation compares against the
+            // element's CURRENT (evolving) text within one patch set.
             let op1 = PatchOp::ReplaceText {
                 elem: run_id.clone(),
-                old: old_text.to_string(),
+                old: String::new(),
                 new: new_text.to_string(),
             };
             let op2 = PatchOp::ReplaceText {
@@ -548,9 +559,12 @@ mod tests {
     fn test_apply_patch_set_single_op() {
         let before = sample_ir_document();
         let run_id = before.root.children[0].children[0].id.clone();
+        // G5 (D4): the sample node carries no text (alt_text None), so the op
+        // uses the unconditional-set form (`old: ""`) — a non-empty old would
+        // refuse GP-E-013.
         let op = PatchOp::ReplaceText {
             elem: run_id.clone(),
-            old: "hello".to_string(),
+            old: String::new(),
             new: "world".to_string(),
         };
 
@@ -570,9 +584,13 @@ mod tests {
         let before = sample_ir_document();
         let run_id = before.root.children[0].children[0].id.clone();
 
+        // G5 (D4): op1 uses the unconditional-set form (the sample node
+        // carries no text); op2's `old: "world"` then MATCHES the text op1
+        // just set — the validation compares against the element's current
+        // (evolving) text within one patch set.
         let op1 = PatchOp::ReplaceText {
             elem: run_id.clone(),
-            old: "hello".to_string(),
+            old: String::new(),
             new: "world".to_string(),
         };
         let op2 = PatchOp::ReplaceText {

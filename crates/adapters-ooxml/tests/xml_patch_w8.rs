@@ -11,7 +11,8 @@
 //! * every refusal code at the executor layer (OOX-E-075…079);
 //! * the layering: a policy that passes the base heuristic but fails the
 //!   real-part gate still refuses (OOX-E-079 wins inside the pre-pass);
-//! * revisions warning (OOX-W-400), dry-run (no bytes), mixed batches
+//! * revisions warning (OOX-W-400), dry-run (Wave E4: truthful in-memory
+//!   preview — real counts, no writes at this layer), mixed batches
 //!   (XmlPatch + writer op), multi-part batches, untouched-part byte equality.
 
 use std::collections::BTreeMap;
@@ -603,8 +604,14 @@ fn revisions_mode_warns_e0400() {
     );
 }
 
+/// Wave E4 (defect H4) semantic flip of the old `dry_run_emits_no_bytes`:
+/// the dry-run preview now runs the REAL in-memory pipeline, so the result
+/// carries the computed output bytes and the TRUTHFUL part counts — nothing
+/// is WRITTEN (the executor only computes; the write/journal gating lives in
+/// the caller, apply_tool, behind `!dry_run` — covered at the CLI layer by
+/// preview_truth_e4.rs).
 #[test]
-fn dry_run_emits_no_bytes() {
+fn dry_run_preview_is_truthful_in_memory() {
     let input = sample_docx("anchor");
     let config = ExecutorConfig {
         dry_run: true,
@@ -621,10 +628,20 @@ fn dry_run_emits_no_bytes() {
         "dry-run must not refuse: {:?}",
         res.diagnostics
     );
-    assert!(res.output.is_empty(), "dry-run must emit no bytes");
     assert!(
-        res.diagnostics.iter().any(|d| d.code == "GP-I-001"),
-        "dry-run must report the GP-I-001 info: {:?}",
+        !res.output.is_empty(),
+        "the preview computes the output in memory (no writes at this layer)"
+    );
+    assert_eq!(
+        res.changed_parts,
+        vec!["word/document.xml".to_string()],
+        "the preview must report the REAL changed part"
+    );
+    assert!(
+        res.diagnostics
+            .iter()
+            .any(|d| d.code == "GP-I-001" && d.message == "Dry-run: 1 ops would modify 1 parts"),
+        "dry-run must report the TRUTHFUL GP-I-001 counts: {:?}",
         res.diagnostics
     );
 }

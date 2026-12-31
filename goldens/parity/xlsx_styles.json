@@ -21,17 +21,17 @@
       "path": "/document/spreadsheet"
     },
     {
-      "id": "id-3a56c4f6b0c7",
+      "id": "id-34f3edf7286f",
       "kind": "sheet:Styles",
       "path": "/document/spreadsheet/sheet:Styles"
     },
     {
-      "id": "id-8e58f0248d94",
+      "id": "id-d3588a09d028",
       "kind": "row:0",
       "path": "/document/spreadsheet/sheet:Styles/row:0"
     },
     {
-      "id": "id-6f1c5c4acc20",
+      "id": "id-83edbfddcfc9",
       "kind": "cell:0,0",
       "path": "/document/spreadsheet/sheet:Styles/row:0/cell:0,0"
     }

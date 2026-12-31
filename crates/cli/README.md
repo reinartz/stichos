@@ -15,8 +15,9 @@ Part of the [stichos](https://github.com/reinartz/stichos) document-fidelity too
 - Inspects documents for structure, element IDs, coordinates, and a fidelity budget
   (`inspect`, `region`).
 - Renders documents to page images and runs layout QA (`render`, `annotate`).
-- Applies surgical edits as tracked revisions, or directly with `--direct`, and keeps a revertible
-  edit history (`apply`, `edit`, `revert`, `journal`).
+- Applies surgical edits as committed changes — tracked-revision markup (`w:ins`/`w:del`) is
+  produced only by the explicit track_insert/track_delete ops and managed via `revisions` — and
+  keeps a revertible edit history (`apply`, `edit`, `revert`, `journal`).
 - Creates new documents from markdown/HTML/Typst (`create`), compares versions (`diff`), and checks
   OPC package integrity (`validate`).
 - Serves the stichos tool surface to agents over MCP (`serve`) and covers review, signing, and

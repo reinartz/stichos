@@ -246,7 +246,8 @@ fn test_c10_response_envelope_with_taint() {
 
 #[test]
 fn test_c10_executor_refuses_without_policy() {
-    // No policy → default denies destructive ops (DeletePart, MacroPartWrite, ExternalRelAdd)
+    // No policy → default denies DeletePart + ExternalRelAdd (the permissive
+    // built-in policy allows everything else, MacroPartWrite included).
     let config = ExecutorConfig {
         revisions: false,
         author: None,
@@ -257,15 +258,35 @@ fn test_c10_executor_refuses_without_policy() {
     let executor = SurgicalPatchExecutor::new(config);
     let source = b"PK\x03\x04[Content_Types].xml word/document.xml";
 
-    // Delete op → mapped to DeletePart → denied by default deny list
+    // G8 (OD7): `delete` is element-scoped → MacroPartWrite → the default
+    // policy no longer refuses it (the D1 blanket refusal is retired; the
+    // writer-level DeleteNode route is fixed in adapters-ooxml span_mut).
     let ops = vec![PatchOp::Delete {
         elem: ElementId::content_anchored("run", &["t:0"], "hello"),
     }];
-    let result = executor.execute(source, FormatType::Docx, &ops);
+    let policy_result = executor.check_policy(source, &FormatType::Docx, &ops);
+    assert!(
+        policy_result.denied.is_empty(),
+        "element-scoped delete must pass the default policy: {:?}",
+        policy_result.denied
+    );
+    assert!(!policy_result.allowed.is_empty());
 
-    // DeletePart is denied → all parts denied → refusal
+    // TrackDelete keeps the DeletePart classification → denied by the
+    // default deny list → all parts denied → refusal (DeletePart stays
+    // denied for the wires that still map to it).
+    let ops = vec![PatchOp::TrackDelete {
+        elem: ElementId::content_anchored("run", &["t:0"], "hello"),
+        author: "a".into(),
+        timestamp: "2026-12-29T00:00:00Z".into(),
+    }];
+    let result = executor.execute(source, FormatType::Docx, &ops);
     assert!(!result.accepted);
     assert!(!result.policy_violations.is_empty());
+    assert!(result
+        .policy_violations
+        .iter()
+        .any(|d| d.reason.contains("DeletePart")));
 }
 
 #[test]
@@ -411,9 +432,21 @@ fn test_c10_executor_denied_actions_always_block() {
     let executor = SurgicalPatchExecutor::new(config);
     let source = b"PK\x03\x04word/document.xml";
 
-    // Delete op → DeletePart → always denied
+    // Delete op → MacroPartWrite since G8 (element-scoped, OD7) → denied by
+    // THIS policy's MacroPartWrite entry (the default policy would allow it).
+    // TrackDelete stays DeletePart → denied here too.
     let ops = vec![PatchOp::Delete {
         elem: ElementId::content_anchored("run", &["t:0"], "hello"),
+    }];
+    let result = executor.execute(source, FormatType::Docx, &ops);
+
+    assert!(!result.accepted);
+    assert!(!result.policy_violations.is_empty());
+
+    let ops = vec![PatchOp::TrackDelete {
+        elem: ElementId::content_anchored("run", &["t:0"], "hello"),
+        author: "a".into(),
+        timestamp: "2026-12-29T00:00:00Z".into(),
     }];
     let result = executor.execute(source, FormatType::Docx, &ops);
 

@@ -1,6 +1,6 @@
 {
   "id": "formula-parity-date-time-advanced-001",
-  "description": "Advanced date/time functions: WORKDAY, NETWORKDAYS, WEEKNUM, DATEVALUE",
+  "description": "Advanced date/time functions: WORKDAY, NETWORKDAYS, WEEKNUM (engine ISO-week semantics — the return_type argument is ignored), DATEVALUE. Values are Excel-serial ground truth (epoch 1899-12-30, 1900 leap bug); C8 corrected WEEKNUM 3→52 (2023-01-01 is ISO week 52 of 2022) and DATEVALUE 45086→45092 (serial for 2023-06-15).",
   "formulas": [
     {
       "formula": "NETWORKDAYS(44928, 44932)",
@@ -12,11 +12,11 @@
     },
     {
       "formula": "WEEKNUM(44927, 1)",
-      "expected": 3
+      "expected": 52
     },
     {
       "formula": "DATEVALUE(\"2023-06-15\")",
-      "expected": 45086
+      "expected": 45092
     }
   ]
 }

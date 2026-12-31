@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "id": "shared-strings-xlsx-002",
+  "title": "Shared strings xlsx 002",
+  "source": "generated",
+  "generator": {
+    "name": "harness/generator",
+    "version": "0.1.0"
+  },
+  "format": "xlsx",
+  "categories": [
+    "shared-strings"
+  ],
+  "features": {
+    "w:tbl": 0,
+    "w:drawing": 0,
+    "w:fldSimple": 0,
+    "w:commentReference": 0,
+    "w:comment": 0,
+    "w:instrText": 0
+  },
+  "reference_text": "corpus/reference/shared-strings-xlsx-002.txt",
+  "expected": {
+    "page_count_min": null,
+    "page_count_max": null
+  },
+  "render": {
+    "dpis": [
+      150
+    ],
+    "engines": [
+      "soffice-26.2.5"
+    ]
+  },
+  "notes": "D2 rich shared-string table: five of the six unique <si> entries are RICH (CT_Rst <r> runs) — bold / strike / color(rgb) / sz(val) runs exercise exactly what the B3 reader extracts per run, plus one italic run the reader parses but DROPS (known limit, pinned by the d2 pyoracle). si[3] carries an ampersand inside a run (escaping), si[4] is a plain xml:space=\"preserve\" entry, and si[5]'s second run keeps leading/trailing whitespace via xml:space on the run's <t>. count=7 references, uniqueCount=6 — A4 reuses si[1]; B4 is numeric. openpyxl never writes rich SST runs, but its rich_text=True reader reads this table back as CellRichText and is the read-side ground truth. reference_text lists the eight resolved cell values in reading order (runs concatenated per cell).",
+  "sha256": "f97192fc5d600e7ae9fe597c1561602f0350289d9070992e0b31766221ff3917"
+}

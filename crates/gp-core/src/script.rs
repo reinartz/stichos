@@ -24,8 +24,10 @@
 //! a `script-…` journal id is pushed on success, exactly like commit).  The
 //! `path` argument is a CONSISTENCY CHECK, not a selector — it must name the
 //! attached document (trimmed string equality); a mismatch refuses with
-//! `RHI-E-007`, invalid ops JSON refuses with the parser's message, and a
-//! refused batch surfaces as `RHI-E-008` (formatted like the commit path).
+//! `RHI-E-007`, invalid ops JSON refuses with the parser's message, unknown
+//! payload keys refuse with `GP-E-012` diagnostics (Wave E1 / defect H1 —
+//! the whole batch, atomically), and a refused batch surfaces as
+//! `RHI-E-008` (formatted like the commit path).
 //!
 //! WITHOUT an applier, `apply_patch` remains the legacy store-scoped stub:
 //! it journals a content-hash entry WITHOUT executing anything (v1 limitation
@@ -98,6 +100,7 @@ use crate::patch::{PatchOp, XmlPatchAction};
 use crate::store::ContentStore;
 use rhai::{Array, Dynamic, Engine, EvalAltResult, Map, Scope};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 // ---------------------------------------------------------------------------
@@ -139,7 +142,15 @@ pub struct ScriptResult {
     pub success: bool,
     /// Standard output captured from the script (Rhai `print()` output).
     pub output: String,
-    /// Number of evaluation steps consumed.
+    /// Number of patch operations the script ACTUALLY submitted — the
+    /// doc-API queue (`doc.add_paragraph`/`doc.append`/`doc.add_slide`/
+    /// `doc.xml_patch`, counted at queue time; refused calls never queue and
+    /// are not counted; `doc.commit()` does not re-count them) plus the ops
+    /// passed to the `apply_patch` host function (with a document attached:
+    /// counted after strict parse succeeds; without one: best-effort lenient
+    /// parse — 0 when unparseable).  Wave E4 (defect H5b): this is NOT the
+    /// Rhai step cap ([`ScriptConfig::max_operations`]) — the pre-E4 echo
+    /// reported the cap ("operations_used: 1000000" for a 2-op script).
     pub operations_used: u64,
     /// Journal entry IDs for any patches applied during execution.
     pub journal_ids: Vec<String>,
@@ -213,6 +224,13 @@ struct SandboxShared {
     /// real instead of journaling the legacy stub entry; `None` (no document
     /// attached) keeps the legacy stub behavior byte-identical.
     doc_ctx: Option<DocContext>,
+    /// Wave E4 (defect H5b): cumulative count of ops the script ACTUALLY
+    /// submitted — SHARED with the attached [`ScriptDoc`]'s queue counter
+    /// (same [`Arc`], the journal-sharing pattern) so `ScriptResult::
+    /// operations_used` reflects doc-API queues + `apply_patch` host calls
+    /// instead of the Rhai step cap.  `host_apply_patch` increments it; the
+    /// doc-API side increments at queue time (see `ScriptDoc::enqueue`).
+    ops_used: Arc<AtomicU64>,
 }
 
 /// The document context that makes `apply_patch` honest (W8 follow-up):
@@ -231,12 +249,14 @@ impl SandboxShared {
         max_blobs: usize,
         journal: Arc<Mutex<Vec<String>>>,
         doc_ctx: Option<DocContext>,
+        ops_used: Arc<AtomicU64>,
     ) -> Self {
         Self {
             store: Mutex::new(StoreState::new(max_blobs)),
             journal_entries: journal,
             ir_data: Mutex::new(None),
             doc_ctx,
+            ops_used,
         }
     }
 }
@@ -325,6 +345,17 @@ fn host_apply_patch(
         return host_apply_patch_with_doc(shared, ctx, path, ops_json);
     }
     // Legacy stub (UNCHANGED — no applier to execute against):
+    // Wave E4 (defect H5b): count the ops the script SUBMITTED via a
+    // best-effort LENIENT parse (`Vec<serde_json::Value>` — the stub itself
+    // never parses ops, it only journals a content hash; a strict parse here
+    // would change the stub's refusal behavior, which is pinned by
+    // `test_apply_patch_records_journal`).  Unparseable input counts 0 —
+    // documented best-effort: without an applier there is no real parse
+    // stage to count against.
+    let submitted = serde_json::from_str::<Vec<serde_json::Value>>(ops_json)
+        .map(|v| v.len() as u64)
+        .unwrap_or(0);
+    shared.ops_used.fetch_add(submitted, Ordering::Relaxed);
     let hash = ContentStore::key(ops_json.as_bytes());
     let entry_id = format!("script-{}", &hash[..16.min(hash.len())]);
     let mut entries = shared
@@ -355,8 +386,34 @@ fn host_apply_patch_with_doc(
         }
     }
     // (b) Parse the ops — an honest failure carrying the parser's message.
-    let ops: Vec<PatchOp> = serde_json::from_str(ops_json)
-        .map_err(|e| rhai_err(format!("apply_patch: invalid ops JSON: {}", e)))?;
+    // Strict payload validation (Wave E1 / defect H1): unknown top-level
+    // payload keys refuse the whole batch with GP-E-012 diagnostics naming
+    // the key AND the op, instead of serde silently ignoring them.
+    let ops: Vec<PatchOp> = match crate::patch_payload::parse_ops_strict(ops_json) {
+        Ok(ops) => ops,
+        Err(crate::patch_payload::OpsError::UnknownFields(diags)) => {
+            let detail = if diags.is_empty() {
+                "the payload validator refused the batch (no diagnostics reported)".to_string()
+            } else {
+                diags
+                    .iter()
+                    .map(|d| d.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            };
+            return Err(rhai_err(format!("[GP-E-012] apply_patch: {}", detail)));
+        }
+        Err(crate::patch_payload::OpsError::Malformed(e)) => {
+            return Err(rhai_err(format!("apply_patch: invalid ops JSON: {}", e)));
+        }
+    };
+    // Wave E4 (defect H5b): count the ops the script SUBMITTED — after the
+    // strict parse succeeds (the batch really reached the applier), so a
+    // refused batch still counts what the script queued (the refusal is the
+    // executor's verdict, not a counting miss).
+    shared
+        .ops_used
+        .fetch_add(ops.len() as u64, Ordering::Relaxed);
     // (c) Execute as ONE atomic batch through the same applier as doc.commit()
     // (the host applier stashes the output bytes in its sink for the CLI/MCP
     // to write).
@@ -444,6 +501,13 @@ struct DocShared {
     /// Journal-id list — SHARED with the script run's [`SandboxShared`] so
     /// commit ids and `apply_patch` ids interleave in true order.
     journal: Arc<Mutex<Vec<String>>>,
+    /// Wave E4 (defect H5b): cumulative count of ops queued through the doc
+    /// API — SHARED with the script run's [`SandboxShared`] (same [`Arc`]).
+    /// Incremented per op in [`ScriptDoc::enqueue`]; refused calls never
+    /// queue and are not counted; `commit()` does not increment (its ops
+    /// were counted at queue time).  Echoed as `ScriptResult::
+    /// operations_used`.
+    ops_queued: Arc<AtomicU64>,
     /// Queued structural ops awaiting `doc.commit()`.
     queue: Mutex<Vec<PatchOp>>,
     /// XLSX only: the next 1-based row `append` writes to (host-initialized
@@ -489,12 +553,20 @@ impl ScriptDoc {
                 applier,
                 format: format.into(),
                 journal: Arc::new(Mutex::new(Vec::new())),
+                ops_queued: Arc::new(AtomicU64::new(0)),
                 queue: Mutex::new(Vec::new()),
                 next_row: Mutex::new(next_row),
                 sheet_part,
                 path,
             }),
         }
+    }
+
+    /// Wave E4 (defect H5b): the cumulative doc-API queue counter, shared
+    /// with the script run's [`SandboxShared`] so `ScriptResult::
+    /// operations_used` reports the REAL submitted-op count.
+    pub fn ops_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.shared.ops_queued)
     }
 
     /// A doc handle with no applier — every doc function refuses with
@@ -766,6 +838,10 @@ impl ScriptDoc {
             .lock()
             .expect("script doc queue lock poisoned");
         q.push(op);
+        // Wave E4 (defect H5b): count the op at QUEUE time — refused calls
+        // (which return before `enqueue`) never count, and `commit()` does
+        // not re-count (its ops were counted here).
+        self.shared.ops_queued.fetch_add(1, Ordering::Relaxed);
         q.len()
     }
 
@@ -960,11 +1036,16 @@ pub fn run_script_with_doc(
     // context (applier + path) travels with it so `apply_patch` can execute
     // for real when a document is attached (W8 follow-up, INV-2); with no
     // document it stays `None` and `apply_patch` keeps the legacy stub.
+    // Wave E4 (defect H5b): the doc handle's queue counter is shared into the
+    // sandbox context (the journal-sharing pattern) so `apply_patch` host
+    // calls and doc-API queues accumulate into ONE `operations_used` count.
     let doc_handle = doc.unwrap_or_else(ScriptDoc::empty);
+    let ops_used = doc_handle.ops_counter();
     let shared = Arc::new(SandboxShared::with_journal(
         max_blobs,
         doc_handle.journal(),
         doc_handle.doc_context(),
+        Arc::clone(&ops_used),
     ));
 
     // Set IR if provided
@@ -1134,6 +1215,12 @@ pub fn run_script_with_doc(
         Err(_) => Vec::new(),
     };
 
+    // Wave E4 (defect H5b): the REAL submitted-op count (doc-API queues +
+    // `apply_patch` host calls) — NOT the Rhai step cap.  Read after eval:
+    // every counting site (ScriptDoc::enqueue, host_apply_patch) has run by
+    // then.
+    let operations_used = ops_used.load(Ordering::Relaxed);
+
     match result {
         Ok(dynamic) => {
             let output_val = dynamic.to_string();
@@ -1144,14 +1231,16 @@ pub fn run_script_with_doc(
                 } else {
                     format!("{}\n{}", output_str, output_val)
                 },
-                operations_used: config.max_operations,
+                operations_used,
                 journal_ids,
                 diagnostics: Vec::new(),
             }
         }
         Err(e) => {
             let err_msg = format!("{}", e);
-            let diag = if let Some(detail) = code_detail(&err_msg, "RHI-E-007") {
+            let diag = if let Some(detail) = code_detail(&err_msg, "GP-E-012") {
+                diagnostic_unknown_field(&detail)
+            } else if let Some(detail) = code_detail(&err_msg, "RHI-E-007") {
                 diagnostic_doc_required(&detail)
             } else if let Some(detail) = code_detail(&err_msg, "RHI-E-008") {
                 diagnostic_commit_failed(&detail)
@@ -1163,7 +1252,7 @@ pub fn run_script_with_doc(
             ScriptResult {
                 success: false,
                 output: output_str,
-                operations_used: config.max_operations,
+                operations_used,
                 journal_ids,
                 diagnostics: vec![diag],
             }
@@ -1175,7 +1264,8 @@ pub fn run_script_with_doc(
 ///
 /// The doc-API host functions prefix their refusals with the registered
 /// diagnostic code so [`run_script_with_doc`] can map them to the matching
-/// `RHI-E-007`/`RHI-E-008` diagnostics instead of the generic script error.
+/// `RHI-E-007`/`RHI-E-008`/`GP-E-012` diagnostics instead of the generic
+/// script error.
 fn code_detail(msg: &str, code: &str) -> Option<String> {
     let token = format!("[{}]", code);
     let idx = msg.find(&token)? + token.len();
@@ -1230,6 +1320,19 @@ fn diagnostic_commit_failed(detail: &str) -> Diagnostic {
             "Script transaction commit failed — the executor refused the batch: {}",
             detail
         ),
+    )
+}
+
+/// Wave E1 — an op batch carried unknown top-level payload keys (defect H1).
+/// The validator is format-neutral and lives in gp-core, so the refusal
+/// carries the registered `GP-E-012` code (not a RHI- code).  The message
+/// keeps the validator's per-key naming: `unknown field '<key>' in op
+/// '<variant>'`.
+fn diagnostic_unknown_field(detail: &str) -> Diagnostic {
+    Diagnostic::new(
+        "GP-E-012",
+        Severity::Error,
+        format!("Unknown payload field in op batch: {}", detail),
     )
 }
 
@@ -1577,6 +1680,8 @@ mod tests {
         assert!(result.success, "diagnostics: {:?}", result.diagnostics);
         assert_eq!(result.journal_ids.len(), 1);
         assert!(result.journal_ids[0].starts_with("script-"));
+        // Wave E4 (H5b): the REAL queued-op count, not the step cap.
+        assert_eq!(result.operations_used, 2);
 
         let calls = mock.calls.lock().unwrap().clone();
         assert_eq!(calls.len(), 1, "multi-op transaction = one batch");
@@ -2360,5 +2465,149 @@ mod tests {
         );
         assert!(result2.success);
         assert_eq!(result2.journal_ids.len(), 1);
+    }
+
+    // -----------------------------------------------------------------------
+    // Wave E4 (defect H5b) — `operations_used` is the REAL submitted-op count
+    // (doc-API queues + `apply_patch` host calls), NOT the Rhai step cap
+    // (`ScriptConfig::max_operations` = 1_000_000 — the pre-E4 echo reported
+    // the cap: "a successful 2-op script run reports operations_used:
+    // 1000000", reverify reports 04 #20 / 05 / 06 N9).
+    // -----------------------------------------------------------------------
+
+    /// A doc-API script queueing N ops reports `operations_used == N` — the
+    /// queue-time count, not the step cap.
+    #[test]
+    fn test_operations_used_counts_queued_doc_ops() {
+        let mock = MockApplier::new(true);
+        let doc = ScriptDoc::new(Some(Arc::new(mock.clone())), "docx", 0, None, None);
+        let config = ScriptConfig::default();
+        let script = r#"
+            doc.add_paragraph("para:0", "One");
+            doc.add_paragraph("para:0", "Two");
+            doc.add_paragraph("para:0", "Three");
+            doc.commit();
+        "#;
+        let result = run_script_with_doc(&config, script, None, 100, Some(doc));
+        assert!(result.success, "diagnostics: {:?}", result.diagnostics);
+        assert_eq!(
+            result.operations_used, 3,
+            "3 queued ops — not the {} step cap",
+            config.max_operations
+        );
+        // commit() does NOT re-count: the ops were counted at queue time.
+        assert_eq!(mock.calls.lock().unwrap().len(), 1);
+    }
+
+    /// A script whose commit is REFUSED still reports the ops it queued —
+    /// the count is the queue-time count (the refusal is the executor's
+    /// verdict on the batch, not a counting miss: the ops really were
+    /// submitted to the doc API).
+    #[test]
+    fn test_operations_used_counts_ops_on_refused_commit() {
+        let mock = MockApplier::new(false);
+        let doc = ScriptDoc::new(Some(Arc::new(mock.clone())), "docx", 0, None, None);
+        let config = ScriptConfig::default();
+        let script = r#"
+            doc.add_paragraph("para:0", "One");
+            doc.add_paragraph("para:0", "Two");
+            doc.commit();
+        "#;
+        let result = run_script_with_doc(&config, script, None, 100, Some(doc));
+        assert!(!result.success, "the refused commit must surface");
+        assert_eq!(result.diagnostics[0].code, "RHI-E-008");
+        assert_eq!(
+            result.operations_used, 2,
+            "ops queued BEFORE the refusal still count"
+        );
+    }
+
+    /// Refused doc-API calls never queue and never count: a format-mismatch
+    /// call refuses (RHI-E-007) BEFORE `enqueue`, so nothing is counted.
+    #[test]
+    fn test_operations_used_refused_doc_call_not_counted() {
+        let mock = MockApplier::new(true);
+        // An xlsx doc: add_paragraph requires docx → RHI-E-007 at the gate.
+        let doc = ScriptDoc::new(
+            Some(Arc::new(mock.clone())),
+            "xlsx",
+            1,
+            Some("xl/worksheets/sheet1.xml".to_string()),
+            None,
+        );
+        let config = ScriptConfig::default();
+        let script = r#"doc.add_paragraph("para:0", "x")"#;
+        let result = run_script_with_doc(&config, script, None, 100, Some(doc));
+        assert!(!result.success);
+        assert_eq!(result.diagnostics[0].code, "RHI-E-007");
+        assert_eq!(result.operations_used, 0, "a refused call never queued");
+        // An empty-anchor refusal (pre-enqueue validation) is likewise not
+        // counted — it refuses before the queue helper runs.
+        let doc2 = ScriptDoc::new(Some(Arc::new(mock.clone())), "docx", 0, None, None);
+        let result2 = run_script_with_doc(
+            &config,
+            r#"doc.add_paragraph("", "x")"#,
+            None,
+            100,
+            Some(doc2),
+        );
+        assert!(!result2.success);
+        assert_eq!(result2.operations_used, 0);
+    }
+
+    /// A non-doc script calling `apply_patch` with M ops reports M — the
+    /// legacy stub's best-effort LENIENT parse (`Vec<serde_json::Value>`;
+    /// the stub itself never parses ops, so a strict parse would change its
+    /// pinned behavior).
+    #[test]
+    fn test_operations_used_apply_patch_lenient_count() {
+        let config = ScriptConfig::default();
+        let script = r#"
+            apply_patch("doc.docx", "[{\"op\":\"replace\"},{\"op\":\"insert\"}]");
+            "done";
+        "#;
+        let result = run_script(&config, script, None, 100);
+        assert!(result.success, "diagnostics: {:?}", result.diagnostics);
+        assert_eq!(result.operations_used, 2, "2 ops in the apply_patch batch");
+    }
+
+    /// The legacy stub's count is best-effort: unparseable ops JSON counts 0
+    /// (documented — without an applier there is no real parse stage to
+    /// count against; the stub still journals its content-hash entry).
+    #[test]
+    fn test_operations_used_apply_patch_unparseable_counts_zero() {
+        let config = ScriptConfig::default();
+        let result = run_script(
+            &config,
+            r#"apply_patch("any/path.bin", "not json")"#,
+            None,
+            100,
+        );
+        assert!(result.success);
+        assert_eq!(result.operations_used, 0, "best-effort: unparseable → 0");
+    }
+
+    /// With a document attached, `apply_patch` counts after the strict parse
+    /// succeeds — a refused BATCH still counts what the script submitted
+    /// (the executor's refusal is the verdict, not a counting miss).
+    #[test]
+    fn test_operations_used_apply_patch_with_doc_counts_submitted() {
+        let mock = MockApplier::new(false);
+        let doc = ScriptDoc::new(
+            Some(Arc::new(mock.clone())),
+            "docx",
+            0,
+            None,
+            Some("attached.docx".to_string()),
+        );
+        let config = ScriptConfig::default();
+        let script = r#"apply_patch("attached.docx", "[{\"op\":\"xml_patch\",\"part\":\"word/document.xml\",\"xpath\":\"//w:body\",\"action\":\"remove\"}]")"#;
+        let result = run_script_with_doc(&config, script, None, 100, Some(doc));
+        assert!(!result.success);
+        assert_eq!(result.diagnostics[0].code, "RHI-E-008");
+        assert_eq!(
+            result.operations_used, 1,
+            "the submitted op counts even though the batch was refused"
+        );
     }
 }

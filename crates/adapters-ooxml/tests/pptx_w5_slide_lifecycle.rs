@@ -20,6 +20,7 @@ use adapters_ooxml::opc::parse_opc;
 use adapters_ooxml::opc_validate::validate_package_bytes;
 use adapters_ooxml::pptx_writer::PptxPatchWriter;
 use gp_core::diagnostics::{Diagnostic, Severity};
+use gp_core::ir::Presentation;
 use gp_core::patch::PatchOp;
 
 // ---------------------------------------------------------------------------
@@ -913,7 +914,26 @@ fn delete_last_slide_refused() {
         "delete only slide",
     );
     // Also refused when it is the last remaining entry of a larger deck.
+    // A2: the second delete addresses the POST-delete deck (the ordinal map
+    // re-derives after the first delete), so "0" is the remaining slide2 —
+    // the deck's last slide → OOX-E-058.
     let deck2 = deck_2slide();
+    apply_err(
+        &deck2,
+        vec![
+            PatchOp::PptxDeleteSlide {
+                slide_id: "0".into(),
+            },
+            PatchOp::PptxDeleteSlide {
+                slide_id: "0".into(),
+            },
+        ],
+        "OOX-E-058",
+        "delete all slides",
+    );
+    // A2 ghost doctrine: a same-batch delete of an ALREADY-deleted slide (the
+    // out-of-range ordinal fell back to the deleted part) refuses OOX-E-104
+    // instead of re-cascading a ghost.
     apply_err(
         &deck2,
         vec![
@@ -924,8 +944,8 @@ fn delete_last_slide_refused() {
                 slide_id: "1".into(),
             },
         ],
-        "OOX-E-058",
-        "delete all slides",
+        "OOX-E-104",
+        "delete an already-deleted slide",
     );
 }
 
@@ -1304,13 +1324,15 @@ fn batch_delete_then_move_composes() {
                 slide_id: "0".into(),
             },
             PatchOp::PptxMoveSlide {
-                slide_id: "2".into(),
+                slide_id: "1".into(),
                 position: 0,
             },
         ],
         "batch delete+move",
     );
-    // Delete removed slide1 (256); move "2" = slide3 (258) → front.
+    // Delete removed slide1 (256); the ordinal map re-derives after the
+    // mutation (A2 sequential semantics), so move "1" = post-delete ordinal 1
+    // = old slide3 (258) → front.
     let pres = part_text(&out, "ppt/presentation.xml");
     let lst = sld_id_lst(&pres);
     assert_eq!(sld_count(&pres), 2);
@@ -1468,4 +1490,345 @@ fn corpus_image_deck_add_then_delete_cascades_media() {
     );
     let pres = part_text(&out, "ppt/presentation.xml");
     assert_eq!(sld_count(&pres), 1, "the added slide remains");
+}
+
+// ---------------------------------------------------------------------------
+// A2 (2026-12-30, carried G12 / audit 06 N5): same-batch sequential slide
+// targeting. Within ONE batch, a slide-structurally-relevant op
+// (duplicate/delete/move/add) shifts the ordinal→part mapping used by LATER
+// ops (sequential semantics — what a python-pptx-style batch user expects);
+// the residual snapshot-resolution path (an out-of-range ordinal falling
+// back to the slideN part-name convention against the batch-start part map)
+// emits a Warning; and a target that resolves to a slide an earlier op in
+// the batch deleted refuses (never a silently discarded ghost edit).
+// ---------------------------------------------------------------------------
+
+/// Four-slide deck (sldIds 256..259) for same-batch ordinal targeting.
+fn deck_4slide() -> Vec<u8> {
+    let mut m: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    m.insert("[Content_Types].xml".into(), ct_xml("", false));
+    m.insert("_rels/.rels".into(), root_rels_xml());
+    // Slide rels rId1..rId4, master rel rId5.
+    let mut pres_rels = String::new();
+    pres_rels.push_str(&format!(r#"{}<Relationships xmlns="{}">"#, PROLOG, NS_RELS));
+    for (rid, target) in [
+        ("rId1", "slide1.xml"),
+        ("rId2", "slide2.xml"),
+        ("rId3", "slide3.xml"),
+        ("rId4", "slide4.xml"),
+    ] {
+        pres_rels.push_str(&format!(
+            r#"<Relationship Id="{}" Type="{}/slide" Target="slides/{}"/>"#,
+            rid, NS_R, target
+        ));
+    }
+    pres_rels.push_str(&format!(
+        r#"<Relationship Id="rId5" Type="{}/slideMaster" Target="slideMasters/slideMaster1.xml"/></Relationships>"#,
+        NS_R
+    ));
+    m.insert(
+        "ppt/_rels/presentation.xml.rels".into(),
+        pres_rels.into_bytes(),
+    );
+    m.insert(
+        "ppt/presentation.xml".into(),
+        format!(
+            r#"{}<p:presentation xmlns:p="{}" xmlns:r="{}"><p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId5"/></p:sldMasterIdLst><p:sldIdLst><p:sldId id="256" r:id="rId1"/><p:sldId id="257" r:id="rId2"/><p:sldId id="258" r:id="rId3"/><p:sldId id="259" r:id="rId4"/></p:sldIdLst><p:sldSz cx="9144000" cy="6858000"/></p:presentation>"#,
+            PROLOG, NS_P, NS_R
+        )
+        .into_bytes(),
+    );
+    m.insert("ppt/slides/slide1.xml".into(), slide_xml("Slide One"));
+    m.insert("ppt/slides/slide2.xml".into(), slide_xml("Slide Two"));
+    m.insert("ppt/slides/slide3.xml".into(), slide_xml("Slide Three"));
+    m.insert("ppt/slides/slide4.xml".into(), slide_xml("Slide Four"));
+    for n in ["slide1", "slide2", "slide3", "slide4"] {
+        m.insert(
+            format!("ppt/slides/_rels/{}.xml.rels", n),
+            slide_rels_xml(&[("rId1", "slideLayout", "../slideLayouts/slideLayout1.xml")]),
+        );
+    }
+    m.insert("ppt/slideLayouts/slideLayout1.xml".into(), layout_xml());
+    m.insert(
+        "ppt/slideLayouts/_rels/slideLayout1.xml.rels".into(),
+        layout_rels_xml(),
+    );
+    m.insert("ppt/slideMasters/slideMaster1.xml".into(), master_xml());
+    m.insert(
+        "ppt/slideMasters/_rels/slideMaster1.xml.rels".into(),
+        master_rels_xml(),
+    );
+    build_zip(&m)
+}
+
+/// The N5 repro (audit 06 E17b shape): ONE batch [duplicate_slide 0,
+/// move_slide 4 → 0] on a 4-slide deck. Sequential semantics: by the time
+/// the move runs, the deck has 5 slides and ordinal 4 IS the duplicate —
+/// not the slide4.xml part-name fallback (the pre-A2 behaviour moved the
+/// wrong slide silently).
+#[test]
+fn duplicate_then_move_sequential_ordinal_moves_the_duplicate() {
+    let deck = deck_4slide();
+    let out = apply_ok(
+        &deck,
+        vec![
+            PatchOp::PptxDuplicateSlide {
+                slide_id: "0".into(),
+            },
+            PatchOp::PptxMoveSlide {
+                slide_id: "4".into(),
+                position: 0,
+            },
+        ],
+        "batch duplicate+move 4",
+    );
+    let pres = part_text(&out, "ppt/presentation.xml");
+    assert_eq!(sld_count(&pres), 5);
+    let lst = sld_id_lst(&pres);
+    let i256 = lst.find(r#"id="256""#).expect("256");
+    let i257 = lst.find(r#"id="257""#).expect("257");
+    let i258 = lst.find(r#"id="258""#).expect("258");
+    let i259 = lst.find(r#"id="259""#).expect("259");
+    let i260 = lst.find(r#"id="260""#).expect("260 (the duplicate)");
+    assert!(
+        i260 < i256 && i256 < i257 && i257 < i258 && i258 < i259,
+        "the duplicate moved to the front, originals keep order: {}",
+        lst
+    );
+    // The moved part is the COPY of slide 0 (byte copy), not old slide4.
+    assert_eq!(
+        part_bytes(&deck, "ppt/slides/slide1.xml"),
+        part_bytes(&out, "ppt/slides/slide5.xml"),
+        "the duplicate (slide5) was the move target"
+    );
+}
+
+/// Same-batch delete then an ordinal-addressed edit: ordinal 0 must address
+/// the POST-delete deck's first slide (old slide2), not the deleted ghost.
+#[test]
+fn delete_then_ordinal_edit_addresses_the_post_delete_deck() {
+    let deck = deck_4slide();
+    let out = apply_ok(
+        &deck,
+        vec![
+            PatchOp::PptxDeleteSlide {
+                slide_id: "0".into(),
+            },
+            PatchOp::SetSlideText {
+                slide_id: "0".into(),
+                shape_id: "2".into(),
+                text: "NEW".into(),
+            },
+        ],
+        "batch delete+edit ordinal 0",
+    );
+    assert!(part_bytes(&out, "ppt/slides/slide1.xml").is_none());
+    let s2 = part_text(&out, "ppt/slides/slide2.xml");
+    assert!(s2.contains(">NEW<"), "the edit landed on the new slide 0");
+    assert!(!s2.contains("Slide Two"), "old text replaced");
+}
+
+/// Same-batch add then a package-level op addressing the NEW slide by
+/// ordinal: the recomputed map resolves ordinal 2 to the batch-created part,
+/// so the delete dequeues it (part + CT + rels never reach the output) and
+/// the move rewires it via the batch-queued presentation rel.
+#[test]
+fn add_then_delete_or_move_the_new_slide_by_ordinal() {
+    let deck = deck_2slide();
+    // delete "2" = the batch-created slide3 → dequeued, deck back to [257].
+    let out = apply_ok(
+        &deck,
+        vec![
+            PatchOp::PptxAddSlide {
+                layout_ref: "0".into(),
+                position: None,
+            },
+            PatchOp::PptxDeleteSlide {
+                slide_id: "2".into(),
+            },
+        ],
+        "batch add+delete the new slide",
+    );
+    assert!(part_bytes(&out, "ppt/slides/slide3.xml").is_none());
+    let pres = part_text(&out, "ppt/presentation.xml");
+    assert_eq!(sld_count(&pres), 2, "back to the original two slides");
+    let lst = sld_id_lst(&pres);
+    assert!(
+        lst.contains(r#"id="256""#) && lst.contains(r#"id="257""#) && !lst.contains(r#"id="258""#),
+        "the batch-created slide's wiring is gone: {}",
+        lst
+    );
+    let ct = part_text(&out, "[Content_Types].xml");
+    assert!(!ct.contains("/ppt/slides/slide3.xml"), "CT add dequeued");
+
+    // move "2" → 0 rewires the batch-created slide via its queued rel.
+    let out2 = apply_ok(
+        &deck,
+        vec![
+            PatchOp::PptxAddSlide {
+                layout_ref: "0".into(),
+                position: None,
+            },
+            PatchOp::PptxMoveSlide {
+                slide_id: "2".into(),
+                position: 0,
+            },
+        ],
+        "batch add+move the new slide",
+    );
+    let pres2 = part_text(&out2, "ppt/presentation.xml");
+    assert_eq!(sld_count(&pres2), 3);
+    let lst2 = sld_id_lst(&pres2);
+    let i258 = lst2.find(r#"id="258""#).expect("258 (the new slide)");
+    let i256 = lst2.find(r#"id="256""#).expect("256");
+    assert!(i258 < i256, "the new slide moved to front: {}", lst2);
+    assert!(
+        part_bytes(&out2, "ppt/slides/slide3.xml").is_some(),
+        "the moved new slide part exists"
+    );
+}
+
+/// Same-batch duplicate then an ordinal-addressed part-level edit: the
+/// recomputed map resolves ordinal 4 to the duplicate (slide5) — a part the
+/// batch created, whose bytes are queued for commit. Part-level ops cannot
+/// address it in-batch (the documented chain-batch limit), so the batch
+/// refuses OOX-E-105 instead of the pre-A2 silent wrong-slide edit (which
+/// landed on the slide4.xml part-name fallback).
+#[test]
+fn duplicate_then_editing_the_copy_refused_chain_batches() {
+    let deck = deck_4slide();
+    apply_err(
+        &deck,
+        vec![
+            PatchOp::PptxDuplicateSlide {
+                slide_id: "0".into(),
+            },
+            PatchOp::SetSlideText {
+                slide_id: "4".into(),
+                shape_id: "2".into(),
+                text: "COPY".into(),
+            },
+        ],
+        "OOX-E-105",
+        "batch duplicate+edit the copy",
+    );
+}
+
+/// Same-batch delete then a move by ordinal: post-delete ordinal 1 is old
+/// slide3 — not old slide2 (the pre-A2 stale-map resolution, which made the
+/// move an identity no-op on the wrong slide).
+#[test]
+fn delete_then_move_sequential_ordinal_moves_the_right_slide() {
+    let deck = deck_4slide();
+    let out = apply_ok(
+        &deck,
+        vec![
+            PatchOp::PptxDeleteSlide {
+                slide_id: "0".into(),
+            },
+            PatchOp::PptxMoveSlide {
+                slide_id: "1".into(),
+                position: 0,
+            },
+        ],
+        "batch delete+move ordinal 1",
+    );
+    let pres = part_text(&out, "ppt/presentation.xml");
+    assert_eq!(sld_count(&pres), 3);
+    let lst = sld_id_lst(&pres);
+    assert!(!lst.contains(r#"id="256""#), "256 deleted");
+    let i257 = lst.find(r#"id="257""#).expect("257");
+    let i258 = lst.find(r#"id="258""#).expect("258");
+    let i259 = lst.find(r#"id="259""#).expect("259");
+    assert!(
+        i258 < i257 && i257 < i259,
+        "258 (post-delete ordinal 1) moved to front: {}",
+        lst
+    );
+}
+
+/// Residual snapshot-resolution warning (A2 requirement): an ordinal that
+/// falls out of the CURRENT deck's range and resolves via the slideN
+/// part-name convention against the batch-start part map — after an earlier
+/// op in the batch already restructured the slide list — emits OOX-W-401.
+#[test]
+fn delete_then_out_of_range_ordinal_fallback_warns() {
+    let deck = deck_4slide();
+    let pkg = parse_opc(&deck).expect("fixture must parse");
+    let result = PptxPatchWriter::new(
+        &pkg,
+        vec![
+            PatchOp::PptxDeleteSlide {
+                slide_id: "0".into(),
+            },
+            PatchOp::SetSlideText {
+                // Out of range of the post-delete 3-slide deck; slide3.xml
+                // exists in the batch-start part map → fallback + warning.
+                slide_id: "3".into(),
+                shape_id: "2".into(),
+                text: "FALLBACK".into(),
+            },
+        ],
+    )
+    .write()
+    .expect("the batch applies (no error severity)");
+    assert!(
+        !has_errors(&result.diagnostics),
+        "unexpected errors: {:?}",
+        result.diagnostics
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Warning && d.code == "OOX-W-401"),
+        "expected the OOX-W-401 snapshot-fallback warning, got: {:?}",
+        result.diagnostics
+    );
+    // The fallback still resolves deterministically: the edit lands on
+    // slide3.xml (the part the convention names).
+    assert!(
+        part_text(&result.output, "ppt/slides/slide3.xml").contains(">FALLBACK<"),
+        "the fallback edit landed on slide3.xml"
+    );
+}
+
+/// Ghost-target refusal (A2 honesty net): a later op that resolves (via an
+/// IR id) to a slide part an earlier op in the SAME batch deleted would be
+/// silently discarded (step-5 Remove wins) — the batch refuses instead
+/// (INV-2: never a silent no-op).
+#[test]
+fn ghost_target_after_batch_delete_refused() {
+    let deck = deck_4slide();
+    let pkg = parse_opc(&deck).expect("fixture must parse");
+    let rr = adapters_ooxml::pptx::read_pptx(&pkg).unwrap();
+    let pres: Presentation = serde_json::from_slice(&rr.ir).unwrap();
+    let ghost_id = pres.slides[0].id.to_string();
+    match PptxPatchWriter::new(
+        &pkg,
+        vec![
+            PatchOp::PptxDeleteSlide {
+                slide_id: "0".into(),
+            },
+            PatchOp::SetSlideText {
+                slide_id: ghost_id,
+                shape_id: "2".into(),
+                text: "GHOST".into(),
+            },
+        ],
+    )
+    .write()
+    {
+        Ok(r) => panic!(
+            "expected the OOX-E-104 ghost-target refusal, got Ok with {:?}",
+            r.diagnostics
+        ),
+        Err(diags) => assert!(
+            diags
+                .iter()
+                .any(|d| d.severity == Severity::Error && d.code == "OOX-E-104"),
+            "expected OOX-E-104, got {:?}",
+            diags
+        ),
+    }
 }

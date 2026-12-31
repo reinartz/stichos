@@ -4,18 +4,20 @@
 //! Reads a document, applies patch operations, and returns the result with
 //! diff, provenance, and fidelity budget.
 //!
-//! By default (direct=false), docx edits land as tracked revisions with
-//! `w:ins`/`w:del` markup. Use `direct=true` to apply changes without
-//! revision tracking.
+//! Edits are COMMITTED directly — this path never wraps them in w:ins/w:del
+//! markup (A9 / audit V10). Tracked-revision markup is produced only by the
+//! explicit TrackInsert/TrackDelete patch ops and managed via the `revisions`
+//! verb. `direct` governs the executor's revision context (`ExecutorConfig`).
 
 use anyhow::anyhow;
 use base64::Engine as _;
 use gp_core::{
-    diff::diff_documents,
+    diagnostics::Diagnostic,
     executor::{ExecutorConfig, FormatType},
     file_access::read_document_bytes,
     journal::Journal,
     patch::PatchOp,
+    patch_payload::{parse_ops_strict, OpsError},
     store::ContentStore,
 };
 
@@ -24,15 +26,45 @@ use gp_core::{
 /// # Arguments
 /// * `path` — Path to the document file.
 /// * `ops_json` — JSON array string of PatchOp objects.
-/// * `dry_run` — If true, only compute preview (IR diff), no writes.
+/// * `dry_run` — If true, compute a TRUTHFUL preview and write nothing.
+///   Wave E4 (defect H4): the preview runs the SAME real in-memory pipeline
+///   a commit runs (no fs writes, no journal — both gated behind `!dry_run`
+///   here), so `changed_parts`/`byte_diffs`/GP-I-001 report the REAL counts
+///   and a would-refuse op refuses IN the preview (accepted=false + the real
+///   refusal diagnostics) instead of a vacuous accepted=true.  The pre-E4
+///   minimal-IR preview undercounted ("would modify 0 parts" for a real
+///   1-part change — INV-2 violation).
 /// * `format_hint` — Optional format hint (inferred from extension if omitted).
-/// * `direct` — If true, apply without tracked-revisions. Default false (revisions ON).
+/// * `direct` — If true, the executor runs without a revision-tracking context.
+///   Edits are committed directly either way; tracked-revision markup comes
+///   only from the TrackInsert/TrackDelete ops.
 /// * `author` — Author name for revision markup.
 ///
 /// # Returns
 /// A `serde_json::Value` containing success, diagnostics, output_path, journal_id,
 /// ir_diff, changed_parts, unchanged_parts, changed_element_ids, tainted_parts,
 /// format, and byte_diffs.
+///
+/// Wave E4 (defect H5a): a refusal (`accepted == false`) carries
+/// `byte_diffs: []` — the key stays for shape stability, but the per-part
+/// hash report of a refused batch is pure token noise.  The degenerate
+/// accepted-but-empty-output case keeps its byte_diffs.
+///
+/// # Refusal contract — unknown payload keys (Wave E1, defect H1)
+///
+/// Ops are parsed with [`parse_ops_strict`] BEFORE the document is read
+/// (fail fast).  If any op carries a top-level payload key outside its
+/// variant's allowed set (see
+/// [`gp_core::patch_payload::OP_PAYLOAD_WHITELIST`]), the WHOLE batch is
+/// refused ATOMICALLY (INV-2) and this function returns `Ok(envelope)` —
+/// NOT an `Err` — with the same key set as the normal envelope:
+/// `success:false`, `accepted:false`, `diagnostics` = one `GP-E-012`
+/// per unknown key (message `unknown field '<key>' in op '<variant>'`),
+/// `output_path`/`journal_id`/`ir_diff` null, the list fields empty,
+/// `format` best-effort (hint/extension-derived, else null), `byte_diffs`
+/// empty.  NO output file is written, NO journal entry is made, nothing is
+/// applied.  Malformed input (invalid JSON, non-array, unknown `op` tag,
+/// type mismatches) keeps the anyhow-error behavior.
 pub fn apply_patch(
     path: &str,
     ops_json: &str,
@@ -42,13 +74,27 @@ pub fn apply_patch(
     author: &str,
     output: Option<&std::path::Path>,
 ) -> Result<serde_json::Value, anyhow::Error> {
+    // Parse ops from JSON FIRST — before touching the document (fail fast).
+    // Strict payload validation (Wave E1 / defect H1): unknown top-level
+    // payload keys refuse the whole batch atomically with GP-E-012
+    // diagnostics instead of serde silently ignoring them.
+    let ops = match parse_ops_strict(ops_json) {
+        Ok(ops) => ops,
+        Err(OpsError::Malformed(e)) => {
+            return Err(anyhow!("invalid patch operations JSON: {}", e));
+        }
+        Err(OpsError::UnknownFields(diagnostics)) => {
+            return Ok(unknown_field_refusal_envelope(
+                path,
+                format_hint,
+                &diagnostics,
+            ));
+        }
+    };
+
     // Read the document
     let source_bytes = read_document_bytes(path)
         .map_err(|e| anyhow!("failed to read document '{}': {}", path, e))?;
-
-    // Parse ops from JSON
-    let ops: Vec<PatchOp> = serde_json::from_str(ops_json)
-        .map_err(|e| anyhow!("invalid patch operations JSON: {}", e))?;
 
     // Determine format
     let format = match format_hint {
@@ -155,23 +201,20 @@ pub fn apply_patch(
         result.journal_id = journal_id;
     }
 
-    // Compute IR diff if dry_run and ops provided
-    let ir_diff_value = if dry_run && !ops.is_empty() {
-        // Build IR diff for dry-run preview
-        let parts = gp_core::executor::parse_source_parts(&source_bytes);
-        let before_ir = gp_core::executor::make_minimal_ir(&parts);
-        let mut after_ir = before_ir.clone();
-        for op in &ops {
-            let _ = gp_core::patch::apply_op(&mut after_ir, op);
-        }
-        let ir_diff = diff_documents(&before_ir, &after_ir);
-        Some(serde_json::to_value(ir_diff).unwrap_or(serde_json::json!(null)))
-    } else {
-        result
-            .ir_diff
-            .as_ref()
-            .and_then(|d| serde_json::to_value(d).ok())
-    };
+    // Wave E4 (defect H4): the envelope's `ir_diff` comes from the EXECUTOR
+    // RESULT in BOTH modes.  The pre-E4 dry-run overlay recomputed an IR diff
+    // from a minimal IR here — redundant now that the executor's dry-run path
+    // runs the real pipeline (the overlay was the "0 parts" undercount's
+    // sibling: a diff of a model that does not understand the ops).  The real
+    // result carries `ir_diff: None` (the commit path never fills it) — the
+    // key stays in the envelope (shape stability), value null, exactly as the
+    // ODF executor's result flows (ODF previews were already truthful: the
+    // ODF executor ignores dry_run and runs the real pipeline; the writes are
+    // gated below).
+    let ir_diff_value = result
+        .ir_diff
+        .as_ref()
+        .and_then(|d| serde_json::to_value(d).ok());
 
     let changed_element_ids: Vec<String> = result
         .changed_element_ids
@@ -179,21 +222,33 @@ pub fn apply_patch(
         .map(|e| e.to_string())
         .collect();
 
-    let byte_diffs: Vec<serde_json::Value> = result
-        .byte_diffs
-        .iter()
-        .map(|bd| {
-            serde_json::json!({
-                "part_uri": bd.part_uri,
-                "before_hash": bd.before_hash,
-                "after_hash": bd.after_hash,
-                "before_size": bd.before_size,
-                "after_size": bd.after_size,
-                "size_diff": bd.size_diff,
-                "changed": bd.changed,
+    // Wave E4 (defect H5a): a REFUSAL envelope carries NO byte-diff noise.
+    // The per-part hash report of a refused batch (~6 KB for a corpus-sized
+    // package) is honest but pure token cost — the refusal's only effect is
+    // `accepted:false`.  The KEY stays (shape stability, same contract as the
+    // GP-E-012 refusal envelope); the degenerate accepted-but-empty-output
+    // case KEEPS its byte_diffs — the predicate is exactly `accepted ==
+    // false`.  This covers executor refusals AND the new truthful-preview
+    // refusals (a would-refuse op refuses in the preview too, E4/H4).
+    let byte_diffs: Vec<serde_json::Value> = if result.accepted {
+        result
+            .byte_diffs
+            .iter()
+            .map(|bd| {
+                serde_json::json!({
+                    "part_uri": bd.part_uri,
+                    "before_hash": bd.before_hash,
+                    "after_hash": bd.after_hash,
+                    "before_size": bd.before_size,
+                    "after_size": bd.after_size,
+                    "size_diff": bd.size_diff,
+                    "changed": bd.changed,
+                })
             })
-        })
-        .collect();
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let diagnostics: Vec<serde_json::Value> = result
         .diagnostics
@@ -225,6 +280,59 @@ pub fn apply_patch(
     });
 
     Ok(result_envelope)
+}
+
+/// Best-effort `format` value for the [`unknown_field_refusal_envelope`]:
+/// the hint/extension-derived [`FormatType::as_str()`] when determinable,
+/// `None` (JSON null) otherwise.  Best-effort means an unsupported hint
+/// NEVER turns the GP-E-012 refusal into an error — it degrades to null.
+fn refusal_format(format_hint: Option<&str>, path: &str) -> Option<String> {
+    if let Some(hint) = format_hint {
+        if let Some(format) = FormatType::from_extension(hint) {
+            return Some(format.as_str().to_string());
+        }
+    }
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    FormatType::from_extension(ext).map(|f| f.as_str().to_string())
+}
+
+/// The GP-E-012 refusal envelope (Wave E1 / defect H1): the SAME key set as
+/// the normal envelope, `success:false` / `accepted:false`, the collected
+/// `GP-E-012` diagnostics in the existing `{code, severity, message}` shape,
+/// and every write-side field empty/null.  Nothing was applied — no output
+/// file, no journal entry.
+fn unknown_field_refusal_envelope(
+    path: &str,
+    format_hint: Option<&str>,
+    diagnostics: &[Diagnostic],
+) -> serde_json::Value {
+    let diagnostics: Vec<serde_json::Value> = diagnostics
+        .iter()
+        .map(|d| {
+            serde_json::json!({
+                "code": d.code,
+                "severity": d.severity,
+                "message": d.message,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "success": false,
+        "accepted": false,
+        "diagnostics": diagnostics,
+        "output_path": null,
+        "journal_id": null,
+        "ir_diff": null,
+        "changed_parts": [],
+        "unchanged_parts": [],
+        "changed_element_ids": [],
+        "tainted_parts": [],
+        "format": refusal_format(format_hint, path),
+        "byte_diffs": [],
+    })
 }
 
 #[cfg(test)]

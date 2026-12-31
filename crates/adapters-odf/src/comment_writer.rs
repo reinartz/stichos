@@ -172,7 +172,17 @@ fn insert_annotation_into_content(bytes: &[u8], annotation: &str) -> Vec<u8> {
 fn insert_into_xml(content: &[u8], annotation: &str) -> Vec<u8> {
     let content = String::from_utf8_lossy(content).to_string();
 
-    // Insert before </office:body> or </office:text> for inline annotations.
+    // Wave A4 (audit V3): prefer the end of `office:text` — the ODF schema
+    // places `office:annotation` inside the text content (the corpus
+    // comments-annotations fixtures carry them there), not as a direct child
+    // of `office:body` (which the pre-A4 code preferred).
+    if let Some(pos) = content.rfind("</office:text>") {
+        let mut new_content = content.clone();
+        new_content.insert_str(pos, annotation);
+        return new_content.into_bytes();
+    }
+
+    // Fallback: insert before </office:body> for inline annotations.
     if let Some(pos) = content.rfind("</office:body>") {
         let mut new_content = content.clone();
         new_content.insert_str(pos, annotation);
@@ -321,6 +331,7 @@ mod tests {
             gp_core::ir::Paragraph {
                 id: gp_core::ir::ElementId::from_str("p:0"),
                 runs: vec![gp_core::ir::Run {
+                    color: None,
                     id: gp_core::ir::ElementId::from_str("r:0"),
                     text: "Hello world".to_string(),
                     bold: None,
@@ -354,6 +365,25 @@ mod tests {
         assert!(result_str.contains("Body content"));
         assert!(result_str.contains("Reviewer"));
         assert!(result_str.contains("</office:body>"));
+    }
+
+    /// Wave A4: the annotation lands INSIDE `office:text` (the ODF-schema
+    /// placement the corpus fixtures carry), not between `</office:text>`
+    /// and `</office:body>`.
+    #[test]
+    fn test_insert_annotation_prefers_office_text() {
+        let annotation = "<office:annotation><text:p>Note</text:p></office:annotation>";
+        let content = b"<office:document-content xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\"><office:body><office:text><text:p>hi</text:p></office:text></office:body></office:document-content>";
+        let result = insert_annotation_into_content(content, annotation);
+        let result_str = String::from_utf8_lossy(&result);
+        let text_end = result_str
+            .find("</office:text>")
+            .expect("office:text close");
+        let anno_start = result_str.find("<office:annotation>").expect("annotation");
+        assert!(
+            anno_start < text_end,
+            "annotation must be inside office:text: {result_str}"
+        );
     }
 
     #[test]

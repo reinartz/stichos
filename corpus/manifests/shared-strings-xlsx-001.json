@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "id": "shared-strings-xlsx-001",
+  "title": "Shared strings xlsx 001",
+  "source": "generated",
+  "generator": {
+    "name": "harness/generator",
+    "version": "0.1.0"
+  },
+  "format": "xlsx",
+  "categories": [
+    "shared-strings"
+  ],
+  "features": {
+    "w:tbl": 0,
+    "w:drawing": 0,
+    "w:fldSimple": 0,
+    "w:commentReference": 0,
+    "w:comment": 0,
+    "w:instrText": 0
+  },
+  "reference_text": "corpus/reference/shared-strings-xlsx-001.txt",
+  "expected": {
+    "page_count_min": null,
+    "page_count_max": null
+  },
+  "render": {
+    "dpis": [
+      150
+    ],
+    "engines": [
+      "soffice-26.2.5"
+    ]
+  },
+  "notes": "Excel-native shared-string encoding: every string cell is t=\"s\" indexing into xl/sharedStrings.xml (count=5 references, uniqueCount=4 — B3 reuses si[0]); B2 is numeric. openpyxl's writer emits t=\"inlineStr\" and never produces a sharedStrings part, so this package is hand-built as raw zip entries. si[1] carries an ampersand (escaping) and si[2] carries leading/trailing whitespace with xml:space=\"preserve\" (whitespace must survive the round-trip). This is the fixture class the alignment audit's V1 blocker needed and the corpus lacked: set_cell_value on a t=\"s\" cell must append a new <si>, bump uniqueCount, and repoint the cell's <v> — never replace the <v> index-span with literal text. reference_text lists the six resolved cell values in reading order.",
+  "sha256": "f20157e18877c1024ce01d1a7e8d883c497768758ea94d08cf368b761346a83a"
+}

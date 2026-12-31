@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "id": "charts-pptx-002",
+  "title": "Charts pptx 002",
+  "source": "generated",
+  "generator": {
+    "name": "harness/generator",
+    "version": "0.1.0"
+  },
+  "format": "pptx",
+  "categories": [
+    "charts"
+  ],
+  "features": {
+    "w:tbl": 0,
+    "w:drawing": 0,
+    "w:fldSimple": 0,
+    "w:commentReference": 0,
+    "w:comment": 0,
+    "w:instrText": 0
+  },
+  "reference_text": "corpus/reference/charts-pptx-002.txt",
+  "expected": {
+    "page_count_min": null,
+    "page_count_max": null
+  },
+  "render": {
+    "dpis": [
+      150
+    ],
+    "engines": [
+      "soffice-26.2.5"
+    ]
+  },
+  "notes": "B4 chart-read fixture 002 (D2): five chart parts on five blank slides, extending the chart-type spread beyond 001's clustered column + pie — chart1.xml = AREA_STACKED (c:areaChart, grouping stacked, two series North/South over Q1-Q3, legend bottom c:legendPos b), chart2.xml = DOUGHNUT (c:doughnutChart, series Share over Alpha/Beta/Gamma, legend left c:legendPos l), chart3.xml = RADAR (c:radarChart, series Signal over Mon-Thu, legend top c:legendPos t), chart4.xml = XY_SCATTER_LINES (c:scatterChart with c:xVal + c:yVal caches — the first corpus chart with numeric x values), chart5.xml = BUBBLE (c:bubbleChart with c:xVal + c:yVal + c:bubbleSize caches). Known quirk pinned by the d2 oracle: slide 4's legend position is RIGHT, and python-pptx serializes that as an EMPTY <c:legendPos/> element (no val attribute), so the surface honestly omits legend_pos for that chart only. Generated with python-pptx (the read-side ground truth library) with fixed core properties; frozen bytes one-shot like 001 (the embedded worksheets ppt/embeddings/*.xlsx carry writer wall-clock timestamps, so the package is not byte-reproducible — no BUILDERS entry, rebuild-determinism skipped by design). Every value comes from the chart part's own caches (c:strCache/c:numCache); the reader does not parse the embedded worksheets. reference_text lists the fixture's chart data in reading order per slide (chart title, series names, categories or x values, then values; for the scatter/bubble charts the x values come first, then the y values, then — bubble chart — the bubble sizes); the deck carries no slide text shapes, so text-extraction harnesses see this data only via the chart parts. Core properties: title 'Charts corpus fixture 002', creator/lastModifiedBy 'stichos-corpus', revision 1, created/modified 2026-12-14T12:00:00Z.",
+  "sha256": "5b9cba7a31ca742ddfe62d2d07702b13e780aa34d14d00cd75802b96ab3d8dff"
+}

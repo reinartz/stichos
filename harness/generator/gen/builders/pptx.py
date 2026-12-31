@@ -1358,3 +1358,204 @@ def long_deck_300(ctx, nnn):
     return BuildResult(
         path=path, title=f"Long deck 300 pptx {nnn:03d}", reference_text=ref, notes=notes
     )
+
+
+@builder("multi-master", "pptx")
+def multi_master(ctx, nnn):
+    """Two slide masters in one deck (D2): python-pptx base deck + string-level
+    zip surgery duplicating the master chain (master2 + cloned Blank layout12 +
+    theme2), rewiring presentation.xml's sldMasterIdLst + rels + [Content_Types]
+    overrides, and repointing slide2's layout rel at the new master's layout.
+
+    The corpus had zero multi-master pptx files; readers that assume a single
+    master mis-attribute layout inheritance.  Deterministic: string surgery +
+    pinned core props + normalize_zip — the same class as the other python-pptx
+    builders (the default template's layout/rels map is pinned by the
+    in-builder asserts below, which fail loudly if python-pptx ever changes it).
+    """
+    import io
+    import zipfile
+
+    from pptx import Presentation
+    from pptx.util import Inches, Pt
+
+    prs = Presentation()
+    blank = prs.slide_layouts[6]  # slideLayout7.xml in the default template
+
+    s1 = _blank_slide(prs)
+    tb = s1.shapes.add_textbox(Inches(1), Inches(1), Inches(6), Inches(1))
+    tb.text_frame.text = "Master A slide"
+    run = tb.text_frame.paragraphs[0].runs[0]
+    run.font.size = Pt(28)
+    run.font.bold = True
+
+    s2 = _blank_slide(prs)
+    tb2 = s2.shapes.add_textbox(Inches(1), Inches(1), Inches(6), Inches(1))
+    tb2.text_frame.text = "Master B slide"
+
+    pin_pptx_props(prs)
+    buf = io.BytesIO()
+    prs.save(buf)
+    buf.seek(0)
+    with zipfile.ZipFile(buf) as z:
+        entries = {i.filename: z.read(i.filename) for i in z.infolist()}
+
+    rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    master_rt = f"{rel_ns}/slideMaster"
+    layout_rt = f"{rel_ns}/slideLayout"
+    theme_rt = f"{rel_ns}/theme"
+    rels_prolog = (
+        "<?xml version='1.0' encoding='UTF-8' standalone='yes'?>\n"
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/'
+        'relationships">'
+    )
+
+    # 1. master2: copy of master1 with a single-layout sldLayoutIdLst (rId1 ->
+    #    layout12) replacing the template's 11-entry list.
+    master2 = entries["ppt/slideMasters/slideMaster1.xml"].decode("utf-8")
+    master2, n_sub = re.subn(
+        r"<p:sldLayoutIdLst>.*?</p:sldLayoutIdLst>",
+        '<p:sldLayoutIdLst><p:sldLayoutId id="2147483660" r:id="rId1"/></p:sldLayoutIdLst>',
+        master2,
+        count=1,
+    )
+    assert n_sub == 1, "sldLayoutIdLst anchor missing in slideMaster1.xml"
+    entries["ppt/slideMasters/slideMaster2.xml"] = master2.encode("utf-8")
+    entries["ppt/slideMasters/_rels/slideMaster2.xml.rels"] = (
+        rels_prolog
+        + f'<Relationship Id="rId1" Type="{layout_rt}" '
+        + 'Target="../slideLayouts/slideLayout12.xml"/>'
+        + f'<Relationship Id="rId2" Type="{theme_rt}" Target="../theme/theme2.xml"/>'
+        + "</Relationships>"
+    ).encode("utf-8")
+
+    # 2. layout12: copy of the Blank layout, rels -> master2.
+    entries["ppt/slideLayouts/slideLayout12.xml"] = entries[
+        "ppt/slideLayouts/slideLayout7.xml"
+    ]
+    entries["ppt/slideLayouts/_rels/slideLayout12.xml.rels"] = (
+        rels_prolog
+        + f'<Relationship Id="rId1" Type="{master_rt}" '
+        + 'Target="../slideMasters/slideMaster2.xml"/>'
+        + "</Relationships>"
+    ).encode("utf-8")
+
+    # 3. theme2: copy of theme1, renamed for distinguishability.
+    theme2 = entries["ppt/theme/theme1.xml"].decode("utf-8")
+    m = re.search(r"<a:theme([^>]*)>", theme2)
+    assert m, "theme root not found"
+    name_m = re.search(r'name="([^"]*)"', m.group(0))
+    assert name_m, "theme name attr not found"
+    theme2 = theme2.replace(
+        f'name="{name_m.group(1)}"', f'name="{name_m.group(1)} B"', 1
+    )
+    entries["ppt/theme/theme2.xml"] = theme2.encode("utf-8")
+
+    # 4. presentation.xml: second sldMasterId entry.
+    pres = entries["ppt/presentation.xml"].decode("utf-8")
+    assert "<p:sldMasterIdLst><p:sldMasterId " in pres, "sldMasterIdLst anchor missing"
+    pres = pres.replace(
+        "</p:sldMasterIdLst>",
+        '<p:sldMasterId id="2147483661" r:id="rId9"/></p:sldMasterIdLst>',
+        1,
+    )
+    entries["ppt/presentation.xml"] = pres.encode("utf-8")
+
+    # 5. presentation.xml.rels: rel to slideMaster2 (template pins rId9).
+    prels = entries["ppt/_rels/presentation.xml.rels"].decode("utf-8")
+    new_rid = _rel_next_id(prels)
+    assert new_rid == 9, f"expected rId9, got rId{new_rid}"
+    prels = prels.replace(
+        "</Relationships>",
+        f'<Relationship Id="rId{new_rid}" Type="{master_rt}" '
+        + 'Target="slideMasters/slideMaster2.xml"/></Relationships>',
+        1,
+    )
+    entries["ppt/_rels/presentation.xml.rels"] = prels.encode("utf-8")
+
+    # 6. [Content_Types].xml: overrides for the three new parts.
+    ct = entries["[Content_Types].xml"].decode("utf-8")
+    ct = ct.replace(
+        "</Types>",
+        '<Override PartName="/ppt/slideMasters/slideMaster2.xml" '
+        + 'ContentType="application/vnd.openxmlformats-officedocument.'
+        + 'presentationml.slideMaster+xml"/>'
+        + '<Override PartName="/ppt/slideLayouts/slideLayout12.xml" '
+        + 'ContentType="application/vnd.openxmlformats-officedocument.'
+        + 'presentationml.slideLayout+xml"/>'
+        + '<Override PartName="/ppt/theme/theme2.xml" ContentType="application/'
+        + 'vnd.openxmlformats-officedocument.theme+xml"/>'
+        + "</Types>",
+        1,
+    )
+    entries["[Content_Types].xml"] = ct.encode("utf-8")
+
+    # 7. slide2 rels: repoint the layout rel at layout12.
+    s2rels = entries["ppt/slides/_rels/slide2.xml.rels"].decode("utf-8")
+    assert "../slideLayouts/slideLayout7.xml" in s2rels, "slide2 layout rel missing"
+    s2rels = s2rels.replace(
+        "../slideLayouts/slideLayout7.xml", "../slideLayouts/slideLayout12.xml", 1
+    )
+    entries["ppt/slides/_rels/slide2.xml.rels"] = s2rels.encode("utf-8")
+
+    path = ctx.tmp / "fixture.pptx"
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_STORED) as z:
+        for name in sorted(entries):
+            z.writestr(name, entries[name])
+
+    # In-builder deep walk: both masters reachable, one slide owned by each,
+    # slide2's layout chain lands on master2 (V2 lesson: construction alone
+    # is not enough — resolve the rels, don't trust the surgery).
+    p2 = Presentation(str(path))
+    masters = list(p2.slide_masters)
+    assert len(masters) == 2, f"expected 2 masters, got {len(masters)}"
+    assert [len(m.slide_layouts) for m in masters] == [11, 1], "layout counts wrong"
+    pres_xml = zip_read(path)["ppt/presentation.xml"].decode("utf-8")
+    assert pres_xml.count("<p:sldMasterId ") == 2, "sldMasterIdLst not rewired"
+    ct_xml = zip_read(path)["[Content_Types].xml"].decode("utf-8")
+    for part in (
+        "/ppt/slideMasters/slideMaster2.xml",
+        "/ppt/slideLayouts/slideLayout12.xml",
+        "/ppt/theme/theme2.xml",
+    ):
+        assert f'PartName="{part}"' in ct_xml, f"CT override missing: {part}"
+    owners = set()
+    texts = []
+    for slide in p2.slides:
+        layout_target = None
+        for rel in slide.part.rels.values():
+            if rel.reltype == layout_rt:
+                layout_target = str(rel.target_part.partname)
+        assert layout_target is not None, "slide has no layout rel"
+        owner = None
+        for mi, m in enumerate(masters):
+            for lay in m.slide_layouts:
+                if str(lay.part.partname) == layout_target:
+                    owner = mi
+        assert owner is not None, f"layout {layout_target} owned by no master"
+        owners.add(owner)
+        for sh in slide.shapes:
+            if sh.has_text_frame:
+                texts.append(sh.text_frame.text)
+    assert owners == {0, 1}, f"both masters must own a slide, got {owners}"
+    assert texts == ["Master A slide", "Master B slide"], texts
+
+    ref = "Master A slide\nMaster B slide"
+    notes = (
+        "D2 multi-master deck: two slide masters in one package — master2 is a "
+        "copy of the template master1 with a single-entry sldLayoutIdLst, backed "
+        "by a copy of the Blank layout (slideLayout12.xml) and a renamed theme "
+        "(theme2.xml, name ' B' suffix); presentation.xml carries a second "
+        "sldMasterId (id 2147483661 -> rId9) and slide2's layout rel is repointed "
+        "at layout12, so slide1 inherits master1 and slide2 inherits master2. "
+        "Built by string-level zip surgery on a python-pptx base deck (the "
+        "default template's layout/rels map is pinned by in-builder asserts), "
+        "then normalize_zip + pinned core props — same determinism class as the "
+        "other python-pptx builders. The deck carries one textbox per slide "
+        "(28pt bold on slide1), so text ops pass; master/layout/theme data is "
+        "NOT on the CLI surface (readers assert it via the Rust reader test). "
+        "reference_text lists the two slide texts in order."
+    )
+    return BuildResult(
+        path=path, title=f"Multi master pptx {nnn:03d}", reference_text=ref, notes=notes
+    )

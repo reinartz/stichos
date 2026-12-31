@@ -298,8 +298,18 @@ fn zero_patch_byte_identity_pptx() {
 // 2. D32 part-preservation tests (3)
 // ===========================================================================
 
-/// D32 part-preservation: after applying a no-op mutation, all original
-/// parts are still present in the output package.
+/// D32 part-preservation: a ReplaceText whose element matches nothing is an
+/// honest refusal (A1/INV-2, OOX-E-081) — the batch is refused and there is
+/// nothing to preserve. (Part preservation on ACCEPTED batches stays covered
+/// by the corpus sweeps and the lossless suite.)
+///
+/// D1: the pre-D1 shape of this test accepted BOTH arms (Ok with the
+/// diagnostics ignored, or Err without errors), so it passed vacuously
+/// whether or not the op was refused — the V5 false-confidence class. The
+/// docx writer carries refusal diagnostics in the Ok arm's `diagnostics`
+/// (flipping `accepted` is the executor's job — see the A1 regression tests
+/// in real_corpus_apply.rs), so the assertion checks both arms for the
+/// registry code.
 #[test]
 fn d32_preservation_docx() {
     let files = corpus_files("docx");
@@ -309,9 +319,8 @@ fn d32_preservation_docx() {
     let data = files[0].clone();
     let data = std::fs::read(&data).expect("read corpus docx");
     let pkg = parse_opc(&data).expect("parse docx OPC");
-    let original_part_uris: HashSet<_> = pkg.parts.iter().map(|p| p.uri.clone()).collect();
 
-    // Apply a ReplaceText that won't match anything — effectively a no-op
+    // A ReplaceText whose element id matches nothing must be refused.
     let op = PatchOp::ReplaceText {
         elem: gp_core::ir::ElementId::default(),
         old: "__DOES_NOT_EXIST_IN_CORPUS__".into(),
@@ -320,33 +329,26 @@ fn d32_preservation_docx() {
     let writer = adapters_ooxml::docx_writer::DocxPatchWriter::new(&pkg, vec![op]);
     let result = writer.write();
 
-    match result {
-        Ok(patch_result) => {
-            let out_pkg = parse_opc(&patch_result.output).expect("patch output must be valid OPC");
-            let out_part_uris: HashSet<_> = out_pkg.parts.iter().map(|p| p.uri.clone()).collect();
-            for uri in &original_part_uris {
-                assert!(
-                    out_part_uris.contains(uri),
-                    "D32 docx: part {} was lost after patch",
-                    uri
-                );
-            }
-        }
-        Err(diags) => {
-            let has_errors = diags
-                .iter()
-                .any(|d| d.severity == gp_core::diagnostics::Severity::Error);
-            assert!(
-                !has_errors,
-                "D32 docx should not produce errors: {:?}",
-                diags
-            );
-        }
-    }
+    let diags: Vec<gp_core::diagnostics::Diagnostic> = match result {
+        Ok(patch_result) => patch_result.diagnostics,
+        Err(diags) => diags,
+    };
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == "OOX-E-081" && d.severity == gp_core::diagnostics::Severity::Error),
+        "D32 docx: unmatched ReplaceText must refuse with OOX-E-081, got: {:?}",
+        diags
+            .iter()
+            .map(|d| (&d.code, &d.message))
+            .collect::<Vec<_>>()
+    );
 }
 
-/// D32 part-preservation: after applying a no-op mutation, all original
-/// parts are still present in the xlsx output.
+/// D32 part-preservation: a ReplaceText whose element matches nothing is an
+/// honest refusal (A1/INV-2, OOX-E-081) — the batch is rejected and no output
+/// is produced, so there is nothing to preserve. (Part preservation on
+/// ACCEPTED batches stays covered by the corpus sweeps and the lossless suite.)
 #[test]
 fn d32_preservation_xlsx() {
     let files = corpus_files("xlsx");
@@ -356,7 +358,6 @@ fn d32_preservation_xlsx() {
     let data = files[0].clone();
     let data = std::fs::read(&data).expect("read corpus xlsx");
     let pkg = parse_opc(&data).expect("parse xlsx OPC");
-    let original_part_uris: HashSet<_> = pkg.parts.iter().map(|p| p.uri.clone()).collect();
 
     let op = PatchOp::ReplaceText {
         elem: gp_core::ir::ElementId::default(),
@@ -367,32 +368,35 @@ fn d32_preservation_xlsx() {
     let result = writer.write();
 
     match result {
-        Ok(patch_result) => {
-            let out_pkg = parse_opc(&patch_result.output).expect("patch output must be valid OPC");
-            let out_part_uris: HashSet<_> = out_pkg.parts.iter().map(|p| p.uri.clone()).collect();
-            for uri in &original_part_uris {
-                assert!(
-                    out_part_uris.contains(uri),
-                    "D32 xlsx: part {} was lost after patch",
-                    uri
-                );
-            }
-        }
+        Ok(_) => panic!(
+            "D32 xlsx: unmatched ReplaceText must be refused (OOX-E-081), not silently accepted"
+        ),
         Err(diags) => {
-            let has_errors = diags
-                .iter()
-                .any(|d| d.severity == gp_core::diagnostics::Severity::Error);
             assert!(
-                !has_errors,
-                "D32 xlsx should not produce errors: {:?}",
+                diags.iter().any(|d| d.code == "OOX-E-081"
+                    && d.severity == gp_core::diagnostics::Severity::Error),
+                "D32 xlsx should refuse with OOX-E-081: {:?}",
                 diags
-            );
+            )
         }
     }
 }
 
-/// D32 part-preservation: after applying a no-op mutation, all original
-/// parts are still present in the pptx output.
+/// D32 part-preservation: a ReplaceText whose element matches nothing is an
+/// honest refusal (A1/INV-2, OOX-E-081) — the batch is refused and there is
+/// nothing to preserve. (Part preservation on ACCEPTED batches stays covered
+/// by the corpus sweeps and the lossless suite.)
+///
+/// D1: the pre-D1 shape of this test accepted BOTH arms (Ok with the
+/// diagnostics ignored, or Err without errors), so it passed vacuously — and
+/// it was masking a real defect: the pptx writer's legacy span routes
+/// (ReplaceText / Insert / Delete / TrackInsert / TrackDelete) used to
+/// return `Ok(())` with zero mutations and zero diagnostics on an unmatched
+/// id (the V4 silent-accept class that Wave A fixed in the docx/xlsx writers
+/// and the executor catch-alls but which this route table still carried).
+/// D1 fixed the writer; this test now pins the honest refusal. The pptx
+/// writer carries refusal diagnostics in the Ok arm's `diagnostics` (flipping
+/// `accepted` is the executor's job), so the assertion checks both arms.
 #[test]
 fn d32_preservation_pptx() {
     let files = corpus_files("pptx");
@@ -402,7 +406,6 @@ fn d32_preservation_pptx() {
     let data = files[0].clone();
     let data = std::fs::read(&data).expect("read corpus pptx");
     let pkg = parse_opc(&data).expect("parse pptx OPC");
-    let original_part_uris: HashSet<_> = pkg.parts.iter().map(|p| p.uri.clone()).collect();
 
     let op = PatchOp::ReplaceText {
         elem: gp_core::ir::ElementId::default(),
@@ -412,29 +415,20 @@ fn d32_preservation_pptx() {
     let writer = adapters_ooxml::pptx_writer::PptxPatchWriter::new(&pkg, vec![op]);
     let result = writer.write();
 
-    match result {
-        Ok(patch_result) => {
-            let out_pkg = parse_opc(&patch_result.output).expect("patch output must be valid OPC");
-            let out_part_uris: HashSet<_> = out_pkg.parts.iter().map(|p| p.uri.clone()).collect();
-            for uri in &original_part_uris {
-                assert!(
-                    out_part_uris.contains(uri),
-                    "D32 pptx: part {} was lost after patch",
-                    uri
-                );
-            }
-        }
-        Err(diags) => {
-            let has_errors = diags
-                .iter()
-                .any(|d| d.severity == gp_core::diagnostics::Severity::Error);
-            assert!(
-                !has_errors,
-                "D32 pptx should not produce errors: {:?}",
-                diags
-            );
-        }
-    }
+    let diags: Vec<gp_core::diagnostics::Diagnostic> = match result {
+        Ok(patch_result) => patch_result.diagnostics,
+        Err(diags) => diags,
+    };
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == "OOX-E-081" && d.severity == gp_core::diagnostics::Severity::Error),
+        "D32 pptx: unmatched ReplaceText must refuse with OOX-E-081, got: {:?}",
+        diags
+            .iter()
+            .map(|d| (&d.code, &d.message))
+            .collect::<Vec<_>>()
+    );
 }
 
 // ===========================================================================
@@ -623,25 +617,45 @@ fn idempotent_set_shape_props() {
 }
 
 /// Idempotence: applying SetSlideText twice yields the same output both times.
+/// The target deck is the first corpus deck carrying a text shape (a
+/// chart-only deck carries none — same find-the-first-deck pattern as
+/// test_pptx_table_cell_text_write in real_corpus_apply.rs).
 #[test]
 fn idempotent_set_slide_text() {
     let files = corpus_files("pptx");
     if files.is_empty() {
         return;
     }
-    let data = files[0].clone();
-    let data = std::fs::read(&data).expect("read corpus pptx");
+    let mut chosen: Option<(Vec<u8>, String, String)> = None;
+    for file in &files {
+        let data = std::fs::read(file).expect("read corpus pptx");
+        let pkg = match parse_opc(&data) {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        let pres = ir_pres_for(&pkg);
+        if let Some(slide) = pres
+            .slides
+            .iter()
+            .find(|s| s.elements.iter().any(|e| e.text.is_some()))
+        {
+            let shape = slide
+                .elements
+                .iter()
+                .find(|e| e.text.is_some())
+                .expect("slide with text carries a text shape");
+            chosen = Some((data, slide.id.to_string(), shape.id.to_string()));
+            break;
+        }
+    }
+    let (data, slide_id, shape_id) = match chosen {
+        Some(c) => c,
+        None => return, // no corpus deck with a text shape
+    };
     let pkg = parse_opc(&data).expect("parse pptx OPC");
-    let pres = ir_pres_for(&pkg);
-    let slide = pres.slides.first().expect("corpus deck has slides");
-    let shape = slide
-        .elements
-        .iter()
-        .find(|e| e.text.is_some())
-        .expect("corpus slide has a text shape");
     let op = PatchOp::SetSlideText {
-        slide_id: slide.id.to_string(),
-        shape_id: shape.id.to_string(),
+        slide_id,
+        shape_id,
         text: "Idempotent test text".into(),
     };
 
@@ -1046,6 +1060,16 @@ fn part_count_non_decreasing_pptx() {
 
 /// Multi-op composition: applying multiple docx patch ops in sequence produces
 /// valid output.
+///
+/// D1: the pre-D1 shape targeted `AssignStyle`/`AddHyperlink` at
+/// `ElementId::default()` — an id that matches nothing — and accepted both
+/// arms (Ok with the refusal diagnostics ignored, or Err without errors), so
+/// it passed vacuously whether or not the ops applied (the V5
+/// false-confidence class). The ops now target a REAL paragraph ("para:0" —
+/// the positional id scheme the writer's `locate` accepts), and the Ok arm
+/// asserts the batch carries no Error diagnostics: composition is only proven
+/// when every op actually resolved. (Unmatched-id refusal is pinned by
+/// `d32_preservation_docx` and the A1 regression tests.)
 #[test]
 fn multi_op_composition_docx() {
     let files = corpus_files("docx");
@@ -1067,37 +1091,43 @@ fn multi_op_composition_docx() {
             font_size_pt: None,
         },
         PatchOp::AssignStyle {
-            elem: gp_core::ir::ElementId::default(),
+            elem: gp_core::ir::ElementId::from_str("para:0"),
             style_id: "Style1".into(),
         },
         PatchOp::AddHyperlink {
             target: "https://example.com".into(),
-            elem: gp_core::ir::ElementId::default(),
+            elem: gp_core::ir::ElementId::from_str("para:0"),
             tooltip: Some("Example".into()),
         },
     ];
     let writer = adapters_ooxml::docx_writer::DocxPatchWriter::new(&pkg, ops);
     let result = writer.write();
 
-    match result {
-        Ok(patch_result) => {
-            assert!(
-                !patch_result.output.is_empty(),
-                "multi_op_composition_docx: output must not be empty"
-            );
-            parse_opc(&patch_result.output).expect("multi-op docx output must be valid OPC");
-        }
-        Err(diags) => {
-            let has_errors = diags
+    let patch_result = match result {
+        Ok(pr) => pr,
+        Err(diags) => panic!(
+            "multi_op_composition_docx: real-target batch must not be refused: {:?}",
+            diags
                 .iter()
-                .any(|d| d.severity == gp_core::diagnostics::Severity::Error);
-            assert!(
-                !has_errors,
-                "multi_op_composition_docx: should not produce errors: {:?}",
-                diags
-            );
-        }
-    }
+                .map(|d| (&d.code, &d.message))
+                .collect::<Vec<_>>()
+        ),
+    };
+    assert!(
+        !patch_result.output.is_empty(),
+        "multi_op_composition_docx: output must not be empty"
+    );
+    let errors: Vec<_> = patch_result
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == gp_core::diagnostics::Severity::Error)
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "multi_op_composition_docx: real-target ops must not produce errors: {:?}",
+        errors
+    );
+    parse_opc(&patch_result.output).expect("multi-op docx output must be valid OPC");
 }
 
 /// Multi-op composition: applying multiple xlsx patch ops in sequence produces
@@ -1133,6 +1163,9 @@ fn multi_op_composition_xlsx() {
             row_index: None,
             height: None,
             hidden: None,
+            outline_level: None,
+            collapsed: None,
+            index_basis: None,
         },
     ];
     let writer = adapters_ooxml::xlsx_writer::XlsxPatchWriter::new(&pkg, ops);

@@ -2,7 +2,9 @@
 //! stichos — proof before publish.
 //!
 //! CLI binary with verbs: inspect, render, diff, doctor, serve, apply.
-//! Docx edits land as tracked revisions by default (D7). Use --direct to opt out.
+//! Docx edits are committed directly; tracked-revision markup (w:ins/w:del)
+//! is produced only by the explicit TrackInsert/TrackDelete ops and managed
+//! via the revisions verb (A9 / audit V10).
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -43,7 +45,10 @@ enum Command {
         /// Output as JSON.
         #[arg(long, short = 'j')]
         json: bool,
-        /// Include style information (styles, numbering, docProps)
+        /// Include style information (styles, numbering). Only docx carries
+        /// the IR resolved-styles fold this reads; core properties (docProps)
+        /// are NOT emitted here for ANY format — they surface in the
+        /// `--detail full` `surface.<format>.core_properties` block instead.
         #[arg(long)]
         styles: bool,
         /// Include media information (images, drawings, embedded blobs)
@@ -64,6 +69,28 @@ enum Command {
         /// Output format for inspect: json (default), csv, or tsv.
         #[arg(long, default_value = "json")]
         output_format: String,
+        /// Detail level for the content surface: summary (default), full, or
+        /// feature (alias of full). `full`/`feature` add the paginated
+        /// `surface.<format>` block (B1/B3). Invalid level → CLI-E-001.
+        #[arg(long, default_value = "summary")]
+        detail: String,
+        /// Element cap for the `detail=full` surface. An element is one
+        /// paragraph OR one table row OR one spreadsheet sheet row, so the cap
+        /// bounds output on large tables/sheets. `0` means unlimited.
+        /// Default: 200.
+        #[arg(long)]
+        max_elements: Option<usize>,
+        /// Elements to skip before emitting (an element is one paragraph OR one
+        /// table row OR one spreadsheet sheet row; pagination cursor for the
+        /// `detail=full` surface). Default: 0.
+        #[arg(long)]
+        offset: Option<usize>,
+        /// Export the full content surface to a file instead of (only) stdout.
+        /// Format is derived from the extension: `.json` (full inspect result,
+        /// uncapped surface), `.csv`/`.tsv` (tabular grid or long-form content
+        /// rows). The stdout response carries summary + export metadata only.
+        #[arg(long)]
+        export: Option<std::path::PathBuf>,
     },
     /// Crop and zoom a region from a rendered document page.
     Region {
@@ -138,10 +165,38 @@ enum Command {
         json: bool,
     },
     /// Apply surgical edits to a document.
+    ///
+    /// Exit codes (Wave E3): a REFUSED op (executor refusal such as
+    /// OOX-E-081 / GP-I-005, or an unknown payload field, GP-E-012) exits 1
+    /// in BOTH plain and JSON modes — `--json` callers get the envelope
+    /// (`success:false` / `accepted:false` + diagnostics) on stdout with
+    /// exit 1.  Successful applies and default previews exit 0; malformed
+    /// ops JSON exits 1 as an error.
     Apply {
         /// Path to the document file.
         path: std::path::PathBuf,
         /// JSON string of patch operations (array of PatchOp).
+        /// XLSX cell-addressed ops accept BOTH addressing schemes (OD3-B):
+        /// the native A1 ref ("A1" — canonical) and an inspect-emitted
+        /// element id ("id-…"). Resolution order: native-ref match first,
+        /// then id-index resolution; a genuinely unknown id refuses
+        /// honestly (OOX-E-081). Cross-sheet "Sheet1!A1" sugar is not
+        /// supported.
+        /// Index-basis note (C6): set_row_col_dim's col_index/row_index are
+        /// 0-BASED by default (col_index=2 → column C), unlike the 1-based
+        /// at of insert_rows/delete_rows/insert_cols/delete_cols; pass
+        /// "index_basis": "one" on set_row_col_dim to address 1-based.
+        /// sort_range refuses inverted ranges (OOX-E-056); set_auto_filter
+        /// preserves existing filterColumn criteria when the range changes
+        /// and writes NEW criteria via the additive "filter_columns" operand
+        /// ([{"col_id": 0, "values": ["a", "b"]}] — openpyxl
+        /// add_filter_column layout; malformed operands refuse OOX-E-099).
+        /// G4: each column spec may instead carry "custom_filters"
+        /// ([{"operator": "greaterThan", "val": "5"}], + optional
+        /// "custom_filters_and") or "top10" ({"top": true, "percent": false,
+        /// "val": 2, "filter_val": 15.5}) — the openpyxl
+        /// FilterColumn(customFilters=/top10=) model; exactly one criterion
+        /// kind per column.
         #[arg(long)]
         ops: Option<String>,
         /// Path to a file containing patch operations JSON.
@@ -165,7 +220,11 @@ enum Command {
         /// Output as JSON.
         #[arg(long, short = 'j')]
         json: bool,
-        /// Apply directly without tracked-revisions (default: tracked-revisions for docx).
+        /// Apply edits as committed changes (this path never wraps edits in
+        /// revision markup). Governs the executor's revision context: without
+        /// this flag, revisions are requested and XmlPatch warns OOX-W-400
+        /// (raw edits are not revision-tracked). Tracked-revision markup comes
+        /// only from the track_insert/track_delete ops.
         #[arg(long)]
         direct: bool,
         /// Author name for revision markup.
@@ -173,13 +232,22 @@ enum Command {
         author: String,
     },
     /// Edit a document: sugar over apply_patch.
+    ///
+    /// Exit codes (Wave E3): a REFUSED edit exits 1 in BOTH plain and JSON
+    /// modes — `--json` callers get the envelope (refusal signal + registry
+    /// diagnostics) on stdout with exit 1.  Successful edits and previews
+    /// exit 0.
     Edit {
-        /// Subcommand: text, cell, structure.
+        /// Subcommand: text, cell, structure, comment.
         #[arg(long)]
         kind: String,
         /// Path to the document file.
         path: std::path::PathBuf,
-        /// Element ID to edit.
+        /// Element ID to edit. For xlsx cell edits BOTH addressing schemes
+        /// work (OD3-B): an inspect-emitted id ("id-…") or the native A1
+        /// ref ("A1" — canonical). Resolution order: native-ref match
+        /// first, then id-index resolution; an unknown id refuses honestly
+        /// (OOX-E-081).
         #[arg(long)]
         element_id: String,
         /// Current text to replace (for text edits).
@@ -203,7 +271,11 @@ enum Command {
         /// Output as JSON.
         #[arg(long, short = 'j')]
         json: bool,
-        /// Apply directly without tracked-revisions.
+        /// Apply edits as committed changes (this path never wraps edits in
+        /// revision markup). Governs the executor's revision context; the
+        /// author is recorded for the revision context when this is absent.
+        /// Tracked-revision markup comes only from the track_insert/track_delete
+        /// ops (see the `revisions` verb).
         #[arg(long)]
         direct: bool,
         /// Author for revision markup.
@@ -268,23 +340,29 @@ enum Command {
     /// - typ → pdf: typst
     /// - spreadsheet → xlsx: native ooxml
     /// - presentation → pptx: native ooxml
+    /// - csv/markdown-table → xlsx|ods: native ooxml/odf
+    /// - csv/markdown-table → pptx: native ooxml — one slide per sheet, the
+    ///   sheet grid as a real slide table (header row first, `firstRow` set;
+    ///   the field delimiter is sniffed from the first line: tabs and no
+    ///   commas → tab-delimited).  Empty/whitespace input refuses (ENG-E-021)
+    ///   rather than creating a silent empty deck.
     /// - target=existing-docx: create-as-revisions
     /// - template=.potx → .pptx: static content-type rewrite (sample slides remain)
     ///   Use `stichos finish` to delete sample slides via PowerPoint COM.
     Create {
-        /// Source content (inline markdown/html/typ)
+        /// Source content (inline markdown/html/typ/csv)
         #[arg(long)]
         source_content: Option<String>,
 
-        /// Path to source file (markdown, html, or typ)
+        /// Path to source file (markdown, html, typ, csv, markdown-table, presentation/spreadsheet IR JSON)
         #[arg(long)]
         source: Option<String>,
 
-        /// Target format: docx, odt, pdf, xlsx, pptx
+        /// Target format: docx, odt, pdf, xlsx, pptx, ods, odp
         #[arg(long)]
         format: Option<String>,
 
-        /// Source type: markdown, html, typ, spreadsheet, presentation
+        /// Source type: markdown, html, typ, spreadsheet, presentation, csv, markdown-table
         #[arg(long)]
         source_type: Option<String>,
 
@@ -332,7 +410,9 @@ enum Command {
         #[arg(long)]
         manager: Option<String>,
 
-        /// Apply directly without tracked-revisions
+        /// Create-as-revisions mode only (--target): apply directly instead
+        /// of emitting the revised variant with track-revisions enabled in
+        /// settings.xml. No effect on other create paths.
         #[arg(long)]
         direct: bool,
 
@@ -356,7 +436,11 @@ enum Command {
         /// Output path for committed document bytes (default: <stem>.edited.<ext> beside the source).
         #[arg(long, short = 'o')]
         output: Option<std::path::PathBuf>,
-        /// Apply committed docx edits directly without tracked revisions (default: tracked).
+        /// Apply committed doc edits directly — doc.commit() batches are never
+        /// wrapped in revision markup. Governs the executor's revision context:
+        /// without this flag, revisions are requested and XmlPatch warns
+        /// OOX-W-400. Tracked-revision markup comes only from the
+        /// track_insert/track_delete ops.
         #[arg(long)]
         direct: bool,
         /// Author name for revision markup.
@@ -562,6 +646,10 @@ async fn main() -> Result<()> {
             coords,
             bboxes,
             output_format,
+            detail,
+            max_elements,
+            offset,
+            export,
         } => {
             cmd_inspect(
                 &path,
@@ -573,6 +661,10 @@ async fn main() -> Result<()> {
                 coords,
                 bboxes,
                 &output_format,
+                &detail,
+                max_elements,
+                offset,
+                export.as_deref(),
             )
             .await?;
         }
@@ -870,8 +962,59 @@ async fn cmd_inspect(
     coords: bool,
     bboxes: bool,
     output_format: &str,
+    detail: &str,
+    max_elements: Option<usize>,
+    offset: Option<usize>,
+    export: Option<&std::path::Path>,
 ) -> Result<()> {
     let path_str = path.to_string_lossy().to_string();
+
+    // B1 (OD2-C): the CLI `--detail` flag accepts exactly summary | full |
+    // feature. An unrecognized level refuses honestly with CLI-E-001 and exit
+    // 1 — never a silent degrade (the MCP path degrades with a GP-W-317
+    // warning instead; see `inspect_detail_flags`).
+    let detail_level = match inspect::DetailLevel::parse(detail) {
+        Some(level) => level,
+        None => {
+            let diag = gp_core::diagnostics::Diagnostic::new(
+                "CLI-E-001",
+                gp_core::diagnostics::Severity::Error,
+                format!(
+                    "inspect: invalid --detail '{}': expected summary, full, or feature",
+                    detail
+                ),
+            );
+            eprintln!("{}", diag);
+            std::process::exit(1);
+        }
+    };
+
+    // `detail=full`/`feature` turns on the paginated content surface; the cap
+    // and cursor come from --max-elements / --offset (0 = unlimited).
+    let surface = inspect::SurfaceOptions {
+        enabled: matches!(detail_level, inspect::DetailLevel::Full),
+        max_elements,
+        offset: offset.unwrap_or(0),
+    };
+
+    // --export: write the full content to a file; stdout carries summary +
+    // export metadata only (C14 context budget). Takes precedence over the
+    // stdout output format.
+    if let Some(export_path) = export {
+        let export_str = export_path.to_string_lossy().to_string();
+        let result = inspect::export_document(
+            &path_str,
+            &export_str,
+            styles,
+            media,
+            annots,
+            ids,
+            coords,
+            bboxes,
+        )?;
+        println!("{}", serde_json::to_string_pretty(&result)?);
+        return Ok(());
+    }
 
     // Tabular output path: parse IR and emit CSV/TSV. R26.5-7: export_tabular
     // applies the C14 context budget to rows (cap MAX_TABULAR_ROWS) and closes
@@ -884,7 +1027,9 @@ async fn cmd_inspect(
         return Ok(());
     }
 
-    let result = inspect::inspect_document(&path_str, styles, media, annots, ids, coords, bboxes)?;
+    let result = inspect::inspect_document(
+        &path_str, styles, media, annots, ids, coords, bboxes, &surface,
+    )?;
     let result =
         budget_enforcer::enforce_inspect_budget(result).unwrap_or_else(|fallback| fallback);
     let result = budget_enforcer::stamp_envelope(result);
@@ -1492,6 +1637,22 @@ async fn cmd_apply(
         println!("{}", serde_json::to_string_pretty(&result)?);
     }
 
+    // Wave E3 (defect H3 / INV-2): a refusal must be visible to scripted
+    // consumers in BOTH modes — the envelope is printed first (above), then
+    // exit 1 when the envelope signals refusal: `success` explicitly false
+    // OR `accepted` explicitly false (a MISSING key is not a refusal).
+    // This covers executor refusals (accepted=false, e.g. OOX-E-081 /
+    // PDF-E-001), the E1 unknown-field refusals (success=false, no `status`
+    // key, GP-E-012), and the degenerate accepted-but-empty-output case
+    // (success=false, accepted=true).  Successful applies and successful
+    // previews carry accepted=true → exit 0; since Wave E4 a would-refuse
+    // op REFUSES in the preview too (accepted=false → exit 1).
+    let refused = matches!(result.get("success"), Some(serde_json::Value::Bool(false)))
+        || matches!(result.get("accepted"), Some(serde_json::Value::Bool(false)));
+    if refused {
+        std::process::exit(1);
+    }
+
     Ok(())
 }
 
@@ -1564,6 +1725,7 @@ async fn cmd_edit(
                 dry_run,
                 direct,
                 author,
+                None,
                 format_hint,
             )?
         }
@@ -1573,8 +1735,38 @@ async fn cmd_edit(
         ),
     };
     let result = budget_enforcer::stamp_envelope(result);
+    // Wave E3 (defect H3 / INV-2): ONE consistent refusal predicate covering
+    // every sugar envelope shape — the comment route's `status:"error"`
+    // envelope and the apply_tool-derived envelopes (`success:false` /
+    // `accepted:false`; a MISSING key is not a refusal).  A refusal exits 1
+    // in BOTH plain and JSON modes, after the envelope has been printed.
+    let refused = result["status"].as_str() == Some("error")
+        || matches!(result.get("success"), Some(serde_json::Value::Bool(false)))
+        || matches!(result.get("accepted"), Some(serde_json::Value::Bool(false)));
     if json {
         println!("{}", serde_json::to_string_pretty(&result)?);
+        if refused {
+            std::process::exit(1);
+        }
+    } else if refused {
+        // Wave A4 (audit V3, INV-2): a refusal must be visible WITHOUT
+        // --json too — print the registry diagnostics on stderr and exit
+        // non-zero; the pre-A4 sugar hard-bailed, the envelope must not be
+        // silently swallowed by the non-JSON display path.
+        eprintln!("edit: {} on {} — refused", kind, path.display());
+        if let Some(diags) = result["diagnostics"].as_array() {
+            for d in diags {
+                eprintln!(
+                    "  [{}] {}: {}",
+                    d["severity"].as_str().unwrap_or("?"),
+                    d["code"].as_str().unwrap_or("?"),
+                    d["message"].as_str().unwrap_or("")
+                );
+            }
+        }
+        std::process::exit(1);
+    } else if let Some(out) = result["output_path"].as_str() {
+        eprintln!("edit: {} on {} → {}", kind, path.display(), out);
     } else {
         eprintln!("edit: {} on {}", kind, path.display());
     }
@@ -1636,23 +1828,39 @@ async fn cmd_annotate(path: &std::path::Path, dpi: u32, json: bool) -> Result<()
     Ok(())
 }
 
+/// The result of mapping the MCP `inspect_document` `detail` level (plus
+/// explicit args) onto inspect feature flags + the B1 content-surface level.
+///
+/// `recognized` is `false` when the `detail` string was not a known level; the
+/// caller must then emit a `GP-W-317` warning diagnostic (B1: never degrade
+/// silently). `detail_level` is the parsed [`inspect::DetailLevel`] (unknown
+/// levels degrade to [`inspect::DetailLevel::Summary`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InspectDetailMapping {
+    pub styles: bool,
+    pub media: bool,
+    pub annots: bool,
+    pub ids: bool,
+    pub coords: bool,
+    pub bboxes: bool,
+    pub detail_level: inspect::DetailLevel,
+    pub recognized: bool,
+}
+
 /// Map the MCP `inspect_document` `detail` level (plus explicit args) onto the
 /// inspect feature flags (R26.5-7: honor `detail` instead of discarding it).
 ///
 /// - `"summary"` (default): structural summary only.
-/// - `"ids"`: summary + element IDs (`--ids`).
-/// - `"full"` / `"detailed"`: `--ids` + styles + media + coordinates.
-/// - Unknown levels degrade to `"summary"`; the registry template for that is
-///   `GP-W-317`, but this pure mapping has no diagnostic channel, so the
-///   degradation is silent by design.
+/// - `"ids"` (legacy): summary + element IDs (`--ids`), no content surface.
+/// - `"full"` / `"detailed"` / `"feature"`: `--ids` + styles + media +
+///   coordinates, AND the B1 content surface (`detail_level = Full`).
+/// - Unknown levels degrade to `"summary"` but set `recognized = false` so the
+///   caller emits `GP-W-317` (B1: honest degradation, never silent).
 ///
 /// Explicit boolean args (`styles`, `media`, `annots`, `ids`, `coords`,
 /// `bboxes`) and `features[]` entries are always honored (OR'd on top of the
 /// detail level), matching the previous handler behavior.
-pub(crate) fn inspect_detail_flags(
-    detail: &str,
-    args: &serde_json::Value,
-) -> (bool, bool, bool, bool, bool, bool) {
+pub(crate) fn inspect_detail_flags(detail: &str, args: &serde_json::Value) -> InspectDetailMapping {
     let flag = |key: &str| {
         args.get(key).and_then(|v| v.as_bool()).unwrap_or(false)
             || args
@@ -1661,19 +1869,127 @@ pub(crate) fn inspect_detail_flags(
                 .map(|a| a.iter().any(|x| x.as_str() == Some(key)))
                 .unwrap_or(false)
     };
-    let (d_styles, d_media, d_annots, d_ids, d_coords) = match detail {
-        "ids" => (false, false, false, true, false),
-        "full" | "detailed" => (true, true, false, true, true),
-        _ => (false, false, false, false, false),
+    let (d_styles, d_media, d_annots, d_ids, d_coords, detail_level, recognized) = match detail {
+        "summary" => (
+            false,
+            false,
+            false,
+            false,
+            false,
+            inspect::DetailLevel::Summary,
+            true,
+        ),
+        // Legacy MCP level: structure + element IDs, no content surface.
+        "ids" => (
+            false,
+            false,
+            false,
+            true,
+            false,
+            inspect::DetailLevel::Summary,
+            true,
+        ),
+        // full / detailed / feature all turn on the B1 content surface.
+        "full" | "detailed" | "feature" => (
+            true,
+            true,
+            false,
+            true,
+            true,
+            inspect::DetailLevel::Full,
+            true,
+        ),
+        // Unknown: degrade to summary, but flag it so the caller warns (GP-W-317).
+        _ => (
+            false,
+            false,
+            false,
+            false,
+            false,
+            inspect::DetailLevel::Summary,
+            false,
+        ),
     };
-    (
-        d_styles || flag("styles"),
-        d_media || flag("media"),
-        d_annots || flag("annots"),
-        d_ids || flag("ids"),
-        d_coords || flag("coords"),
-        flag("bboxes"),
-    )
+    InspectDetailMapping {
+        styles: d_styles || flag("styles"),
+        media: d_media || flag("media"),
+        annots: d_annots || flag("annots"),
+        ids: d_ids || flag("ids"),
+        coords: d_coords || flag("coords"),
+        bboxes: flag("bboxes"),
+        detail_level,
+        recognized,
+    }
+}
+
+/// JSON type name for honest error messages (extraction refusals).
+fn json_type_name(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
+}
+
+/// Normalize the MCP `apply_patch` `ops` argument into a JSON array of
+/// PatchOp objects (Wave E2 / defect H2).
+///
+/// Accepts BOTH wire encodings — each entry is either an op **object**
+/// (`{"op": ...}`) or a JSON-encoded op **string** — and hard-errors on any
+/// other entry type (number/bool/null/array), or on a string that encodes a
+/// non-object, naming the index and the JSON type.  Entries are NEVER
+/// silently dropped (INV-2): the pre-H2 handler filtered the array to string
+/// elements only, so object-form ops vanished and the call reported success
+/// while applying nothing (report 06 N1).
+///
+/// The `Err(String)` propagates as a JSON-RPC-level error — an honest
+/// refusal, never a success-shaped response.  On `Ok`, the returned values
+/// are re-serialized by the caller into the `ops_json` string consumed by
+/// [`apply_tool::apply_patch`], so the strict payload validation (Wave E1,
+/// GP-E-012) and the executor run through the shared parse site unchanged.
+fn extract_apply_patch_ops(ops_arg: &serde_json::Value) -> Result<Vec<serde_json::Value>, String> {
+    let Some(arr) = ops_arg.as_array() else {
+        return Err(
+            "missing required field: ops (array of PatchOp objects or JSON-encoded op strings)"
+                .to_string(),
+        );
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for (i, element) in arr.iter().enumerate() {
+        match element {
+            // Object form: the natural wire shape — normalized as itself.
+            serde_json::Value::Object(_) => out.push(element.clone()),
+            // String form: parse the embedded JSON; it MUST yield an object.
+            serde_json::Value::String(s) => match serde_json::from_str::<serde_json::Value>(s) {
+                Ok(parsed @ serde_json::Value::Object(_)) => out.push(parsed),
+                Ok(other) => {
+                    return Err(format!(
+                        "ops[{}]: JSON string entry must encode an op object, got {}",
+                        i,
+                        json_type_name(&other)
+                    ));
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "ops[{}]: JSON string entry is not valid JSON: {}",
+                        i, e
+                    ));
+                }
+            },
+            // Anything else: honest refusal naming index + type — never dropped.
+            other => {
+                return Err(format!(
+                    "ops[{}]: expected a PatchOp object or a JSON-encoded op string, got {}",
+                    i,
+                    json_type_name(other)
+                ));
+            }
+        }
+    }
+    Ok(out)
 }
 
 async fn cmd_serve(transport: &str, port: u16) -> Result<()> {
@@ -1694,16 +2010,65 @@ async fn cmd_serve(transport: &str, port: u16) -> Result<()> {
                         .as_str()
                         .ok_or_else(|| "missing required field: path".to_string())?
                         .to_string();
-                    // R26.5-7: `detail` is honored, not discarded.
+                    // R26.5-7: `detail` is honored, not discarded. B1: the
+                    // mapping also resolves the content-surface level and flags
+                    // an unrecognized level so we can warn (never silent).
                     let detail = args["detail"].as_str().unwrap_or("summary");
-                    let (styles, media, annots, ids, coords, bboxes) =
-                        inspect_detail_flags(detail, &args);
+                    let mapping = inspect_detail_flags(detail, &args);
+                    // B1: `export` writes the full content surface to a file and
+                    // returns summary + export metadata (stdout stays small).
+                    if let Some(export_path) = args.get("export").and_then(|v| v.as_str()) {
+                        let result = inspect::export_document(
+                            &path,
+                            export_path,
+                            mapping.styles,
+                            mapping.media,
+                            mapping.annots,
+                            mapping.ids,
+                            mapping.coords,
+                            mapping.bboxes,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        return Ok(budget_enforcer::stamp_envelope(result));
+                    }
+                    let surface = inspect::SurfaceOptions {
+                        enabled: matches!(mapping.detail_level, inspect::DetailLevel::Full),
+                        max_elements: args
+                            .get("max_elements")
+                            .and_then(|v| v.as_u64())
+                            .map(|v| v as usize),
+                        offset: args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+                    };
                     let result = inspect::inspect_document(
-                        &path, styles, media, annots, ids, coords, bboxes,
+                        &path,
+                        mapping.styles,
+                        mapping.media,
+                        mapping.annots,
+                        mapping.ids,
+                        mapping.coords,
+                        mapping.bboxes,
+                        &surface,
                     )
                     .map_err(|e| e.to_string())?;
-                    let result = budget_enforcer::enforce_inspect_budget(result)
+                    let mut result = budget_enforcer::enforce_inspect_budget(result)
                         .unwrap_or_else(|fallback| fallback);
+                    // B1: an unrecognized `detail` level degrades to summary but
+                    // must be honest — emit GP-W-317 (never a silent degrade).
+                    if !mapping.recognized {
+                        let diag = gp_core::diagnostics::Diagnostic::new(
+                            "GP-W-317",
+                            gp_core::diagnostics::Severity::Warning,
+                            format!(
+                                "inspect detail level '{}' not recognized; degrading to summary",
+                                detail
+                            ),
+                        );
+                        let diag_val = serde_json::to_value(&diag).unwrap_or_default();
+                        match result.get_mut("diagnostics").and_then(|d| d.as_array_mut()) {
+                            Some(arr) => arr.push(diag_val),
+                            None => result["diagnostics"] = serde_json::json!([diag_val]),
+                        }
+                    }
                     Ok(budget_enforcer::stamp_envelope(result))
                 }
                 "render_document" => {
@@ -1805,16 +2170,21 @@ async fn cmd_serve(transport: &str, port: u16) -> Result<()> {
                         .as_str()
                         .ok_or_else(|| "missing required field: path".to_string())?
                         .to_string();
-                    let ops = args["ops"]
-                        .as_array()
-                        .ok_or_else(|| {
-                            "missing required field: ops (array of JSON strings)".to_string()
-                        })?
-                        .iter()
-                        .filter_map(|v| v.as_str().map(String::from))
-                        .collect::<Vec<_>>();
+                    // Wave E2 (defect H2): accept BOTH ops encodings — op
+                    // objects and JSON-encoded op strings — and hard-error on
+                    // anything else, naming the index.  Entries are never
+                    // silently dropped (INV-2).  The normalized array is
+                    // re-serialized and flows through the SAME strict parse
+                    // site as the CLI `apply` verb (`apply_tool::apply_patch`
+                    // → `parse_ops_strict`), so GP-E-012 refusals and real
+                    // applications behave identically on both surfaces.
+                    let ops = extract_apply_patch_ops(&args["ops"])?;
                     let ops_json = serde_json::to_string(&ops)
                         .map_err(|e| format!("ops serialization failed: {}", e))?;
+                    // Default true = preview (owner decision D27, C14/v1.6 —
+                    // project_concept.md §16: "dry_run defaults to true with a
+                    // ≤20-op preview on apply_patch/edit_*"); pass
+                    // dry_run:false to commit.
                     let dry_run = args["dry_run"].as_bool().unwrap_or(true);
                     let direct = args["direct"].as_bool().unwrap_or(false);
                     let author = args["author"].as_str().unwrap_or("agent").to_string();
@@ -2182,93 +2552,47 @@ async fn cmd_serve(transport: &str, port: u16) -> Result<()> {
                         .map(|s| s.to_string());
                     let dry_run = args["dry_run"].as_bool().unwrap_or(false);
 
-                    let bytes = read_document_bytes(&path)
-                        .map_err(|e| format!("failed to read {}: {}", path, e))?;
-                    let ext = path.to_lowercase();
-
-                    let comment = gp_core::ir::Comment {
-                        id: gp_core::ir::ElementId::from_str("comment:0"),
-                        comment_id: uuid::Uuid::new_v4().as_u128().to_string(),
-                        author,
-                        date: Some(chrono::Utc::now().to_rfc3339()),
-                        initials,
-                        content: vec![gp_core::ir::SectionItem::Paragraph(
-                            gp_core::ir::Paragraph {
-                                id: gp_core::ir::ElementId::from_str("p:0"),
-                                runs: vec![gp_core::ir::Run {
-                                    id: gp_core::ir::ElementId::from_str("r:0"),
-                                    text,
-                                    bold: None,
-                                    italic: None,
-                                    font_name: None,
-                                    font_size_pt: None,
-                                    underline: None,
-                                    strikethrough: None,
-                                    style_name: None,
-                                    drawings: Vec::new(),
-                                }],
-                                page_number: None,
-                                style_name: None,
-                                numbering_info: None,
-                                hyperlinks: vec![],
-                            },
-                        )],
-                    };
-
-                    let element_id_elem = gp_core::ir::ElementId::from_str(&element_id);
-
-                    let result: Result<serde_json::Value, String> = if ext.ends_with(".docx") {
-                        adapters_ooxml::comment_writer::add_comment_to_docx(
-                            &bytes,
-                            &comment,
-                            &element_id_elem,
-                            dry_run,
-                        )
-                        .map(|res| {
-                            serde_json::json!({
-                                "status": "ok",
-                                "comment_id": res.comment_id,
-                                "path": path,
-                                "dry_run": dry_run,
-                                "changed_parts": res.changed_parts,
-                                "ir_diff": res.ir_diff,
-                                "format": res.format,
+                    // Wave A4 (audit V3): the MCP surface shares ONE
+                    // implementation with the CLI `edit --kind comment`
+                    // sugar — `sugar_edits::edit_comment` computes the
+                    // comment-modified bytes, validates them, persists the
+                    // `<stem>.edited.<ext>` sidecar and reports
+                    // `output_path` (the pre-A4 arm computed the bytes and
+                    // dropped them; A1's refusal guards are replaced by that
+                    // real persistence).  A refusal (status=error) becomes a
+                    // JSON-RPC error so the tool result is honestly
+                    // `isError` — never a silent status:ok on an unchanged
+                    // file.
+                    let format_hint = std::path::Path::new(&path)
+                        .extension()
+                        .and_then(|e| e.to_str());
+                    let result = sugar_edits::edit_comment(
+                        &path,
+                        &text,
+                        &element_id,
+                        dry_run,
+                        false,
+                        &author,
+                        initials.as_deref(),
+                        format_hint,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    if result.get("status").and_then(|s| s.as_str()) == Some("error") {
+                        let msgs: Vec<String> = result["diagnostics"]
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .map(|d| {
+                                        let code = d["code"].as_str().unwrap_or("?");
+                                        let msg = d["message"].as_str().unwrap_or("");
+                                        format!("{}: {}", code, msg)
+                                    })
+                                    .collect()
                             })
-                        })
-                        .map_err(|diags| {
-                            let msgs: Vec<_> = diags.iter().map(|d| d.message.clone()).collect();
-                            msgs.join("; ")
-                        })
-                    } else if ext.ends_with(".odt") {
-                        adapters_odf::comment_writer::add_comment_to_odt(
-                            &bytes,
-                            &comment,
-                            &element_id_elem,
-                            dry_run,
-                        )
-                        .map(|res| {
-                            serde_json::json!({
-                                "status": "ok",
-                                "comment_id": res.comment_id,
-                                "path": path,
-                                "dry_run": dry_run,
-                                "changed_parts": res.changed_parts,
-                                "ir_diff": res.ir_diff,
-                                "format": res.format,
-                            })
-                        })
-                        .map_err(|diags| {
-                            let msgs: Vec<_> = diags.iter().map(|d| d.message.clone()).collect();
-                            msgs.join("; ")
-                        })
-                    } else {
-                        return Err(format!(
-                            "unsupported format for comment write-back: {}",
-                            ext
-                        ));
-                    };
-
-                    Ok(budget_enforcer::stamp_envelope(result?))
+                            .unwrap_or_else(|| vec!["comment write-back refused".to_string()]);
+                        return Err(msgs.join("; "));
+                    }
+                    Ok(budget_enforcer::stamp_envelope(result))
                 }
                 "list_annotations" => {
                     let path = args["path"]
@@ -2568,7 +2892,7 @@ async fn cmd_serve(transport: &str, port: u16) -> Result<()> {
 
                     let bytes = read_document_bytes(&path)
                         .map_err(|e| format!("failed to read {}: {}", path, e))?;
-                    let diagnostics = adapters_ooxml::opc_validate::validate_package_bytes(&bytes);
+                    let diagnostics = validate_document_bytes(std::path::Path::new(&path), &bytes);
 
                     let errors: Vec<_> = diagnostics
                         .iter()
@@ -3126,10 +3450,32 @@ fn cmd_open(
     }
 }
 
+/// Route document bytes to the format-appropriate structural validator.
+///
+/// ODF packages (`.odt`/`.ods`/`.odp`) go to `adapters_odf::validate`
+/// (mirrors the comment write-back routing in `sugar_edits` and the create
+/// self-gate in `engines::create_gate`); every other extension keeps the
+/// OOXML `opc_validate` path unchanged, so non-zip / undetectable inputs
+/// behave exactly as before — each validator reports its own honest errors.
+fn validate_document_bytes(
+    path: &std::path::Path,
+    bytes: &[u8],
+) -> Vec<gp_core::diagnostics::Diagnostic> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "odt" | "ods" | "odp" => adapters_odf::validate::validate_package_bytes(bytes),
+        _ => adapters_ooxml::opc_validate::validate_package_bytes(bytes),
+    }
+}
+
 fn cmd_validate(path: &std::path::Path, json: bool) -> Result<()> {
     let bytes = read_document_bytes(path)
         .with_context(|| format!("failed to read file: {}", path.display()))?;
-    let diagnostics = adapters_ooxml::opc_validate::validate_package_bytes(&bytes);
+    let diagnostics = validate_document_bytes(path, &bytes);
 
     let errors: Vec<&gp_core::diagnostics::Diagnostic> = diagnostics
         .iter()
@@ -3497,42 +3843,256 @@ mod tests {
     }
 
     /// R26.5-7: detail → inspect feature-flag mapping for the MCP
-    /// `inspect_document` handler.
+    /// `inspect_document` handler. B1: the mapping also resolves the
+    /// content-surface level (`detail_level`) and flags an unrecognized level
+    /// (`recognized = false` → GP-W-317), so degradation is never silent.
     #[test]
     fn test_inspect_detail_flags_mapping() {
         use super::inspect_detail_flags;
-        // (styles, media, annots, ids, coords, bboxes)
+        use crate::inspect::DetailLevel;
         let empty = serde_json::json!({});
+
+        // summary: no flags, Summary level, recognized.
+        let m = inspect_detail_flags("summary", &empty);
         assert_eq!(
-            inspect_detail_flags("summary", &empty),
+            (m.styles, m.media, m.annots, m.ids, m.coords, m.bboxes),
             (false, false, false, false, false, false)
         );
-        // default when detail absent behaves like summary
+        assert_eq!(m.detail_level, DetailLevel::Summary);
+        assert!(m.recognized);
+
+        // legacy "ids": summary + element IDs, no surface, recognized.
+        let m = inspect_detail_flags("ids", &empty);
         assert_eq!(
-            inspect_detail_flags("summary", &empty),
-            inspect_detail_flags("anything-unknown", &empty)
-        );
-        assert_eq!(
-            inspect_detail_flags("ids", &empty),
+            (m.styles, m.media, m.annots, m.ids, m.coords, m.bboxes),
             (false, false, false, true, false, false)
         );
+        assert_eq!(m.detail_level, DetailLevel::Summary);
+        assert!(m.recognized);
+
+        // full: styles+media+ids+coords, Full surface level, recognized.
+        let full = inspect_detail_flags("full", &empty);
         assert_eq!(
-            inspect_detail_flags("full", &empty),
+            (
+                full.styles,
+                full.media,
+                full.annots,
+                full.ids,
+                full.coords,
+                full.bboxes
+            ),
             (true, true, false, true, true, false)
         );
+        assert_eq!(full.detail_level, DetailLevel::Full);
+        assert!(full.recognized);
+
+        // "detailed" and "feature" are aliases of "full".
+        assert_eq!(inspect_detail_flags("detailed", &empty), full);
+        assert_eq!(inspect_detail_flags("feature", &empty), full);
+
+        // Unknown: degrades to summary flags BUT recognized = false (the
+        // caller emits GP-W-317 — never a silent degrade).
+        let m = inspect_detail_flags("anything-unknown", &empty);
         assert_eq!(
-            inspect_detail_flags("detailed", &empty),
-            inspect_detail_flags("full", &empty)
+            (m.styles, m.media, m.annots, m.ids, m.coords, m.bboxes),
+            (false, false, false, false, false, false)
         );
+        assert_eq!(m.detail_level, DetailLevel::Summary);
+        assert!(!m.recognized);
+
         // Explicit booleans and features[] are honored at any detail level.
         let explicit = serde_json::json!({
             "bboxes": true,
             "annots": true,
             "features": ["media"]
         });
+        let m = inspect_detail_flags("ids", &explicit);
         assert_eq!(
-            inspect_detail_flags("ids", &explicit),
+            (m.styles, m.media, m.annots, m.ids, m.coords, m.bboxes),
             (false, true, true, true, false, true)
         );
+    }
+
+    /// Build a minimal but valid ODS package (mimetype first/stored, manifest
+    /// with an entry per part, well-formed XML) — same shape as
+    /// `adapters_odf::validate`'s own test fixture.
+    fn minimal_odf_bytes() -> Vec<u8> {
+        use std::io::{Cursor, Write};
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut cursor);
+            let opts: zip::write::FileOptions<'static, ()> = zip::write::FileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            w.start_file("mimetype", opts).unwrap();
+            w.write_all(b"application/vnd.oasis.opendocument.spreadsheet")
+                .unwrap();
+            let xml_opts: zip::write::FileOptions<'static, ()> = zip::write::FileOptions::default();
+            w.start_file("META-INF/manifest.xml", xml_opts).unwrap();
+            w.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.2">
+<manifest:file-entry manifest:full-path="/" manifest:media-type="application/vnd.oasis.opendocument.spreadsheet"/>
+<manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>
+</manifest:manifest>"#,
+            )
+            .unwrap();
+            w.start_file("content.xml", xml_opts).unwrap();
+            w.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"/>"#,
+            )
+            .unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    /// The validate routing (audit §11.4 item 2): ODF extensions route to
+    /// `adapters_odf::validate` (clean on a valid ODF package), every other
+    /// extension keeps the OOXML `opc_validate` path (which reports its
+    /// orphan-part errors on ODF bytes — the pre-fix behaviour, asserted here
+    /// only to prove the two validators are genuinely distinct routes).
+    #[test]
+    fn test_validate_document_bytes_routing() {
+        let bytes = minimal_odf_bytes();
+
+        // ODF extension → ODF validator: the minimal package is clean.
+        for name in ["doc.odt", "doc.ods", "doc.odp", "DOC.ODT"] {
+            let diags = super::validate_document_bytes(std::path::Path::new(name), &bytes);
+            let codes: Vec<&str> = diags.iter().map(|d| d.code.as_str()).collect();
+            assert!(
+                diags.is_empty(),
+                "validate({}) should be clean, got {:?}",
+                name,
+                codes
+            );
+        }
+
+        // Non-ODF extension → OOXML validator: same bytes now surface the
+        // OOXML orphan-part misread (proves routing, not validator luck).
+        let diags = super::validate_document_bytes(std::path::Path::new("doc.docx"), &bytes);
+        assert!(
+            !diags.is_empty(),
+            "the OOXML validator must still run on non-ODF extensions"
+        );
+        assert!(
+            diags.iter().all(|d| d.code.starts_with("OOX-")),
+            "docx routing must stay on the OOXML validator: {:?}",
+            diags.iter().map(|d| &d.code).collect::<Vec<_>>()
+        );
+
+        // No extension → unchanged behaviour: OOXML validator.
+        let diags = super::validate_document_bytes(std::path::Path::new("doc"), &bytes);
+        assert!(
+            diags.iter().all(|d| d.code.starts_with("OOX-")),
+            "extension-less inputs keep the OOXML path: {:?}",
+            diags.iter().map(|d| &d.code).collect::<Vec<_>>()
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // Wave E2 (defect H2): MCP apply_patch ops extraction.
+    // -----------------------------------------------------------------
+
+    /// Object-form entries are normalized as themselves (the natural wire
+    /// shape — pre-H2 these silently vanished).
+    #[test]
+    fn test_extract_apply_patch_ops_object_entry_normalized() {
+        let ops = serde_json::json!([
+            {"op": "set_cell_value", "cell": "A1", "value": "x"},
+            {"op": "replace_text", "elem": "id-1", "old": "a", "new": "b"}
+        ]);
+        let out = super::extract_apply_patch_ops(&ops).expect("objects must be accepted");
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0], ops[0]);
+        assert_eq!(out[1], ops[1]);
+    }
+
+    /// String-form entries carrying valid op-object JSON are parsed and
+    /// normalized to objects.
+    #[test]
+    fn test_extract_apply_patch_ops_string_entry_normalized() {
+        let ops = serde_json::json!([r#"{"op": "set_cell_value", "cell": "A1", "value": "x"}"#]);
+        let out = super::extract_apply_patch_ops(&ops).expect("op strings must be accepted");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["op"], "set_cell_value");
+        assert_eq!(out[0]["cell"], "A1");
+        assert_eq!(out[0]["value"], "x");
+    }
+
+    /// A string entry encoding a NON-object is refused, naming the index and
+    /// the JSON type it encoded (never silently dropped).
+    #[test]
+    fn test_extract_apply_patch_ops_string_encoding_non_object_refused() {
+        let ops = serde_json::json!([
+            {"op": "set_cell_value", "cell": "A1", "value": "x"},
+            "42"
+        ]);
+        let err = super::extract_apply_patch_ops(&ops).expect_err("must refuse");
+        assert!(err.contains("ops[1]"), "error must name the index: {}", err);
+        assert!(
+            err.contains("must encode an op object") && err.contains("number"),
+            "error must name the encoded JSON type: {}",
+            err
+        );
+    }
+
+    /// Non-object, non-string entries (number/bool/null/array) are refused,
+    /// naming the index AND the JSON type.
+    #[test]
+    fn test_extract_apply_patch_ops_junk_entries_refused_with_index_and_type() {
+        let cases: Vec<(serde_json::Value, &str)> = vec![
+            (serde_json::json!(7), "number"),
+            (serde_json::json!(true), "boolean"),
+            (serde_json::Value::Null, "null"),
+            (serde_json::json!([]), "array"),
+        ];
+        for (junk, type_name) in cases {
+            let ops =
+                serde_json::json!([{"op": "set_cell_value", "cell": "A1", "value": "x"}, junk]);
+            let err = super::extract_apply_patch_ops(&ops)
+                .expect_err(&format!("must refuse {}", type_name));
+            assert!(err.contains("ops[1]"), "error must name the index: {}", err);
+            assert!(
+                err.contains(type_name),
+                "error must name the JSON type '{}': {}",
+                type_name,
+                err
+            );
+            assert!(
+                err.contains("expected a PatchOp object or a JSON-encoded op string"),
+                "error must state the accepted encodings: {}",
+                err
+            );
+        }
+    }
+
+    /// An empty array is a valid (empty) op list.
+    #[test]
+    fn test_extract_apply_patch_ops_empty_array_ok() {
+        let out = super::extract_apply_patch_ops(&serde_json::json!([])).expect("empty array ok");
+        assert!(out.is_empty());
+    }
+
+    /// Missing or non-array `ops` keeps the missing-field error (wording now
+    /// reflects BOTH accepted encodings).
+    #[test]
+    fn test_extract_apply_patch_ops_missing_or_not_array() {
+        for arg in [
+            serde_json::Value::Null,
+            serde_json::json!("oops"),
+            serde_json::json!({"op": "set_cell_value"}),
+        ] {
+            let err = super::extract_apply_patch_ops(&arg).expect_err("must refuse");
+            assert!(
+                err.contains("missing required field: ops"),
+                "must keep the missing-field error: {}",
+                err
+            );
+            assert!(
+                err.contains("PatchOp objects or JSON-encoded op strings"),
+                "wording must reflect both encodings: {}",
+                err
+            );
+        }
     }
 }

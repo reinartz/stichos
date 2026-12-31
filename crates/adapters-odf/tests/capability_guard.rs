@@ -98,6 +98,66 @@ fn odp_fixture() -> Vec<u8> {
     build_odf(MIME_ODP, &[("content.xml", ODP_CONTENT)])
 }
 
+/// A meta.xml part in the spec shape (terms nested in `<office:meta>`,
+/// as pandoc/LibreOffice emit) — the C2 core-properties read fixtures.
+const META_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-meta xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:meta="urn:oasis:names:tc:opendocument:xmlns:meta:1.0" xmlns:dc="http://purl.org/dc/elements/1.1/" office:version="1.2">
+  <office:meta>
+    <meta:generator>stichos-guard</meta:generator>
+    <dc:title>Guard Meta Title</dc:title>
+    <dc:subject>Guard Subject</dc:subject>
+    <meta:keyword>guard-keyword</meta:keyword>
+    <meta:initial-creator>First Guard</meta:initial-creator>
+    <dc:creator>ZZGuardAuthor</dc:creator>
+    <meta:creation-date>2026-01-01T00:00:00</meta:creation-date>
+    <dc:date>2026-01-02T00:00:00</dc:date>
+  </office:meta>
+</office:document-meta>"#;
+
+fn odt_meta_fixture() -> Vec<u8> {
+    build_odf(
+        MIME_ODT,
+        &[
+            ("content.xml", ODT_CONTENT),
+            ("styles.xml", ODT_STYLES),
+            ("meta.xml", META_XML),
+        ],
+    )
+}
+
+fn ods_meta_fixture() -> Vec<u8> {
+    build_odf(
+        MIME_ODS,
+        &[("content.xml", ODS_CONTENT), ("meta.xml", META_XML)],
+    )
+}
+
+fn odp_meta_fixture() -> Vec<u8> {
+    build_odf(
+        MIME_ODP,
+        &[("content.xml", ODP_CONTENT), ("meta.xml", META_XML)],
+    )
+}
+
+/// A `SetCoreProps` op carrying only the given title/subject operands
+/// (the C2 probes; every other operand stays None).
+fn set_core_props(title: Option<&str>, subject: Option<&str>) -> PatchOp {
+    PatchOp::SetCoreProps {
+        title: title.map(str::to_string),
+        creator: None,
+        subject: subject.map(str::to_string),
+        description: None,
+        keywords: None,
+        category: None,
+        last_modified_by: None,
+        revision: None,
+        created: None,
+        modified: None,
+        last_printed: None,
+        language: None,
+    }
+}
+
 fn format_type(format: &str) -> FormatType {
     match format {
         "odt" => FormatType::Odt,
@@ -305,6 +365,7 @@ fn probe_odt_tables_write() {
             row: 0,
             col: 0,
             content: "ZZGuardCell".to_string(),
+            runs: None,
         }],
         "odt.tables write (docx_set_table_cell)",
     );
@@ -328,6 +389,7 @@ fn probe_odt_rich_text_write() {
                 italic: false,
                 font_name: Some("Inter".to_string()),
                 font_size_pt: Some(11.0),
+                ..Default::default()
             },
         }],
         "odt.rich_text write (set_run_props)",
@@ -569,6 +631,56 @@ fn probe_odp_text_write() {
     );
 }
 
+/// C2 core_properties write: the base fixtures carry NO meta.xml, so the
+/// first op exercises the CREATE path (part + manifest wiring, spec
+/// `<office:meta>` container); the second op exercises the MERGE path on
+/// the created part (unrelated terms survive, the first write persists).
+fn probe_core_properties_write(format: &str, src: Vec<u8>) {
+    let label = format!("{format}.core_properties write");
+    let created = guard_write(
+        format,
+        &src,
+        &[set_core_props(Some("ZZGuardTitle"), None)],
+        &format!("{label} (create meta.xml)"),
+    );
+    let meta = part(&created, "meta.xml");
+    assert!(
+        meta.contains("<dc:title>ZZGuardTitle</dc:title>"),
+        "{label} create: {meta}"
+    );
+    assert!(
+        meta.contains("<office:meta>"),
+        "{label} create: spec container missing: {meta}"
+    );
+    let merged = guard_write(
+        format,
+        &created,
+        &[set_core_props(None, Some("ZZGuardSubject"))],
+        &format!("{label} (merge meta.xml)"),
+    );
+    let meta2 = part(&merged, "meta.xml");
+    assert!(
+        meta2.contains("<dc:subject>ZZGuardSubject</dc:subject>"),
+        "{label} merge: {meta2}"
+    );
+    assert!(
+        meta2.contains("<dc:title>ZZGuardTitle</dc:title>"),
+        "{label} merge lost the first write: {meta2}"
+    );
+}
+
+fn probe_odt_core_properties_write() {
+    probe_core_properties_write("odt", odt_fixture());
+}
+
+fn probe_ods_core_properties_write() {
+    probe_core_properties_write("ods", ods_fixture());
+}
+
+fn probe_odp_core_properties_write() {
+    probe_core_properties_write("odp", odp_fixture());
+}
+
 // ---------------------------------------------------------------------------
 // Read probes — one per claimed read direction
 // ---------------------------------------------------------------------------
@@ -742,6 +854,71 @@ fn probe_odp_slides_read() {
     );
 }
 
+/// C2 core_properties read: meta.xml (spec shape — terms nested in
+/// `<office:meta>`) surfaces through the format reader's properties.
+fn probe_core_properties_read(format: &str) {
+    let src = match format {
+        "odt" => odt_meta_fixture(),
+        "ods" => ods_meta_fixture(),
+        "odp" => odp_meta_fixture(),
+        other => panic!("unknown ODF format `{other}`"),
+    };
+    let pkg = parse_odf(&src).expect("package parses");
+    let props = match format {
+        "odt" => {
+            let rr = read_odt(&pkg).expect("read_odt ok");
+            let doc: Document = serde_json::from_slice(&rr.ir).expect("document");
+            doc.properties
+        }
+        "ods" => {
+            let rr = read_ods(&pkg).expect("read_ods ok");
+            let ss: Spreadsheet = serde_json::from_slice(&rr.ir).expect("spreadsheet");
+            ss.properties
+        }
+        _ => {
+            let rr = read_odp(&pkg).expect("read_odp ok");
+            let pres: Presentation = serde_json::from_slice(&rr.ir).expect("presentation");
+            pres.core_props
+        }
+    };
+    let props = props.unwrap_or_else(|| panic!("{format}.core_properties read: None"));
+    assert_eq!(
+        props.title.as_deref(),
+        Some("Guard Meta Title"),
+        "{props:?}"
+    );
+    assert_eq!(props.subject.as_deref(), Some("Guard Subject"), "{props:?}");
+    // dc:creator wins over meta:initial-creator (collected separately).
+    assert_eq!(props.creator.as_deref(), Some("ZZGuardAuthor"), "{props:?}");
+    assert_eq!(
+        props.keywords.as_deref(),
+        Some("guard-keyword"),
+        "{props:?}"
+    );
+    assert_eq!(
+        props.created.as_deref(),
+        Some("2026-01-01T00:00:00"),
+        "{props:?}"
+    );
+    assert_eq!(
+        props.modified.as_deref(),
+        Some("2026-01-02T00:00:00"),
+        "{props:?}"
+    );
+}
+
+fn probe_odt_core_properties_read() {
+    probe_core_properties_read("odt");
+}
+
+fn probe_ods_core_properties_read() {
+    probe_core_properties_read("ods");
+}
+
+fn probe_odp_core_properties_read() {
+    probe_core_properties_read("odp");
+}
+
 // ---------------------------------------------------------------------------
 // Probe tables
 // ---------------------------------------------------------------------------
@@ -759,6 +936,9 @@ fn write_probe(format: &str, feature: &str) -> Option<fn()> {
         ("ods", "cell_comments") => Some(probe_ods_cell_comments_write),
         ("odp", "shape_ops") => Some(probe_odp_shape_ops_write),
         ("odp", "text") => Some(probe_odp_text_write),
+        ("odt", "core_properties") => Some(probe_odt_core_properties_write),
+        ("ods", "core_properties") => Some(probe_ods_core_properties_write),
+        ("odp", "core_properties") => Some(probe_odp_core_properties_write),
         _ => None,
     }
 }
@@ -775,6 +955,9 @@ fn read_probe(format: &str, feature: &str) -> Option<fn()> {
         ("ods", "formulas") => Some(probe_ods_formulas_read),
         ("ods", "cell_comments") => Some(probe_ods_cell_comments_read),
         ("odp", "slides") => Some(probe_odp_slides_read),
+        ("odt", "core_properties") => Some(probe_odt_core_properties_read),
+        ("ods", "core_properties") => Some(probe_ods_core_properties_read),
+        ("odp", "core_properties") => Some(probe_odp_core_properties_read),
         _ => None,
     }
 }

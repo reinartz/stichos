@@ -3,7 +3,17 @@
 //!
 //! Converts CSV and Markdown pipe tables into a `gp_core::ir::Spreadsheet`
 //! with a header row, inferred per-column value types, and number formats.
-//! The resulting IR is consumed by the native xlsx/ods creation paths.
+//! The resulting IR is consumed by the native xlsx/ods creation paths — and
+//! since A3 (workplan 2026-12-30) by the native pptx creation path too, which
+//! renders the first sheet's grid (one slide per sheet) as a real DrawingML
+//! table.
+//!
+//! Delimiter sniffing (A3): the `csv` source type sniffs comma vs tab from
+//! the first non-empty line — tabs and no commas → tab-delimited — because
+//! `--source-content` carries no extension and there is no `tsv` source type.
+//! A comma anywhere on the first line pins the comma delimiter (embedded
+//! tabs are then data). This applies uniformly to every route consuming
+//! `parse_csv` (xlsx, ods, pptx).
 
 use gp_core::diagnostics::{Diagnostic, Severity};
 use gp_core::ir::{ElementId, FreezePanes, Sheet, SheetCell, SheetRow, Spreadsheet};
@@ -17,7 +27,7 @@ pub fn parse_csv(content: &[u8]) -> Result<Spreadsheet, Vec<Diagnostic>> {
             format!("CSV input is not valid UTF-8: {e}"),
         )]
     })?;
-    let rows = parse_csv_rows(text);
+    let rows = parse_csv_rows(text, sniff_delimiter(text));
     if rows.is_empty() {
         return Err(vec![Diagnostic::new(
             "ENG-E-021",
@@ -93,6 +103,9 @@ fn spreadsheet_from_rows(sheets: Vec<(String, Vec<Vec<String>>)>) -> Spreadsheet
                     style_name,
                     number_format,
                     rich: None,
+                    style: None,
+                    data_type: None,
+                    typed_value: None,
                 });
             }
             if !cells.is_empty() {
@@ -130,6 +143,9 @@ fn spreadsheet_from_rows(sheets: Vec<(String, Vec<Vec<String>>)>) -> Spreadsheet
             protection: None,
             page_setup: None,
             header_footer: None,
+            comments: vec![],
+            state: None,
+            tab_color: None,
         });
     }
 
@@ -138,6 +154,15 @@ fn spreadsheet_from_rows(sheets: Vec<(String, Vec<Vec<String>>)>) -> Spreadsheet
         ir_version_migration: None,
         sheets: out_sheets,
         defined_names: Vec::new(),
+        // C2: CSV/markdown-table imports carry no docProps/core.xml source —
+        // an honest null (the native create_xlsx path fills properties from
+        // the CLI flags instead).
+        properties: None,
+        // F3a (gap X2): CSV/markdown-table imports carry no charts/images —
+        // honest empties.
+        charts: Vec::new(),
+        orphan_charts: Vec::new(),
+        images: Vec::new(),
     }
 }
 
@@ -209,8 +234,22 @@ fn is_iso_date(s: &str) -> bool {
         && bytes[8..].iter().all(u8::is_ascii_digit)
 }
 
+/// Sniff the field delimiter from the first non-empty line: a tab on that
+/// line with no comma selects the tab delimiter (TSV); anything else stays
+/// comma (RFC 4180).  One-line content sniff — `--source-content` carries no
+/// extension and the CLI has no `tsv` source type.
+fn sniff_delimiter(text: &str) -> char {
+    let first_line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    if first_line.contains('\t') && !first_line.contains(',') {
+        '\t'
+    } else {
+        ','
+    }
+}
+
 /// Minimal RFC 4180 CSV parser (quoted fields, doubled quotes, CRLF).
-fn parse_csv_rows(text: &str) -> Vec<Vec<String>> {
+/// `delim` is the field separator (`sniff_delimiter` picks `,` or `\t`).
+fn parse_csv_rows(text: &str, delim: char) -> Vec<Vec<String>> {
     let mut rows = Vec::new();
     let mut row = Vec::new();
     let mut field = String::new();
@@ -232,7 +271,7 @@ fn parse_csv_rows(text: &str) -> Vec<Vec<String>> {
         } else {
             match c {
                 '"' if field.is_empty() => in_quotes = true,
-                ',' => {
+                c if c == delim => {
                     row.push(std::mem::take(&mut field));
                 }
                 '\r' => {
@@ -344,6 +383,42 @@ mod tests {
         let row = &ss.sheets[0].rows[1];
         assert_eq!(row.cells[0].value.as_deref(), Some("x,y"));
         assert_eq!(row.cells[1].value.as_deref(), Some("he said \"hi\""));
+    }
+
+    // A3 (workplan 2026-12-30): the csv source type sniffs the delimiter from
+    // the first line — tabs and no commas → tab-delimited.  Without the sniff
+    // a TSV source silently collapsed to a single column with embedded tabs
+    // (the same silent-mis-parse class the pptx create route fixes).
+
+    #[test]
+    fn tsv_delimiter_sniffed_from_first_line() {
+        let ss = parse_csv(b"name\tscore\nalice\t42\nbob\t17\n").unwrap();
+        assert_eq!(ss.sheets.len(), 1);
+        let sheet = &ss.sheets[0];
+        assert_eq!(sheet.rows.len(), 3);
+        assert_eq!(sheet.rows[0].cells[0].value.as_deref(), Some("name"));
+        assert_eq!(sheet.rows[0].cells[1].value.as_deref(), Some("score"));
+        assert_eq!(sheet.rows[1].cells[0].value.as_deref(), Some("alice"));
+        assert_eq!(sheet.rows[1].cells[1].value.as_deref(), Some("42"));
+    }
+
+    #[test]
+    fn csv_with_tabs_in_a_field_stays_comma_delimited() {
+        // A comma on the first line pins the delimiter: embedded tabs are data.
+        let ss = parse_csv(b"a,b\tc\nx\ty,z\n").unwrap();
+        let sheet = &ss.sheets[0];
+        assert_eq!(sheet.rows[0].cells[0].value.as_deref(), Some("a"));
+        assert_eq!(sheet.rows[0].cells[1].value.as_deref(), Some("b\tc"));
+        assert_eq!(sheet.rows[1].cells[0].value.as_deref(), Some("x\ty"));
+        assert_eq!(sheet.rows[1].cells[1].value.as_deref(), Some("z"));
+    }
+
+    #[test]
+    fn tsv_quoted_field_with_tab_survives() {
+        let ss = parse_csv(b"a\tb\n\"x\ty\"\tz\n").unwrap();
+        let row = &ss.sheets[0].rows[1];
+        assert_eq!(row.cells[0].value.as_deref(), Some("x\ty"));
+        assert_eq!(row.cells[1].value.as_deref(), Some("z"));
     }
 
     #[test]

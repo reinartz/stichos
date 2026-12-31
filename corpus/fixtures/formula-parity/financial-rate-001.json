@@ -1,0 +1,16 @@
+{
+  "id": "formula-parity-financial-rate-001",
+  "description": "RATE: per-period interest rate. Ground truth independently verified by PV-form bisection (pmt*(1-(1+r)^-n)/r = pv, residual 0.0); engine Newton solver converges to ~1e-10.",
+  "formulas": [
+    {
+      "formula": "RATE(60,-1000,50000)",
+      "expected": 0.006183413161254115,
+      "tolerance": 1e-9
+    },
+    {
+      "formula": "RATE(120,-500,25000)",
+      "expected": 0.01750847077963158,
+      "tolerance": 1e-9
+    }
+  ]
+}

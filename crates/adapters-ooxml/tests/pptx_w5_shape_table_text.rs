@@ -23,7 +23,7 @@ use adapters_ooxml::opc_validate::validate_package_bytes;
 use adapters_ooxml::pptx::read_pptx;
 use adapters_ooxml::pptx_writer::PptxPatchWriter;
 use gp_core::diagnostics::{Diagnostic, Severity};
-use gp_core::ir::{Presentation, SlideElementKind};
+use gp_core::ir::{ElementId, Presentation, SlideElementKind};
 use gp_core::patch::{PatchOp, RichRun};
 
 // ---------------------------------------------------------------------------
@@ -2210,5 +2210,54 @@ fn ir_roundtrip_surfaces_new_content() {
                     .is_some_and(|t| t.contains("cell-a") && t.contains("cell-b"))),
         "new table in IR: {:?}",
         slide.elements
+    );
+}
+
+// ---------------------------------------------------------------------------
+// G8/OD7 delete-family audit: the generic physical-id delete route is
+// REFUSED on pptx.  Pre-G8 it matched bare `id` attributes and emitted a
+// plain DeleteNode — on pptx the only reachable matches were nodes whose
+// removal corrupts the deck (<p:cNvPr> is a REQUIRED child of every nv*Pr;
+// removing it yields python-pptx InvalidXmlError while the post-commit
+// schema gate — well-formedness + element pairs only — stayed silent).
+// The dedicated W5 ops (pptx_delete_shape / pptx_delete_slide /
+// pptx_delete_table) are the honest delete surface; see pptx_writer
+// route_ops for the refusal arms.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_generic_delete_refused_on_pptx() {
+    let deck = deck_1slide();
+    // The physical cNvPr id the pre-G8 route matched (and corrupted).
+    apply_err(
+        &deck,
+        vec![PatchOp::Delete {
+            elem: ElementId::from_str("2"),
+        }],
+        "OOX-E-080",
+        "generic delete on pptx",
+    );
+    // An IR-style id refuses through the same arm (pre-G8 it fell through to
+    // OOX-E-081 not-found; the refusal is now uniform, not match-dependent).
+    apply_err(
+        &deck,
+        vec![PatchOp::Delete {
+            elem: ElementId::from_str("id-000000000000"),
+        }],
+        "OOX-E-080",
+        "generic delete (IR id) on pptx",
+    );
+    // TrackDelete refuses too — policy-denied before the writer under the
+    // default policy; the arm keeps custom-policy callers honest (and the
+    // old route emitted a PLAIN delete anyway, no tracked semantics).
+    apply_err(
+        &deck,
+        vec![PatchOp::TrackDelete {
+            elem: ElementId::from_str("2"),
+            author: "tester".into(),
+            timestamp: "2026-12-29T00:00:00Z".into(),
+        }],
+        "OOX-E-080",
+        "track_delete on pptx",
     );
 }

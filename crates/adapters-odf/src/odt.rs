@@ -204,6 +204,7 @@ fn build_ir_comments(anns: &[OdfAnnotation]) -> Vec<Comment> {
         .map(|(ann, ident)| {
             let text = ann.text.clone();
             let run = Run {
+                color: None,
                 id: eid("run", &["comment-run", &ann.index.to_string()], &text),
                 text: text.clone(),
                 bold: None,
@@ -334,6 +335,7 @@ fn parse_paragraph(node: &XmlNode, styles: &BTreeMap<String, OdfStyle>) -> Optio
         return Some(Paragraph {
             id: eid("paragraph", &["para:0"], ""),
             runs: vec![Run {
+                color: None,
                 id: eid("run", &["run:0"], ""),
                 text: String::new(),
                 bold: None,
@@ -375,6 +377,7 @@ fn parse_run_content(node: &XmlNode, styles: &BTreeMap<String, OdfStyle>) -> Opt
                 return None;
             }
             Some(vec![Run {
+                color: None,
                 id: eid("run", &["run:0"], &text),
                 text,
                 bold: None,
@@ -388,6 +391,7 @@ fn parse_run_content(node: &XmlNode, styles: &BTreeMap<String, OdfStyle>) -> Opt
             }])
         }
         XmlNode::Element { name, .. } if is_local(name, "s") => Some(vec![Run {
+            color: None,
             id: eid("run", &["soft-page-break"], "page-break"),
             text: String::new(),
             bold: None,
@@ -486,6 +490,7 @@ fn parse_span_node(node: &XmlNode, styles: &BTreeMap<String, OdfStyle>) -> Optio
     }
 
     Some(vec![Run {
+        color: None,
         id: eid("run", &["run:0"], &text),
         text,
         bold: Some(bold),
@@ -546,6 +551,7 @@ fn parse_hyperlink(node: &XmlNode, styles: &BTreeMap<String, OdfStyle>) -> Optio
     Some(Paragraph {
         id: eid("paragraph", &["para:hyperlink"], &text),
         runs: vec![Run {
+            color: None,
             id: eid("run", &["run:0"], &text),
             text,
             bold: None,
@@ -776,8 +782,14 @@ pub fn read_odt(package: &OdfPackage) -> Result<ReadResult, Vec<Diagnostic>> {
         ));
     }
 
-    let (document, build_diags) = build_document(content_data, &styles)?;
+    let (mut document, build_diags) = build_document(content_data, &styles)?;
     diags.extend(build_diags);
+
+    // B1/C2 (alignment audit): meta.xml → Document.properties (the
+    // `surface.odt.core_properties` read side).  A package without a
+    // recognised meta.xml element keeps `properties: None` — honest,
+    // never a fabricated empty record.
+    document.properties = crate::core_props::read_core_props(package);
 
     let ir_bytes = serde_json::to_vec(&document).map_err(|e| {
         vec![Diagnostic::new(
@@ -1311,5 +1323,51 @@ mod tests {
         assert_eq!(resolved.para_styles["GP Head"].bold, Some(true));
         assert_eq!(resolved.para_styles["GP Head"].font_size_pt, Some(16.0));
         assert!(doc.styles.contains_key("GP Head"));
+    }
+
+    // ── B1/C2: meta.xml → Document.properties ─────────────────────
+
+    fn odf_pkg(parts: Vec<(&str, &[u8])>) -> OdfPackage {
+        OdfPackage {
+            parts: parts
+                .into_iter()
+                .map(|(path, data)| OdfPart {
+                    path: path.to_string(),
+                    content_type: "text/xml".to_string(),
+                    data: data.to_vec(),
+                })
+                .collect(),
+            manifest: None,
+            diagnostics: vec![],
+        }
+    }
+
+    const ODT_TEST_CONTENT: &[u8] = br#"<?xml version="1.0"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:text><text:p>Hello</text:p></office:text></office:body></office:document-content>"#;
+
+    #[test]
+    fn test_core_props_surfaces_from_meta_xml() {
+        // The spec shape (pandoc/LO): terms nested in <office:meta>.
+        let meta = br#"<?xml version="1.0"?><office:document-meta xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:meta="urn:oasis:names:tc:opendocument:xmlns:meta:1.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><office:meta><dc:title>My Title</dc:title><dc:creator>My Author</dc:creator><meta:creation-date>2026-01-01T00:00:00Z</meta:creation-date><dc:date>2026-02-02T00:00:00Z</dc:date></office:meta></office:document-meta>"#;
+        let pkg = odf_pkg(vec![("content.xml", ODT_TEST_CONTENT), ("meta.xml", meta)]);
+        let result = read_odt(&pkg).expect("ir");
+        let doc: Document = serde_json::from_slice(&result.ir).expect("decode");
+        let props = doc.properties.expect("core properties surfaced");
+        assert_eq!(props.title.as_deref(), Some("My Title"));
+        assert_eq!(props.creator.as_deref(), Some("My Author"));
+        assert_eq!(props.created.as_deref(), Some("2026-01-01T00:00:00Z"));
+        assert_eq!(props.modified.as_deref(), Some("2026-02-02T00:00:00Z"));
+    }
+
+    #[test]
+    fn test_core_props_none_without_recognised_meta() {
+        // The default fixture meta (empty `<office:meta>` nested in a
+        // document-meta root) records nothing — honest None, never an
+        // empty record.
+        let content = r#"<?xml version="1.0"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:text><text:p>Hello</text:p></office:text></office:body></office:document-content>"#;
+        let data = make_test_odt(content, None, None);
+        let pkg = parse_odf(&data).expect("parse");
+        let result = read_odt(&pkg).expect("ir");
+        let doc: Document = serde_json::from_slice(&result.ir).expect("decode");
+        assert!(doc.properties.is_none());
     }
 }

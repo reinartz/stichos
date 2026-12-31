@@ -9,6 +9,7 @@
 pub mod census;
 pub mod comment_writer;
 pub mod commit;
+pub mod core_props;
 pub mod create;
 pub mod create_pptx;
 pub mod create_template;

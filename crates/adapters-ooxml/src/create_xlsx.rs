@@ -259,10 +259,11 @@ fn build_parts(
 
     let num_sheets = spreadsheet.sheets.len();
     let num_shared_strings = shared_strings.len();
+    let has_shared_strings = num_shared_strings > 0;
 
     parts.push((
         "[Content_Types].xml".to_string(),
-        build_content_types(num_sheets, num_shared_strings > 0),
+        build_content_types(num_sheets, has_shared_strings),
     ));
     parts.push(("_rels/.rels".to_string(), build_package_rels()));
     parts.push((
@@ -271,12 +272,14 @@ fn build_parts(
     ));
     parts.push((
         "xl/_rels/workbook.xml.rels".to_string(),
-        build_workbook_rels(num_sheets),
+        build_workbook_rels(num_sheets, has_shared_strings),
     ));
-    parts.push((
-        "xl/sharedStrings.xml".to_string(),
-        build_shared_strings_xml(&shared_strings),
-    ));
+    if has_shared_strings {
+        parts.push((
+            "xl/sharedStrings.xml".to_string(),
+            build_shared_strings_xml(&shared_strings),
+        ));
+    }
     parts.push(("xl/styles.xml".to_string(), build_styles_xml(&styles)));
 
     for (sheet_idx, sheet) in spreadsheet.sheets.iter().enumerate() {
@@ -370,7 +373,7 @@ fn build_workbook_xml(sheets: &[Sheet]) -> Vec<u8> {
 // xl/_rels/workbook.xml.rels
 // ===========================================================================
 
-fn build_workbook_rels(num_sheets: usize) -> Vec<u8> {
+fn build_workbook_rels(num_sheets: usize, has_shared_strings: bool) -> Vec<u8> {
     let mut xml = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
          <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">",
@@ -380,6 +383,20 @@ fn build_workbook_rels(num_sheets: usize) -> Vec<u8> {
         xml.push_str(&format!(
             "\n<Relationship Id=\"rId{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet{}.xml\"/>",
             i, i
+        ));
+    }
+
+    // V2/A3: every emitted part needs an incoming relationship — the create
+    // self-gate's orphan check (OOX-E-023) flags styles.xml / sharedStrings.xml
+    // shipped without workbook relationships.
+    let styles_id = num_sheets + 1;
+    xml.push_str(&format!(
+        "\n<Relationship Id=\"rId{styles_id}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>"
+    ));
+    if has_shared_strings {
+        let strings_id = num_sheets + 2;
+        xml.push_str(&format!(
+            "\n<Relationship Id=\"rId{strings_id}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"sharedStrings.xml\"/>"
         ));
     }
 
@@ -758,6 +775,9 @@ mod tests {
                                 style_name: None,
                                 number_format: None,
                                 rich: None,
+                                style: None,
+                                data_type: None,
+                                typed_value: None,
                             },
                             SheetCell {
                                 id: make_id("cell", &["cell:B1"], "B1"),
@@ -769,6 +789,9 @@ mod tests {
                                 style_name: None,
                                 number_format: None,
                                 rich: None,
+                                style: None,
+                                data_type: None,
+                                typed_value: None,
                             },
                         ],
                         ..Default::default()
@@ -786,6 +809,9 @@ mod tests {
                                 style_name: None,
                                 number_format: None,
                                 rich: None,
+                                style: None,
+                                data_type: None,
+                                typed_value: None,
                             },
                             SheetCell {
                                 id: make_id("cell", &["cell:B2"], "B2"),
@@ -797,6 +823,9 @@ mod tests {
                                 style_name: None,
                                 number_format: None,
                                 rich: None,
+                                style: None,
+                                data_type: None,
+                                typed_value: None,
                             },
                         ],
                         ..Default::default()
@@ -814,6 +843,9 @@ mod tests {
                                 style_name: None,
                                 number_format: None,
                                 rich: None,
+                                style: None,
+                                data_type: None,
+                                typed_value: None,
                             },
                             SheetCell {
                                 id: make_id("cell", &["cell:B3"], "B3"),
@@ -825,6 +857,9 @@ mod tests {
                                 style_name: None,
                                 number_format: None,
                                 rich: None,
+                                style: None,
+                                data_type: None,
+                                typed_value: None,
                             },
                         ],
                         ..Default::default()
@@ -860,6 +895,9 @@ mod tests {
                             style_name: None,
                             number_format: None,
                             rich: None,
+                            style: None,
+                            data_type: None,
+                            typed_value: None,
                         }],
                         ..Default::default()
                     }],
@@ -883,6 +921,9 @@ mod tests {
                             style_name: None,
                             number_format: None,
                             rich: None,
+                            style: None,
+                            data_type: None,
+                            typed_value: None,
                         }],
                         ..Default::default()
                     }],
@@ -917,6 +958,9 @@ mod tests {
                                 style_name: None,
                                 number_format: None,
                                 rich: None,
+                                style: None,
+                                data_type: None,
+                                typed_value: None,
                             },
                             SheetCell {
                                 id: make_id("cell", &["cell:B1"], "B1"),
@@ -928,6 +972,9 @@ mod tests {
                                 style_name: None,
                                 number_format: None,
                                 rich: None,
+                                style: None,
+                                data_type: None,
+                                typed_value: None,
                             },
                         ],
                         ..Default::default()
@@ -944,6 +991,9 @@ mod tests {
                             style_name: None,
                             number_format: None,
                             rich: None,
+                            style: None,
+                            data_type: None,
+                            typed_value: None,
                         }],
                         ..Default::default()
                     },
@@ -976,6 +1026,9 @@ mod tests {
                         style_name: None,
                         number_format: None,
                         rich: None,
+                        style: None,
+                        data_type: None,
+                        typed_value: None,
                     }],
                     ..Default::default()
                 }],
@@ -1023,6 +1076,9 @@ mod tests {
                             style_name: Some("bold".to_string()),
                             number_format: None,
                             rich: None,
+                            style: None,
+                            data_type: None,
+                            typed_value: None,
                         },
                         SheetCell {
                             id: make_id("cell", &["cell:B1"], "B1"),
@@ -1034,6 +1090,9 @@ mod tests {
                             style_name: Some("currency".to_string()),
                             number_format: None,
                             rich: None,
+                            style: None,
+                            data_type: None,
+                            typed_value: None,
                         },
                     ],
                     ..Default::default()
@@ -1077,9 +1136,12 @@ mod tests {
             entry_names.iter().any(|n| n == "xl/styles.xml"),
             "Should have xl/styles.xml"
         );
+        // V2/A3: sharedStrings.xml is emitted only when string cells exist —
+        // an empty workbook no longer carries an orphan, override-less
+        // sharedStrings part (the create self-gate flagged it: OOX-E-023).
         assert!(
-            entry_names.iter().any(|n| n == "xl/sharedStrings.xml"),
-            "Should have xl/sharedStrings.xml"
+            !entry_names.iter().any(|n| n == "xl/sharedStrings.xml"),
+            "Empty workbook should not emit xl/sharedStrings.xml"
         );
         assert!(
             entry_names.iter().any(|n| n == "docProps/core.xml"),
@@ -1458,6 +1520,126 @@ mod tests {
         assert!(
             workbook_xml.contains("Sheet2"),
             "Workbook should reference Sheet2"
+        );
+    }
+
+    /// V2/A3 regression: created packages must pass native validation — the
+    /// create self-gate (engines `create_gate`) refuses to report success
+    /// otherwise.  The first defect it caught: `styles.xml` /
+    /// `sharedStrings.xml` were emitted without incoming workbook
+    /// relationships (OOX-E-023 orphans).
+    #[test]
+    fn test_xlsx_create_passes_native_validation() {
+        let bytes =
+            create_minimal_xlsx(&make_spreadsheet_with_data()).expect("create with strings");
+        let diags = crate::opc_validate::validate_package_bytes(&bytes);
+        let errors: Vec<_> = diags
+            .iter()
+            .filter(|d| d.severity == gp_core::diagnostics::Severity::Error)
+            .collect();
+        assert!(
+            errors.is_empty(),
+            "created xlsx must validate cleanly: {:?}",
+            errors
+                .iter()
+                .map(|d| (&d.code, &d.message))
+                .collect::<Vec<_>>()
+        );
+
+        let mut archive = zip::ZipArchive::new(Cursor::new(&bytes)).expect("valid ZIP");
+        let rels = read_zip_entry_str(&mut archive, "xl/_rels/workbook.xml.rels");
+        assert!(
+            rels.contains("/styles\""),
+            "workbook rels must reference styles.xml"
+        );
+        assert!(
+            rels.contains("/sharedStrings\""),
+            "workbook rels must reference sharedStrings.xml"
+        );
+
+        // Every workbook relationship target must exist in the package.
+        let mut entry_names: Vec<String> = Vec::new();
+        for i in 0..archive.len() {
+            if let Ok(entry) = archive.by_index(i) {
+                entry_names.push(entry.name().to_string());
+            }
+        }
+        for target in ["worksheets/sheet1.xml", "styles.xml", "sharedStrings.xml"] {
+            let part = format!("xl/{target}");
+            assert!(
+                entry_names.contains(&part),
+                "relationship target {part} must exist in the package"
+            );
+        }
+    }
+
+    /// A workbook without string cells must not emit `sharedStrings.xml`
+    /// (nor a relationship pointing at it), and must still validate cleanly.
+    #[test]
+    fn test_xlsx_create_formula_only_no_shared_strings() {
+        let spreadsheet = Spreadsheet {
+            ir_version: IR_VERSION.to_string(),
+            ir_version_migration: None,
+            sheets: vec![Sheet {
+                id: make_id("sheet", &["sheet:0"], "Calc"),
+                name: "Calc".to_string(),
+                rows: vec![SheetRow {
+                    id: make_id("row", &["row:0"], "row:0"),
+                    cells: vec![SheetCell {
+                        id: make_id("cell", &["cell:A1"], "A1"),
+                        row: 0,
+                        col: 0,
+                        value: None,
+                        formula: Some("1+1".to_string()),
+                        cached_value: Some("2".to_string()),
+                        style_name: None,
+                        number_format: None,
+                        rich: None,
+                        style: None,
+                        data_type: None,
+                        typed_value: None,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let bytes = create_minimal_xlsx(&spreadsheet).expect("create formula-only");
+
+        let mut archive = zip::ZipArchive::new(Cursor::new(&bytes)).expect("valid ZIP");
+        let mut names: Vec<String> = Vec::new();
+        for i in 0..archive.len() {
+            if let Ok(entry) = archive.by_index(i) {
+                names.push(entry.name().to_string());
+            }
+        }
+        assert!(
+            !names.contains(&"xl/sharedStrings.xml".to_string()),
+            "formula-only workbook must not emit sharedStrings.xml"
+        );
+        let rels = read_zip_entry_str(&mut archive, "xl/_rels/workbook.xml.rels");
+        assert!(
+            !rels.contains("sharedStrings"),
+            "no sharedStrings relationship when the part is absent"
+        );
+        assert!(
+            rels.contains("/styles\""),
+            "styles relationship is always present"
+        );
+
+        let diags = crate::opc_validate::validate_package_bytes(&bytes);
+        let errors: Vec<_> = diags
+            .iter()
+            .filter(|d| d.severity == gp_core::diagnostics::Severity::Error)
+            .collect();
+        assert!(
+            errors.is_empty(),
+            "formula-only xlsx must validate cleanly: {:?}",
+            errors
+                .iter()
+                .map(|d| (&d.code, &d.message))
+                .collect::<Vec<_>>()
         );
     }
 }

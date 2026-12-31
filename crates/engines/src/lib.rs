@@ -7,6 +7,7 @@
 pub mod cache;
 pub mod capability;
 pub mod chromium;
+pub mod create_gate;
 pub mod creation;
 pub mod doctor;
 pub mod libreoffice;
@@ -26,6 +27,7 @@ pub mod raster;
 #[cfg(feature = "pdfium")]
 pub mod raster_pdfium;
 pub mod table_import;
+pub mod template_carryover;
 pub mod typst;
 
 /// Engine identifiers.

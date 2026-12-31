@@ -37,7 +37,7 @@ FIXED_ZIP_DT = (2026, 1, 1, 0, 0, 0)
 FIXED_DT = datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
 RENDER = {"dpis": [150], "engines": ["soffice-26.2.5"]}
 
-# Generated-fixture budget, verbatim from corpus/PLAN.md §3 (Σ=169; 151 M0 + 18 D3 additions).
+# Generated-fixture budget, verbatim from corpus/PLAN.md §3 (Σ=174; 151 M0 + 18 D3 + 1 A2 + 1 B4 + 3 D2).
 # v1.1 M0-gate additions (+24, entries ending ": 2  # ✚"): the M0 exit gate needs the
 # harness to run >=150 fixtures; v1.0 shipped 127 generated + 24 curated *planned* = 151,
 # but curated-24 ingest (PLAN.md §5) is an outstanding owner follow-up (per-file license
@@ -84,6 +84,27 @@ BUDGET: dict[tuple[str, str], int] = {
     ("unicode-edge", "odt"): 2, ("unicode-edge", "ods"): 1, ("unicode-edge", "odp"): 2,  # ✚ odp 1->2
     ("huge-cell-text", "docx"): 1, ("huge-cell-text", "xlsx"): 2,
     ("huge-cell-text", "odt"): 1, ("huge-cell-text", "ods"): 2,
+    # Wave A (A2): Excel-native shared-string encoding (t="s" + sharedStrings.xml)
+    # — the fixture class the alignment audit's V1 blocker needed (openpyxl emits
+    # inlineStr, so the corpus had zero sharedStrings files).
+    # D2: 002 adds rich `<si>` runs (bold/strike/color/size; openpyxl
+    # rich_text=True is the read-side ground truth) on the same encoding.
+    ("shared-strings", "xlsx"): 2,  # ✚ D2 xlsx 1->2
+    # Wave B (B4): real chart parts (chart1.xml clustered column + chart2.xml pie)
+    # reached through slide relationships — the fixture class the alignment
+    # audit's V11 finding needed (charts:Read overstated; Presentation.charts was
+    # never populated). Generated with python-pptx, frozen bytes (one-shot
+    # fixture like shared-strings: no BUILDERS entry, rebuild-determinism check
+    # skipped by design).
+    # D2: 002 extends the chart-type spread (stacked area / doughnut / radar /
+    # XY scatter with c:xVal caches / bubble with c:bubbleSize caches), same
+    # frozen-bytes rationale (embedded worksheets carry writer timestamps).
+    ("charts", "pptx"): 2,  # ✚ D2 pptx 1->2
+    # D2: multi-master decks — two slide masters in one package (master2 +
+    # cloned layout + theme2 via string-level zip surgery on a python-pptx
+    # base deck). The corpus had zero multi-master pptx files; readers that
+    # assume a single master mis-attribute layout inheritance.
+    ("multi-master", "pptx"): 1,
     # P5-02 generated PDF fixtures (D3.2c)
     ("pdf-annot-highlight", "pdf"): 2, ("pdf-annot-comment", "pdf"): 1,
     ("pdf-annot-freetext", "pdf"): 1, ("pdf-annot-stamp", "pdf"): 1,

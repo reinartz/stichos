@@ -369,6 +369,7 @@ mod tests {
 
     fn make_run(id: &str, text: &str) -> Run {
         Run {
+            color: None,
             id: ElementId::content_anchored("run", &[id], text),
             text: text.to_string(),
             bold: None,

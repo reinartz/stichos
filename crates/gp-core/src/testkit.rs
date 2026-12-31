@@ -368,8 +368,8 @@ pub fn load_pr_subset(
     Ok(filtered)
 }
 
-/// Get the expected corpus manifest count (151).
-pub const EXPECTED_CORPUS_COUNT: usize = 169;
+/// Get the expected corpus manifest count (174: 151 M0 + 18 D3 + 1 A2 shared-strings + 1 B4 charts + 3 D2).
+pub const EXPECTED_CORPUS_COUNT: usize = 174;
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -503,7 +503,7 @@ mod tests {
         assert_eq!(result, patch.as_slice());
     }
 
-    /// test_load_all_manifests — load manifests from corpus/manifests/, count == EXPECTED_CORPUS_COUNT (169: 157 M0-era + 12 P5-02 PDF fixtures)
+    /// test_load_all_manifests — load manifests from corpus/manifests/, count == EXPECTED_CORPUS_COUNT (174: 157 M0-era + 12 P5-02 PDF fixtures + 1 A2 shared-strings + 1 B4 charts + 3 D2)
     #[test]
     fn test_load_all_manifests() {
         let manifests_dir = workspace_root().join("corpus").join("manifests");

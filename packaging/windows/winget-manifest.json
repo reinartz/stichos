@@ -1,17 +1,29 @@
 {
-  "id": "reinartz.stichos",
-  "name": "stichos",
-  "publisher": "reinartz",
-  "version": "0.1.0",
-  "license": "MIT OR Apache-2.0",
-  "homepage": "https://github.com/reinartz/stichos",
-  "shortDescription": "Proof before publish — document inspection tool",
-  "installers": [
+  "$schema": "https://aka.ms/winget-manifest.singleton.1.12.0.schema.json",
+  "PackageIdentifier": "OleReinartz.stichos",
+  "PackageVersion": "0.2.2",
+  "PackageLocale": "en-US",
+  "Publisher": "Ole Reinartz",
+  "PackageName": "stichos",
+  "PackageUrl": "https://github.com/reinartz/stichos",
+  "License": "MIT OR Apache-2.0",
+  "LicenseUrl": "https://raw.githubusercontent.com/reinartz/stichos/v0.2.2/LICENSE-MIT",
+  "ShortDescription": "stichos — proof-before-publish toolchain for office documents",
+  "InstallerType": "zip",
+  "NestedInstallerType": "portable",
+  "NestedInstallerFiles": [
     {
-      "architecture": "x64",
-      "installerType": "msi",
-      "url": "stichos-0.1.0-x64.msi",
-      "sha256": "PLACEHOLDER"
+      "RelativeFilePath": "stichos.exe",
+      "PortableCommandAlias": "stichos"
     }
-  ]
+  ],
+  "Installers": [
+    {
+      "Architecture": "x64",
+      "InstallerUrl": "https://github.com/reinartz/stichos/releases/download/v0.2.2/stichos-0.2.2-x86_64-pc-windows-msvc.zip",
+      "InstallerSha256": "4FEDAAA611D7AF1A5A4502D05C4E2F1E032153447A269286599FD04811F1BE48"
+    }
+  ],
+  "ManifestType": "singleton",
+  "ManifestVersion": "1.12.0"
 }
