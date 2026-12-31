@@ -21,7 +21,7 @@ echo "=== P5-01 verify: intake hygiene ==="
 
 # 1. MCP tool count from code
 MCP_COUNT=$(grep -P 'assert_eq!\s*\(\s*TOOLS\.len\(\)' "$ROOT/crates/mcp/src/spec.rs" | grep -oP '\d+' | tail -1)
-check "MCP spec asserts TOOLS.len() == $MCP_COUNT" bash -c "test \"$MCP_COUNT\" = \"24\""
+check "MCP spec asserts TOOLS.len() == $MCP_COUNT" bash -c "test \"$MCP_COUNT\" = \"27\""
 
 # 2. CLI verb count from Command match arms
 VERB_MATCH=$(grep -c 'Command::' "$ROOT/crates/cli/src/main.rs" || true)

@@ -160,10 +160,10 @@ jobs:
           python-version: "3.12"
       - name: install harness dev deps (dev-only, never shipped — concept §6)
         run: pip install -r harness/requirements-dev.txt
-      - name: install pandoc (no longer preinstalled on the ubuntu-24.04 runner image)
+      - name: install pandoc + xmllint (no longer preinstalled on the ubuntu-24.04 runner image; xmllint is needed by the apply validate gates, OOX-E-021)
         run: |
           sudo apt-get update
-          sudo apt-get install -y pandoc
+          sudo apt-get install -y pandoc libxml2-utils
 
       - name: pandoc presence check (docx/odt legs must not silently skip in CI)
         run: pandoc --version

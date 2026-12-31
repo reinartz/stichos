@@ -590,12 +590,12 @@ else
     pass "CHANGELOG.md: file not present (skipped)"
 fi
 
-# 3e. 24 tools count in spec.rs
+# 3e. 27 tools count in spec.rs (23 at phase 6; 27 since Wave B — support-matrix.md)
 if [ -f "crates/mcp/src/spec.rs" ]; then
-    if grep -q 'TOOLS\.len(), 24' crates/mcp/src/spec.rs; then
-        pass "crates/mcp/src/spec.rs: 24 tools count verified"
+    if grep -q 'TOOLS\.len(), 27' crates/mcp/src/spec.rs; then
+        pass "crates/mcp/src/spec.rs: 27 tools count verified"
     else
-        fail "crates/mcp/src/spec.rs: 24 tools count not found"
+        fail "crates/mcp/src/spec.rs: 27 tools count not found"
     fi
 else
     fail "crates/mcp/src/spec.rs: missing"
