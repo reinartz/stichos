@@ -160,6 +160,11 @@ jobs:
           python-version: "3.12"
       - name: install harness dev deps (dev-only, never shipped — concept §6)
         run: pip install -r harness/requirements-dev.txt
+      - name: install pandoc (no longer preinstalled on the ubuntu-24.04 runner image)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pandoc
+
       - name: pandoc presence check (docx/odt legs must not silently skip in CI)
         run: pandoc --version
       - name: build stichos binary (debug)
