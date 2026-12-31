@@ -519,7 +519,18 @@ impl SurgicalPatchExecutor {
         let ops_actions: Vec<&DeniedAction> = ops
             .iter()
             .map(|op| match op {
-                PatchOp::Delete { .. } | PatchOp::TrackDelete { .. } => &DeniedAction::DeletePart,
+                // G8 (OD7, workplan 2026-12-27): `delete` is ELEMENT-SCOPED —
+                // it removes the located element (docx w:p/w:tbl/w:r, xlsx/
+                // pptx physical-id elements) from its parent part; it never
+                // removes a package part.  Classified like the W5 element ops
+                // below (mapping it to DeletePart was the D1 blanket refusal
+                // this task retires — the default policy would refuse the
+                // route on every part).  DeletePart stays denied for genuine
+                // OPC part removal.  TrackDelete keeps the DeletePart
+                // classification: the revision-family wire is out of G8 scope
+                // and remains policy-denied as today.
+                PatchOp::Delete { .. } => &DeniedAction::MacroPartWrite,
+                PatchOp::TrackDelete { .. } => &DeniedAction::DeletePart,
                 PatchOp::ReplaceText { .. }
                 | PatchOp::SetRunProps { .. }
                 | PatchOp::SetCellValue { .. }
@@ -567,6 +578,17 @@ impl SurgicalPatchExecutor {
                 | PatchOp::PptxSetTableCellProps { .. }
                 | PatchOp::PptxAddRunText { .. }
                 | PatchOp::PptxSetPictureCrop { .. } => &DeniedAction::MacroPartWrite,
+                // Wave C5 (audit S5): pptx table-property / paragraph-
+                // property parity — slide-part DOM writes, same
+                // classification as the W5 part-2 ops (NOT DeletePart).
+                PatchOp::PptxSetTableProps { .. } | PatchOp::PptxSetParagraphProps { .. } => {
+                    &DeniedAction::MacroPartWrite
+                }
+                // Wave C7a (audit 03-python-pptx V11): pptx chart creation —
+                // package-level part writes (new chart part + slide rel + CT
+                // override), same classification as the W5 lifecycle ops
+                // (NOT DeletePart).
+                PatchOp::PptxAddChart { .. } => &DeniedAction::MacroPartWrite,
                 // W8: xml_patch escape hatch — element-level DOM write on a
                 // single part, NOT a part deletion: same classification as the
                 // W5 slide ops (mapping it to DeletePart would break the route
@@ -575,6 +597,12 @@ impl SurgicalPatchExecutor {
                 // adapters_ooxml::xml_patch re-checks the target part with
                 // this same action.
                 PatchOp::XmlPatch { .. } => &DeniedAction::MacroPartWrite,
+                // C2: core-props merge edit — package-level DOM write on
+                // docProps/core.xml, same classification as XmlPatch (a
+                // part-level write, never a deletion; the default permissive
+                // policy allows it, macro-denying policies refuse it like
+                // every other part-write route).
+                PatchOp::SetCoreProps { .. } => &DeniedAction::MacroPartWrite,
                 #[allow(unreachable_patterns)]
                 _ => &DeniedAction::UnknownAction,
             })
@@ -1177,7 +1205,9 @@ pub fn execute_with_journal(
             match &ops[0] {
                 PatchOp::Insert { .. } | PatchOp::TrackInsert { .. } => JournalAction::Insert,
                 PatchOp::Delete { .. } | PatchOp::TrackDelete { .. } => JournalAction::Delete,
-                PatchOp::InsertPicture { .. } => JournalAction::Insert,
+                PatchOp::InsertPicture { .. } | PatchOp::PptxAddChart { .. } => {
+                    JournalAction::Insert
+                }
                 PatchOp::SetShapeProps { .. }
                 | PatchOp::SetSlideText { .. }
                 | PatchOp::SetTableCellText { .. }
@@ -1956,7 +1986,11 @@ mod tests {
 
     #[test]
     fn test_policy_check_default_denies_all() {
-        // With no policy and DeletePart ops → denied by default
+        // With no policy and DeletePart ops → denied by default.  G8 (OD7):
+        // the element-scoped `Delete` op was reclassified DeletePart →
+        // MacroPartWrite (same family as the W5 element ops and xml_patch),
+        // so the default-policy denial is now demonstrated with
+        // TrackDelete — the revision-family sibling that STAYS DeletePart.
         let config = ExecutorConfig {
             revisions: false,
             author: None,
@@ -1966,8 +2000,10 @@ mod tests {
         };
         let executor = SurgicalPatchExecutor::new(config);
         let source = b"PK\x03\x04[Content_Types].xml word/document.xml";
-        let ops = vec![PatchOp::Delete {
+        let ops = vec![PatchOp::TrackDelete {
             elem: ElementId::content_anchored("run", &["t:0"], "hello"),
+            author: "tester".into(),
+            timestamp: "2026-12-29T00:00:00Z".into(),
         }];
         let result = executor.check_policy(source, &FormatType::Docx, &ops);
         assert!(result.allowed.is_empty());
@@ -2048,8 +2084,14 @@ mod tests {
         };
         let executor = SurgicalPatchExecutor::new(config);
         let source = b"PK\x03\x04word/document.xml";
-        let ops = vec![PatchOp::Delete {
+        // G8 (OD7): `Delete` is now classified MacroPartWrite (element-scoped
+        // delete passes a DeletePart-only denial); TrackDelete is the op that
+        // still maps to DeniedAction::DeletePart, so it is the one this test
+        // pins against an explicit DeletePart denial.
+        let ops = vec![PatchOp::TrackDelete {
             elem: ElementId::content_anchored("run", &["t:0"], "hello"),
+            author: "tester".into(),
+            timestamp: "2026-12-29T00:00:00Z".into(),
         }];
         let result = executor.check_policy(source, &FormatType::Docx, &ops);
         assert!(result.allowed.is_empty());

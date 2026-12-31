@@ -14,7 +14,7 @@
 
 use gp_core::diagnostics::Diagnostic;
 use gp_core::executor::{
-    ExecuteResult, ExecutorConfig, FormatType, PartByteDiff, SimplePart, SurgicalPatchExecutor,
+    ExecuteResult, ExecutorConfig, FormatType, PartByteDiff, SurgicalPatchExecutor,
 };
 use gp_core::journal::{Journal, JournalAction};
 use gp_core::patch::{ApplyResult, PatchOp};
@@ -217,9 +217,57 @@ impl OoxmlExecutor {
             return result;
         }
 
-        // Dry-run path
+        // Dry-run path (Wave E4 / defect H4): a TRUTHFUL preview.
+        //
+        // The preview runs the SAME real in-memory pipeline a commit runs
+        // (`execute_docx`/`execute_xlsx`/`execute_pptx` are pure computation
+        // — no fs writes, no journal, no ContentStore side effects; the
+        // file-write + journal gating lives in the caller, `apply_tool`,
+        // behind `!dry_run`).  The pre-E4 preview diffed a MINIMAL IR via
+        // `gp_core::patch::apply_op` — a model that does not understand most
+        // structural ops — so it undercounted ("would modify 0 parts" for a
+        // real 1-part change; reverify reports 05/06 N2-half): an INV-2
+        // violation (previews must never understate).
+        //
+        // Consequences (deliberate, documented):
+        //  * the preview costs a full in-memory apply — the accepted trade
+        //    for truthfulness;
+        //  * a would-refuse op REFUSES in the preview (accepted=false + the
+        //    real refusal diagnostics) instead of a vacuous accepted=true —
+        //    the honest end state (and E3's exit-1 predicate then fires);
+        //  * nothing is written or journaled during preview — the executor
+        //    only computes; every sink is gated by the caller.
+        //
+        // The `_ =>` arm (ODF/PDF when driven DIRECTLY through this
+        // executor — the apply flows route ODF to `adapters_odf` and PDF to
+        // an explicit refusal) keeps the gp-core base executor's own
+        // dry-run path, which emits its own GP-I-001; it is nearly
+        // unreachable from the apply flows.
         if self.base.config().dry_run {
-            return self.execute_dry_run(source_bytes, format, ops);
+            let mut result = match format {
+                FormatType::Docx => self.execute_docx(source_bytes, ops),
+                FormatType::Xlsx => self.execute_xlsx(source_bytes, ops),
+                FormatType::Pptx => self.execute_pptx(source_bytes, ops),
+                _ => return self.base.execute(source_bytes, format, ops),
+            };
+            // Truthful counts — the GP-I-001 registry template
+            // ("Dry-run: {} ops would modify {} parts", diagnostics.rs):
+            // the first count is the op count, the second the parts the
+            // REAL pipeline would modify (not a package enumeration).
+            result.diagnostics.push(Diagnostic::new(
+                "GP-I-001",
+                gp_core::diagnostics::Severity::Info,
+                format!(
+                    "Dry-run: {} ops would modify {} parts",
+                    ops.len(),
+                    result.changed_parts.len()
+                ),
+            ));
+            // Signatures in the (in-memory) preview output would be
+            // invalidated by the commit exactly the same way — warn on
+            // previews too (the non-dry-run path does the same).
+            self.base.warn_about_signatures(&mut result);
+            return result;
         }
 
         // For writable formats, perform real execution
@@ -233,112 +281,6 @@ impl OoxmlExecutor {
         // Warn about invalidating signatures in output
         self.base.warn_about_signatures(&mut result);
         result
-    }
-
-    /// Execute a dry-run patch
-    fn execute_dry_run(
-        &self,
-        source_bytes: &[u8],
-        format: FormatType,
-        ops: &[PatchOp],
-    ) -> ExecuteResult {
-        let package = match parse_opc(source_bytes) {
-            Ok(pkg) => pkg,
-            Err(diags) => {
-                return self.execute_dry_run_fallback(source_bytes, format, ops, diags);
-            }
-        };
-        let parts: Vec<SimplePart> = package
-            .parts
-            .iter()
-            .map(|p| SimplePart {
-                uri: p.uri.clone(),
-                data: p.data.clone(),
-            })
-            .collect();
-        let before_ir = gp_core::executor::make_minimal_ir(&parts);
-        let mut after_ir = before_ir.clone();
-        for op in ops {
-            let _ = gp_core::patch::apply_op(&mut after_ir, op);
-        }
-        let ir_diff = gp_core::diff::diff_documents(&before_ir, &after_ir);
-        let changed_parts: Vec<String> = if ir_diff.is_empty() {
-            Vec::new()
-        } else {
-            parts.iter().map(|p| p.uri.clone()).collect()
-        };
-        ExecuteResult {
-            output: Vec::new(),
-            accepted: true,
-            diagnostics: vec![Diagnostic::new(
-                "GP-I-001",
-                gp_core::diagnostics::Severity::Info,
-                format!(
-                    "Dry-run: {} ops would modify {} parts ({} in package)",
-                    ops.len(),
-                    changed_parts.len(),
-                    parts.len()
-                ),
-            )],
-            changed_parts,
-            unchanged_parts: Vec::new(),
-            changed_element_ids: Vec::new(),
-            stale_cached_values: Vec::new(),
-            byte_diffs: Vec::new(),
-            format: format.as_str().to_string(),
-            journal_id: None,
-            ir_diff: Some(ir_diff),
-            invalidated_signatures: Vec::new(),
-            tainted_parts: Vec::new(),
-            policy_violations: Vec::new(),
-        }
-    }
-
-    fn execute_dry_run_fallback(
-        &self,
-        source_bytes: &[u8],
-        format: FormatType,
-        ops: &[PatchOp],
-        fallback_diagnostics: Vec<Diagnostic>,
-    ) -> ExecuteResult {
-        let parts = gp_core::executor::parse_source_parts(source_bytes);
-        let before_ir = gp_core::executor::make_minimal_ir(&parts);
-        let mut after_ir = before_ir.clone();
-        for op in ops {
-            let _ = gp_core::patch::apply_op(&mut after_ir, op);
-        }
-        let ir_diff = gp_core::diff::diff_documents(&before_ir, &after_ir);
-        let changed_parts: Vec<String> = if ir_diff.is_empty() {
-            Vec::new()
-        } else {
-            parts.iter().map(|p| p.uri.clone()).collect()
-        };
-        let mut diagnostics = fallback_diagnostics;
-        diagnostics.push(Diagnostic::new(
-            "GP-I-001",
-            gp_core::diagnostics::Severity::Info,
-            format!(
-                "Dry-run (fallback): {} ops would modify {} parts",
-                ops.len(),
-                parts.len()
-            ),
-        ));
-        ExecuteResult {
-            output: Vec::new(),
-            accepted: true,
-            diagnostics,
-            changed_parts,
-            unchanged_parts: Vec::new(),
-            changed_element_ids: Vec::new(),
-            stale_cached_values: Vec::new(),
-            byte_diffs: Vec::new(),
-            format: format.as_str().to_string(),
-            journal_id: None,
-            ir_diff: Some(ir_diff),
-            invalidated_signatures: Vec::new(),
-            tainted_parts: Vec::new(),
-            policy_violations: Vec::new(),
-        }
     }
 
     /// W8 pre-pass: apply every `PatchOp::XmlPatch` in `ops` to the parsed
@@ -435,7 +377,7 @@ impl OoxmlExecutor {
                     .author
                     .clone()
                     .unwrap_or_else(|| "agent".to_string()),
-                timestamp: Self::now_iso(),
+                timestamp: utc_now_iso(),
             };
             ctx = ctx.with_revisions(meta);
         }
@@ -472,11 +414,24 @@ impl OoxmlExecutor {
                     byte_diffs.clone(),
                     "docx",
                 );
+                // A1 (INV-2): carry the commit's own diagnostics into the exec
+                // result — `ExecuteResult::success` starts empty — and refuse
+                // the batch when any of them is Error/Fatal, so a failed route
+                // never reports accepted silently.
+                exec_result
+                    .diagnostics
+                    .extend(result.diagnostics.iter().cloned());
+                if result.diagnostics.iter().any(|d| {
+                    matches!(
+                        d.severity,
+                        gp_core::diagnostics::Severity::Error
+                            | gp_core::diagnostics::Severity::Fatal
+                    )
+                }) {
+                    exec_result.accepted = false;
+                }
                 // W8: raw escape-hatch edits are not revision-tracked — warn
-                // when the caller asked for revisions.  Pushed on the EXEC
-                // result: `ExecuteResult::success` starts with an empty
-                // diagnostics vector (the commit's own diagnostics are not
-                // carried over by the existing flow).
+                // when the caller asked for revisions.
                 if prepass.is_some() && self.base.config().revisions {
                     exec_result.diagnostics.push(Diagnostic::new(
                         "OOX-W-400",
@@ -564,7 +519,7 @@ impl OoxmlExecutor {
                     .author
                     .clone()
                     .unwrap_or_else(|| "agent".to_string()),
-                timestamp: Self::now_iso(),
+                timestamp: utc_now_iso(),
             };
             ctx = ctx.with_revisions(meta);
         }
@@ -601,11 +556,24 @@ impl OoxmlExecutor {
                     byte_diffs.clone(),
                     "xlsx",
                 );
+                // A1 (INV-2): carry the commit's own diagnostics into the exec
+                // result — `ExecuteResult::success` starts empty — and refuse
+                // the batch when any of them is Error/Fatal, so a failed route
+                // never reports accepted silently.
+                exec_result
+                    .diagnostics
+                    .extend(result.diagnostics.iter().cloned());
+                if result.diagnostics.iter().any(|d| {
+                    matches!(
+                        d.severity,
+                        gp_core::diagnostics::Severity::Error
+                            | gp_core::diagnostics::Severity::Fatal
+                    )
+                }) {
+                    exec_result.accepted = false;
+                }
                 // W8: raw escape-hatch edits are not revision-tracked — warn
-                // when the caller asked for revisions.  Pushed on the EXEC
-                // result: `ExecuteResult::success` starts with an empty
-                // diagnostics vector (the commit's own diagnostics are not
-                // carried over by the existing flow).
+                // when the caller asked for revisions.
                 if prepass.is_some() && self.base.config().revisions {
                     exec_result.diagnostics.push(Diagnostic::new(
                         "OOX-W-400",
@@ -693,7 +661,7 @@ impl OoxmlExecutor {
                     .author
                     .clone()
                     .unwrap_or_else(|| "agent".to_string()),
-                timestamp: Self::now_iso(),
+                timestamp: utc_now_iso(),
             };
             ctx = ctx.with_revisions(meta);
         }
@@ -730,11 +698,24 @@ impl OoxmlExecutor {
                     byte_diffs.clone(),
                     "pptx",
                 );
+                // A1 (INV-2): carry the commit's own diagnostics into the exec
+                // result — `ExecuteResult::success` starts empty — and refuse
+                // the batch when any of them is Error/Fatal, so a failed route
+                // never reports accepted silently.
+                exec_result
+                    .diagnostics
+                    .extend(result.diagnostics.iter().cloned());
+                if result.diagnostics.iter().any(|d| {
+                    matches!(
+                        d.severity,
+                        gp_core::diagnostics::Severity::Error
+                            | gp_core::diagnostics::Severity::Fatal
+                    )
+                }) {
+                    exec_result.accepted = false;
+                }
                 // W8: raw escape-hatch edits are not revision-tracked — warn
-                // when the caller asked for revisions.  Pushed on the EXEC
-                // result: `ExecuteResult::success` starts with an empty
-                // diagnostics vector (the commit's own diagnostics are not
-                // carried over by the existing flow).
+                // when the caller asked for revisions.
                 if prepass.is_some() && self.base.config().revisions {
                     exec_result.diagnostics.push(Diagnostic::new(
                         "OOX-W-400",
@@ -783,61 +764,67 @@ impl OoxmlExecutor {
     pub fn routing_table() -> &'static [(&'static str, &'static str)] {
         SurgicalPatchExecutor::routing_table()
     }
-
-    fn now_iso() -> String {
-        use std::time::SystemTime;
-        let now = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default();
-        let secs = now.as_secs();
-        let secs_since = secs % 253402300800;
-        let time_of_day = secs_since % 86400;
-        let hours = time_of_day / 3600;
-        let minutes = (time_of_day % 3600) / 60;
-        let seconds = time_of_day % 60;
-        let days_from_epoch = secs_since / 86400;
-        let mut y: i64 = 1970;
-        let mut remaining_days = days_from_epoch;
-        loop {
-            let days_in_year = if is_leap_year(y) { 366 } else { 365 };
-            if remaining_days < days_in_year {
-                break;
-            }
-            remaining_days -= days_in_year;
-            y += 1;
-        }
-        let month_days = [
-            31,
-            if is_leap_year(y) { 29 } else { 28 },
-            31,
-            30,
-            31,
-            30,
-            31,
-            31,
-            30,
-            31,
-            30,
-            31,
-        ];
-        let mut m = 1;
-        for &md in &month_days {
-            if remaining_days < md {
-                break;
-            }
-            remaining_days -= md;
-            m += 1;
-        }
-        let d = remaining_days + 1;
-        format!(
-            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-            y, m, d, hours, minutes, seconds
-        )
-    }
 }
 
 fn is_leap_year(year: i64) -> bool {
     (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+/// Current UTC time as an ISO-8601 `YYYY-MM-DDTHH:MM:SSZ` string (no chrono
+/// dependency — seconds-since-epoch split with a leap-year year walk).
+///
+/// A9 (audit V10): shared fallback timestamp for tracked-revision markup
+/// (`w:ins`/`w:del` `w:date`), the same format the executor's revision
+/// context uses.
+pub(crate) fn utc_now_iso() -> String {
+    use std::time::SystemTime;
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = now.as_secs();
+    let secs_since = secs % 253402300800;
+    let time_of_day = secs_since % 86400;
+    let hours = time_of_day / 3600;
+    let minutes = (time_of_day % 3600) / 60;
+    let seconds = time_of_day % 60;
+    let days_from_epoch = secs_since / 86400;
+    let mut y: i64 = 1970;
+    let mut remaining_days = days_from_epoch;
+    loop {
+        let days_in_year = if is_leap_year(y) { 366 } else { 365 };
+        if remaining_days < days_in_year {
+            break;
+        }
+        remaining_days -= days_in_year;
+        y += 1;
+    }
+    let month_days = [
+        31,
+        if is_leap_year(y) { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    let mut m = 1;
+    for &md in &month_days {
+        if remaining_days < md {
+            break;
+        }
+        remaining_days -= md;
+        m += 1;
+    }
+    let d = remaining_days + 1;
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        y, m, d, hours, minutes, seconds
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1085,81 +1072,198 @@ mod tests {
         let _diags = result.diagnostics;
     }
 
-    #[test]
-    fn test_ooxml_dry_run_enumerates_parts() {
-        let config = ExecutorConfig {
+    // -----------------------------------------------------------------------
+    // Wave E4 (defect H4) — dry-run previews are TRUTHFUL: the preview runs
+    // the same real in-memory pipeline a commit runs, so the reported part
+    // counts are the real ones and a would-refuse op refuses IN the preview
+    // (accepted=false + the real refusal diagnostics).  The pre-E4 minimal-IR
+    // preview vacuously accepted everything and undercounted ("0 parts").
+    // -----------------------------------------------------------------------
+
+    /// Build a minimal REAL docx zip (same shape as the xml_patch_w8 /
+    /// capability_guard fixtures — parse_opc + the commit path accept it).
+    fn minimal_docx() -> Vec<u8> {
+        use std::io::Write;
+        let content_types = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+<Default Extension="xml" ContentType="application/xml"/>
+<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+</Types>"#;
+        let root_rels = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+        let document = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:r><w:t>Anchor</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#;
+        let document_rels = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#;
+        let styles = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:styleId="Normal"><w:name w:val="Normal"/></w:style></w:styles>"#;
+        let mut parts: Vec<(&str, &[u8])> = vec![
+            ("[Content_Types].xml", content_types.as_slice()),
+            ("_rels/.rels", root_rels.as_slice()),
+            ("word/document.xml", document.as_slice()),
+            ("word/_rels/document.xml.rels", document_rels.as_slice()),
+            ("word/styles.xml", styles.as_slice()),
+        ];
+        // BTreeMap order keeps the zip deterministic.
+        parts.sort_by_key(|(name, _)| *name);
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::FileOptions::<()>::default()
+                .compression_method(zip::CompressionMethod::Deflated)
+                .unix_permissions(0o644);
+            for (name, data) in &parts {
+                zip.start_file(*name, opts).expect("start zip file");
+                zip.write_all(data).expect("write zip entry");
+            }
+            zip.finish().expect("finish zip");
+        }
+        cursor.into_inner()
+    }
+
+    fn dry_run_executor() -> OoxmlExecutor {
+        OoxmlExecutor::new(ExecutorConfig {
             dry_run: true,
             revisions: false,
             author: None,
             policy: None,
             force_signature_invalidation: false,
-        };
-        let executor = OoxmlExecutor::new(config);
+        })
+    }
+
+    /// An unparseable source refuses the preview honestly (accepted=false +
+    /// the parser's OOX-E-001) — the pre-E4 preview vacuously accepted it
+    /// via the minimal-IR fallback.
+    #[test]
+    fn test_ooxml_dry_run_unparseable_refuses_honestly() {
+        let executor = dry_run_executor();
         let source =
             b"PK\x03\x04[Content_Types].xmlPK\x03\x04word/document.xmlPK\x03\x04_rels/.rels";
         let result = executor.execute(source, FormatType::Docx, &[]);
-        assert!(result.accepted, "dry-run should accept");
-        assert!(result.output.is_empty(), "dry-run should produce no output");
-        assert!(result.ir_diff.is_some(), "dry-run should include ir_diff");
+        assert!(
+            !result.accepted,
+            "an unparseable document must refuse the preview"
+        );
+        assert!(
+            result.diagnostics.iter().any(|d| d.code == "OOX-E-001"),
+            "the refusal must name the parser diagnostic: {:?}",
+            result.diagnostics
+        );
+        // The truthful GP-I-001 still reports the REAL counts (0 parts —
+        // nothing was applied).
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "GP-I-001" && d.message.contains("would modify 0 parts")),
+            "GP-I-001 must carry the truthful counts: {:?}",
+            result.diagnostics
+        );
+        assert!(result.changed_parts.is_empty());
+        assert!(result.output.is_empty(), "a refusal produces no output");
     }
 
+    /// A would-refuse op (unresolvable element id) refuses IN the preview —
+    /// the honest end state (INV-2: previews must never understate).  The
+    /// GP-I-001 count stays truthful on refusal too ("would modify 0 parts"
+    /// — the refused op modifies nothing).  The result may carry computed
+    /// output bytes (the commit's Ok-path with an Error-severity diagnostic —
+    /// the A1 gate flips `accepted` but keeps the bytes); nothing is ever
+    /// WRITTEN because every sink gates on `accepted`/`!dry_run`.
     #[test]
-    fn test_ooxml_dry_run_with_ops_produces_diff() {
-        let config = ExecutorConfig {
-            dry_run: true,
-            revisions: false,
-            author: None,
-            policy: Some(gp_core::policy::EditPolicy {
-                allowed_parts: vec!["**".to_string()],
-                denied_actions: vec![],
-                max_parts_modified: None,
-            }),
-            force_signature_invalidation: false,
-        };
-        let executor = OoxmlExecutor::new(config);
-        let source = b"PK\x03\x04[Content_Types].xml";
+    fn test_ooxml_dry_run_would_refuse_op_refuses_in_preview() {
+        let executor = dry_run_executor();
+        let source = minimal_docx();
         let elem_id = ElementId::content_anchored("run", &["t:0"], "hello");
         let op = PatchOp::ReplaceText {
             elem: elem_id,
             old: "hello".into(),
             new: "world".into(),
         };
-        let result = executor.execute(source, FormatType::Docx, &[op]);
-        assert!(result.accepted);
-        assert!(result.ir_diff.is_some());
+        let result = executor.execute(&source, FormatType::Docx, &[op]);
+        assert!(
+            !result.accepted,
+            "a would-refuse op must refuse in the preview: {:?}",
+            result.diagnostics
+        );
+        assert!(
+            result.diagnostics.iter().any(|d| d.code == "OOX-E-081"),
+            "the preview must surface the real refusal diagnostic: {:?}",
+            result.diagnostics
+        );
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "GP-I-001"
+                    && d.message == "Dry-run: 1 ops would modify 0 parts"),
+            "GP-I-001 must stay truthful on refusal: {:?}",
+            result.diagnostics
+        );
+        assert!(result.changed_parts.is_empty());
+    }
+
+    /// Truthful counts on a real 1-part change: accepted, `changed_parts`
+    /// names the real part, GP-I-001 reports the REAL count (the pre-E4
+    /// minimal-IR preview said "0 parts" here), and the preview carries the
+    /// in-memory output bytes (nothing is WRITTEN — that gating lives in the
+    /// caller, apply_tool).
+    #[test]
+    fn test_ooxml_dry_run_truthful_counts() {
+        let executor = dry_run_executor();
+        let source = minimal_docx();
+        let mut attrs = std::collections::BTreeMap::new();
+        attrs.insert("w:guard".to_string(), "1".to_string());
+        let op = PatchOp::XmlPatch {
+            part: "word/document.xml".to_string(),
+            xpath: "//w:body".to_string(),
+            action: gp_core::patch::XmlPatchAction::SetAttr,
+            xml: None,
+            attrs: Some(attrs),
+        };
+        let result = executor.execute(&source, FormatType::Docx, &[op]);
+        assert!(
+            result.accepted,
+            "the op must apply in the preview: {:?}",
+            result.diagnostics
+        );
+        assert_eq!(
+            result.changed_parts,
+            vec!["word/document.xml".to_string()],
+            "changed_parts must name the REAL part"
+        );
+        assert!(
+            !result.output.is_empty(),
+            "the preview computes the output in memory (the caller gates writes)"
+        );
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "GP-I-001"
+                    && d.message == "Dry-run: 1 ops would modify 1 parts"),
+            "GP-I-001 must carry the TRUTHFUL counts: {:?}",
+            result.diagnostics
+        );
     }
 
     #[test]
-    fn test_ooxml_dry_run_xlsx() {
-        let config = ExecutorConfig {
-            dry_run: true,
-            revisions: false,
-            author: None,
-            policy: None,
-            force_signature_invalidation: false,
-        };
-        let executor = OoxmlExecutor::new(config);
+    fn test_ooxml_dry_run_xlsx_unparseable_refuses() {
+        let executor = dry_run_executor();
         let source = b"PK\x03\x04[Content_Types].xmlPK\x03\x04xl/workbook.xml";
         let result = executor.execute(source, FormatType::Xlsx, &[]);
-        assert!(result.accepted);
-        assert!(result.ir_diff.is_some());
+        assert!(!result.accepted);
         assert_eq!(result.format, "xlsx");
     }
 
     #[test]
-    fn test_ooxml_dry_run_pptx() {
-        let config = ExecutorConfig {
-            dry_run: true,
-            revisions: false,
-            author: None,
-            policy: None,
-            force_signature_invalidation: false,
-        };
-        let executor = OoxmlExecutor::new(config);
+    fn test_ooxml_dry_run_pptx_unparseable_refuses() {
+        let executor = dry_run_executor();
         let source = b"PK\x03\x04[Content_Types].xmlPK\x03\x04ppt/presentation.xml";
         let result = executor.execute(source, FormatType::Pptx, &[]);
-        assert!(result.accepted);
-        assert!(result.ir_diff.is_some());
+        assert!(!result.accepted);
         assert_eq!(result.format, "pptx");
     }
 
@@ -1252,10 +1356,27 @@ mod tests {
             force_signature_invalidation: false,
         };
         let executor = OoxmlExecutor::new(config);
-        let source = b"PK\x03\x04[Content_Types].xml word/document.xml";
-        let result = executor.execute(source, FormatType::Docx, &[]);
-        assert!(result.accepted);
-        assert!(result.ir_diff.is_some());
+        // Wave E4 (defect H4) flip: the preview runs the REAL pipeline, so
+        // the probe needs a REAL document — the pre-E4 fake-bytes probe
+        // vacuously accepted via the minimal-IR fallback.  Empty ops + a
+        // word/-allowing policy: nothing to deny, the preview is accepted
+        // with truthful zero counts (the real path never fills ir_diff).
+        let source = minimal_docx();
+        let result = executor.execute(&source, FormatType::Docx, &[]);
+        assert!(
+            result.accepted,
+            "a permissive-policy preview must accept: {:?}",
+            result.diagnostics
+        );
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "GP-I-001"
+                    && d.message == "Dry-run: 0 ops would modify 0 parts"),
+            "GP-I-001 must carry the truthful counts: {:?}",
+            result.diagnostics
+        );
     }
 
     #[test]
@@ -1275,7 +1396,10 @@ mod tests {
         };
         let executor = OoxmlExecutor::new(config);
         let source = b"PK\x03\x04[Content_Types].xml word/document.xml";
-        // DeletePart op → should be denied by default deny list
+        // Empty allowed_parts = deny-by-default for EVERY part (policy rule
+        // 1), so the op is refused regardless of its action mapping.  (G8/
+        // OD7: `delete` itself is element-scoped → MacroPartWrite now, not
+        // DeletePart — the DeletePart mapping survives on TrackDelete only.)
         let ops = vec![PatchOp::Delete {
             elem: ElementId::content_anchored("run", &["t:0"], "hello"),
         }];

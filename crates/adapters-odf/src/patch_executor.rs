@@ -67,6 +67,7 @@
 //! | `copy_sheet`         |  ✗  |  ✓  |  ✗  |
 //! | `set_shape_props`    |  ✗  |  ✗  |  ✓  |
 //! | `set_slide_text`     |  ✗  |  ✗  |  ✓  |
+//! | `set_core_props`     |  ✓  |  ✓  |  ✓  |
 //! | *any other*          |  ✗  |  ✗  |  ✗  |
 //!
 //! ✗ yields `ODF-E-022` (operand not applicable); unsupported variants yield
@@ -246,6 +247,22 @@
 //!   extension beyond the two named shapes, without which a 2-tier rule would
 //!   refuse every corpus file).  Empty text writes a self-closing `<text:p/>`;
 //!   a self-closing container is converted to paired form around it.
+//! - `set_core_props` (B1/C2) merge-edits `meta.xml` through the
+//!   [`crate::core_props`] channel (a third mutation list beside
+//!   content/styles — its spans live in meta.xml's byte space): existing
+//!   terms are replaced in place (whole-element rewrite; repeated terms
+//!   like `meta:keyword` collapse to the one supplied value), missing
+//!   terms are appended at canonical ODF position, and a package without
+//!   meta.xml gets a fresh one (`OdfMutation::Add` + manifest wiring).
+//!   `dc:date` refreshes to the current UTC instant when the `modified`
+//!   operand is absent (the OOXML route's editor-save semantics);
+//!   `creator` writes `dc:creator` only (`meta:initial-creator` keeps
+//!   the original author).  `category`/`revision`/`last_modified_by`
+//!   have no ODF equivalent and refuse the whole op `ODF-E-022`, as do
+//!   no-operand ops and invalid W3CDTF dates.  Unrelated meta.xml
+//!   children (generator, editing-duration, custom metadata) are never
+//!   touched; the read side surfaces via `Document.properties` /
+//!   `Spreadsheet.properties` / `Presentation.core_props`.
 //! - ODP shape ids are kind-degenerate (every shape of a kind shares one id,
 //!   first-wins), so `set_shape_props`/`set_slide_text` additionally require
 //!   the resolved shape's byte span to lie inside the resolved slide's — a
@@ -277,6 +294,7 @@ use gp_core::patch::{PatchOp, RichRun};
 use gp_core::traits::PatchExecutor;
 
 use crate::comment_writer::annotation_xml;
+use crate::core_props::MetaPatch;
 use crate::manifest::{parse_odf, OdfPackage, OdfPart};
 use crate::odp::read_odp;
 use crate::ods::read_ods;
@@ -399,12 +417,13 @@ impl PlannedMutation {
 }
 
 /// The planned output of a batch: mutations against `content.xml` spans and
-/// against `styles.xml` spans (only `set_style` writes the latter).  The two
-/// lists are overlap-checked independently — their spans live in different
-/// parts' byte spaces.
+/// against `styles.xml` spans (only `set_style` writes the latter), plus the
+/// merged `meta.xml` core-props patch (only `set_core_props` writes it — its
+/// spans live in meta.xml's byte space, applied by `core_props` itself).
 struct BatchPlan {
     content: Vec<PlannedMutation>,
     styles: Vec<PlannedMutation>,
+    meta: Option<MetaPatch>,
 }
 
 /// The successful outcome of `execute_internal`.
@@ -579,11 +598,19 @@ impl OdfPatchExecutor {
         //    borrows `doc`, so planning happens in a scope that ends before the
         //    move into `apply_span_mutations`.  Overlap checks run per part —
         //    content and styles spans live in different byte spaces.
-        let BatchPlan { content, styles } = {
+        let BatchPlan {
+            content,
+            styles,
+            meta,
+        } = {
             let ir_ids = collect_ir_ids(&package, odf_type);
             let mut index = build_index(odf_type, &doc);
             alias_ir_tagged_ids(&package, odf_type, &doc, &mut index);
-            let BatchPlan { content, styles } = plan_all_ops(
+            let BatchPlan {
+                content,
+                styles,
+                meta,
+            } = plan_all_ops(
                 &index,
                 content_xml,
                 ops,
@@ -594,7 +621,11 @@ impl OdfPatchExecutor {
             )?;
             check_overlaps(&content, "content.xml")?;
             check_overlaps(&styles, "styles.xml")?;
-            BatchPlan { content, styles }
+            BatchPlan {
+                content,
+                styles,
+                meta,
+            }
         };
 
         // 8. Apply content.xml span mutations (right-to-left, re-verified).  When
@@ -659,6 +690,24 @@ impl OdfPatchExecutor {
             Some(document.to_bytes())
         };
 
+        // 9b. Apply the meta.xml core-props patch (B1/C2).  An existing
+        //     meta.xml is merge-edited in place (`Replace`); a package
+        //     without one gets a fresh part built here (`Add` — the
+        //     SurgicalWriter wires the manifest entry).  The patch's own
+        //     span mutations apply right-to-left inside `core_props`, so
+        //     no overlap check is needed against the content/styles
+        //     channels (different byte spaces).
+        let mutated_meta = if let Some(patch) = meta {
+            let meta_part = package.parts.iter().find(|p| p.path == "meta.xml");
+            let (existed, data) = match meta_part {
+                Some(p) => (true, crate::core_props::apply_meta_patch(&p.data, &patch)?),
+                None => (false, crate::core_props::build_meta_xml(&patch.terms, None)),
+            };
+            Some((existed, data))
+        } else {
+            None
+        };
+
         // 10. Surgical write: replace the mutated parts, stream every other part
         //     through byte-identical.
         let mut mutations: BTreeMap<String, OdfMutation> = BTreeMap::new();
@@ -670,6 +719,18 @@ impl OdfPatchExecutor {
         if let Some(data) = mutated_styles {
             mutations.insert("styles.xml".to_string(), OdfMutation::Replace { data });
             changed_parts.push("styles.xml".to_string());
+        }
+        if let Some((existed, data)) = mutated_meta {
+            let m = if existed {
+                OdfMutation::Replace { data }
+            } else {
+                OdfMutation::Add {
+                    path: "meta.xml".to_string(),
+                    data,
+                }
+            };
+            mutations.insert("meta.xml".to_string(), m);
+            changed_parts.push("meta.xml".to_string());
         }
         for part in &package.parts {
             if !changed_parts.iter().any(|c| c == &part.path) {
@@ -2205,8 +2266,9 @@ fn escape_attr_text(s: &str) -> String {
 
 /// Plan every op against the batch-start snapshot.  Atomic: collect all
 /// rejections across all ops; if any, refuse the whole batch.  `set_style`
-/// mutations are routed to the `styles.xml` list; everything else targets
-/// `content.xml`.
+/// mutations are routed to the `styles.xml` list; `set_core_props` operands
+/// merge into the `meta.xml` patch (last-write-wins per term, canonical
+/// order); everything else targets `content.xml`.
 fn plan_all_ops<'a>(
     index: &Index<'a>,
     source: &[u8],
@@ -2218,8 +2280,20 @@ fn plan_all_ops<'a>(
 ) -> Result<BatchPlan, Vec<Diagnostic>> {
     let mut content = Vec::new();
     let mut styles = Vec::new();
+    let mut meta: Option<MetaPatch> = None;
     let mut errors = Vec::new();
     for op in ops {
+        // B1/C2: `set_core_props` never touches content.xml — its operands
+        // validate through the core_props channel and merge into one
+        // meta.xml patch (sequential last-write-wins per term, matching
+        // the OOXML route's sequential DOM application).
+        if matches!(op, PatchOp::SetCoreProps { .. }) {
+            match crate::core_props::meta_terms_from_op(op) {
+                Ok(terms) => meta.get_or_insert_with(MetaPatch::default).merge(terms),
+                Err(diags) => errors.extend(diags),
+            }
+            continue;
+        }
         match plan_op(index, source, op, odf_type, ir_ids, doc, styles_part) {
             Ok(ms) => {
                 if matches!(op, PatchOp::SetStyle { .. }) {
@@ -2232,7 +2306,11 @@ fn plan_all_ops<'a>(
         }
     }
     if errors.is_empty() {
-        Ok(BatchPlan { content, styles })
+        Ok(BatchPlan {
+            content,
+            styles,
+            meta,
+        })
     } else {
         Err(errors)
     }
@@ -2950,7 +3028,92 @@ fn plan_set_run_props<'a>(
             &format!("target kind {:?} cannot receive run formatting", loc.kind),
         )]);
     }
-    if !props.bold && !props.italic && props.font_name.is_none() && props.font_size_pt.is_none() {
+    // G6 (D4) + B1 (workplan 2026-12-30): the Wave-G run-prop groups
+    // (strike/highlight/vertAlign/smallCaps) and the B1 tri-state/value
+    // fields have NO odt route — the ODF direct-formatting writer only
+    // covers bold/italic/font-name/font-size (text:span fo:* attrs).  Refuse
+    // honestly when any of them is set (ODF-E-022) instead of silently
+    // dropping the fields (the H1 silent-accept class).  A tri-state
+    // `Some(false)` IS set (it writes `w:val="0"`), so the check is
+    // `is_some()`, not truthiness.
+    let mut unrouted_fields: Vec<&str> = Vec::new();
+    if props.strike {
+        unrouted_fields.push("strike");
+    }
+    if props.highlight.is_some() {
+        unrouted_fields.push("highlight");
+    }
+    if props.vert_align.is_some() {
+        unrouted_fields.push("vert_align");
+    }
+    if props.small_caps {
+        unrouted_fields.push("small_caps");
+    }
+    if props.underline.is_some() {
+        unrouted_fields.push("underline");
+    }
+    if props.color.is_some() {
+        unrouted_fields.push("color");
+    }
+    if props.caps.is_some() {
+        unrouted_fields.push("caps");
+    }
+    if props.double_strike.is_some() {
+        unrouted_fields.push("double_strike");
+    }
+    if props.shadow.is_some() {
+        unrouted_fields.push("shadow");
+    }
+    if props.outline.is_some() {
+        unrouted_fields.push("outline");
+    }
+    if props.emboss.is_some() {
+        unrouted_fields.push("emboss");
+    }
+    if props.imprint.is_some() {
+        unrouted_fields.push("imprint");
+    }
+    if props.vanish.is_some() {
+        unrouted_fields.push("vanish");
+    }
+    if props.web_hidden.is_some() {
+        unrouted_fields.push("web_hidden");
+    }
+    if props.complex_script.is_some() {
+        unrouted_fields.push("complex_script");
+    }
+    if props.cs_bold.is_some() {
+        unrouted_fields.push("cs_bold");
+    }
+    if props.cs_italic.is_some() {
+        unrouted_fields.push("cs_italic");
+    }
+    if props.math.is_some() {
+        unrouted_fields.push("math");
+    }
+    if props.no_proof.is_some() {
+        unrouted_fields.push("no_proof");
+    }
+    if props.rtl.is_some() {
+        unrouted_fields.push("rtl");
+    }
+    if props.snap_to_grid.is_some() {
+        unrouted_fields.push("snap_to_grid");
+    }
+    if props.spec_vanish.is_some() {
+        unrouted_fields.push("spec_vanish");
+    }
+    if !unrouted_fields.is_empty() {
+        return Err(vec![not_applicable(
+            "set_run_props",
+            odf_type,
+            &format!(
+                "run-prop field(s) {} have no ODF route (odt direct formatting covers bold/italic/font_name/font_size_pt only)",
+                unrouted_fields.join(", ")
+            ),
+        )]);
+    }
+    if props.is_unset() {
         return Err(vec![not_applicable(
             "set_run_props",
             odf_type,
@@ -3593,15 +3756,26 @@ fn plan_docx_set_table_cell<'a>(
     odf_type: &str,
     ir_ids: &HashSet<String>,
 ) -> Result<Vec<PlannedMutation>, Vec<Diagnostic>> {
-    let (table, row, col, content) = match op {
+    let (table, row, col, content, runs) = match op {
         PatchOp::DocxSetTableCell {
             table,
             row,
             col,
             content,
-        } => (table, *row, *col, content),
+            runs,
+        } => (table, *row, *col, content, runs),
         _ => return Ok(Vec::new()),
     };
+    // G5/D4: the rich-run payload is docx-only — ODF cell writes are
+    // plain-text (ods typed values / odt first-text:p rewrite).  Refuse
+    // honestly instead of silently dropping the runs.
+    if runs.is_some() {
+        return Err(vec![not_applicable(
+            "docx_set_table_cell",
+            odf_type,
+            "the `runs` payload is docx-only — ODF cell writes are plain-text; pass `content`",
+        )]);
+    }
     let id = table.as_str();
     let loc = resolve(index, ir_ids, id, odf_type)?;
     let label = format!("docx_set_table_cell on {} (row {}, col {})", id, row, col);
@@ -6324,6 +6498,7 @@ mod tests {
             italic,
             font_name: None,
             font_size_pt: None,
+            ..Default::default()
         }
     }
 
@@ -6806,6 +6981,7 @@ mod tests {
             italic: false,
             font_name: None,
             font_size_pt: Some(12.0),
+            ..Default::default()
         };
         let ops = vec![PatchOp::SetRunProps {
             elem: eid(&pid),
@@ -6828,6 +7004,7 @@ mod tests {
             italic: true,
             font_name: Some("Arial".into()),
             font_size_pt: None,
+            ..Default::default()
         };
         let ops = vec![PatchOp::SetRunProps {
             elem: eid(&pid),
@@ -6869,6 +7046,152 @@ mod tests {
         let res = exec(&src, FormatType::Odt, &ops);
         assert!(!res.accepted);
         assert!(has_code(&res, "ODF-E-022"));
+    }
+
+    #[test]
+    fn test_set_run_props_g6_fields_refused_odt() {
+        // G6 (D4): the Wave-G run-prop groups (strike/highlight/vert_align/
+        // small_caps) have NO odt route — setting any of them refuses
+        // ODF-E-022 honestly instead of silently dropping the fields (the H1
+        // silent-accept class).  A supported field alongside an unsupported
+        // one still refuses (no partial application).
+        let src = create_minimal_odt();
+        let pid = odt_eid("paragraph", &["para:0"], "Hello World");
+        for (label, props) in [
+            (
+                "strike",
+                RunProperties {
+                    strike: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "highlight",
+                RunProperties {
+                    highlight: Some("yellow".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "vert_align",
+                RunProperties {
+                    vert_align: Some("superscript".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "small_caps",
+                RunProperties {
+                    small_caps: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "bold+strike (mixed)",
+                RunProperties {
+                    bold: true,
+                    strike: true,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let ops = vec![PatchOp::SetRunProps {
+                elem: eid(&pid),
+                props,
+            }];
+            let res = exec(&src, FormatType::Odt, &ops);
+            assert!(
+                !res.accepted,
+                "{label} must refuse, got {:?}",
+                res.diagnostics
+            );
+            assert!(
+                has_code(&res, "ODF-E-022"),
+                "{label} must refuse ODF-E-022, got {:?}",
+                res.diagnostics
+            );
+            let msg = res
+                .diagnostics
+                .iter()
+                .find(|d| d.code == "ODF-E-022")
+                .map(|d| d.message.clone())
+                .unwrap_or_default();
+            assert!(
+                msg.contains("no ODF route"),
+                "{label}: unexpected message: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_set_run_props_b1_fields_refused_odt() {
+        // B1 (workplan 2026-12-30): the tri-state/value run-prop fields have
+        // NO odt route either — setting any of them (including a tri-state
+        // Some(false), which IS a real `w:val="0"` mutation) refuses
+        // ODF-E-022 honestly instead of silently dropping the fields.
+        let src = create_minimal_odt();
+        let pid = odt_eid("paragraph", &["para:0"], "Hello World");
+        for (label, props) in [
+            (
+                "underline",
+                RunProperties {
+                    underline: Some("double".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "color",
+                RunProperties {
+                    color: Some("E2483A".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "caps (tri-state true)",
+                RunProperties {
+                    caps: Some(true),
+                    ..Default::default()
+                },
+            ),
+            (
+                "caps (tri-state false)",
+                RunProperties {
+                    caps: Some(false),
+                    ..Default::default()
+                },
+            ),
+            (
+                "vanish (tri-state false)",
+                RunProperties {
+                    vanish: Some(false),
+                    ..Default::default()
+                },
+            ),
+            (
+                "bold+caps (mixed)",
+                RunProperties {
+                    bold: true,
+                    caps: Some(true),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let ops = vec![PatchOp::SetRunProps {
+                elem: eid(&pid),
+                props,
+            }];
+            let res = exec(&src, FormatType::Odt, &ops);
+            assert!(
+                !res.accepted,
+                "{label} must refuse, got {:?}",
+                res.diagnostics
+            );
+            assert!(
+                has_code(&res, "ODF-E-022"),
+                "{label} must refuse ODF-E-022, got {:?}",
+                res.diagnostics
+            );
+        }
     }
 
     #[test]
@@ -6918,6 +7241,32 @@ mod tests {
                 },
                 "pptx_add_slide",
             ),
+            // Wave C7a — chart creation is PPTX-scoped; ODF refuses it
+            // (ODF-E-020).
+            (
+                PatchOp::PptxAddChart {
+                    slide_id: "0".into(),
+                    chart_type: "column_clustered".into(),
+                    title: None,
+                    categories: vec!["A".into()],
+                    series: vec![gp_core::patch::PptxChartSeries {
+                        name: "S".into(),
+                        values: vec![1.0],
+                        x_values: None,
+                        bubble_sizes: None,
+                        color: None,
+                    }],
+                    x_pt: None,
+                    y_pt: None,
+                    width_pt: None,
+                    height_pt: None,
+                    legend: None,
+                    legend_position: None,
+                    category_axis_title: None,
+                    value_axis_title: None,
+                },
+                "pptx_add_chart",
+            ),
             (
                 PatchOp::TrackInsert {
                     anchor: eid("id-x"),
@@ -6945,6 +7294,42 @@ mod tests {
                     attrs: None,
                 },
                 "xml_patch",
+            ),
+            // Wave A4 (audit V3) — comment-add is DOCX-scoped; ODF refuses it
+            // (ODF-E-020).  The odt comment journey is the CLI/MCP
+            // comment_writer side path, not a PatchOp route.
+            (
+                PatchOp::DocxAddComment {
+                    anchor: eid("id-x"),
+                    text: "note".into(),
+                    author: None,
+                    initials: None,
+                    date: None,
+                    runs: None,
+                },
+                "docx_add_comment",
+            ),
+            // B5/B6 (workplan 2026-12-30) — table-level props and nested
+            // tables are DOCX-scoped; ODF refuses the variants (ODF-E-020).
+            (
+                PatchOp::DocxSetTableProps {
+                    table: eid("id-x"),
+                    alignment: None,
+                    autofit: None,
+                    table_direction: None,
+                },
+                "docx_set_table_props",
+            ),
+            (
+                PatchOp::DocxAddNestedTable {
+                    table: eid("id-x"),
+                    row: 0,
+                    col: 0,
+                    rows: 2,
+                    cols: 2,
+                    data: None,
+                },
+                "docx_add_nested_table",
             ),
         ];
         for (op, name) in cases {
@@ -7437,6 +7822,214 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
+    // csv-created ods (the CREATE path) — the ods e2e edit leg's shape
+    // ------------------------------------------------------------------
+
+    /// A `Spreadsheet` IR mirroring the csv `name,qty\napple,3\nbanana,5`
+    /// (the e2e ods leg's source): string header row + two data rows with
+    /// float second columns.
+    fn csv_like_spreadsheet() -> Spreadsheet {
+        use gp_core::ir::{Sheet, SheetCell, SheetRow};
+        let cell = |row: usize, col: usize, value: &str| SheetCell {
+            id: ElementId::from_str("id-000000000000"),
+            row,
+            col,
+            value: Some(value.to_string()),
+            formula: None,
+            cached_value: None,
+            style_name: None,
+            number_format: None,
+            rich: None,
+            style: None,
+            data_type: None,
+            typed_value: None,
+        };
+        let row = |cells: Vec<SheetCell>| SheetRow {
+            id: ElementId::from_str("id-000000000000"),
+            cells,
+            height: None,
+            hidden: None,
+        };
+        let mut sheet = Sheet {
+            name: "Sheet1".to_string(),
+            ..Default::default()
+        };
+        sheet
+            .rows
+            .push(row(vec![cell(0, 0, "name"), cell(0, 1, "qty")]));
+        sheet
+            .rows
+            .push(row(vec![cell(1, 0, "apple"), cell(1, 1, "3")]));
+        sheet
+            .rows
+            .push(row(vec![cell(2, 0, "banana"), cell(2, 1, "5")]));
+        let mut ss = Spreadsheet::default();
+        ss.sheets.push(sheet);
+        ss
+    }
+
+    /// An ODS built by the real CREATE path (`adapters_odf::create`) from
+    /// [`csv_like_spreadsheet`] — byte-identical in shape to what
+    /// `stichos create --source-type csv --format ods` emits.
+    fn created_csv_like_ods() -> Vec<u8> {
+        crate::create::create_minimal_ods(&csv_like_spreadsheet()).expect("create ods")
+    }
+
+    /// The tagged id of the FIRST cell in reader-IR order — exactly what
+    /// `stichos inspect` surfaces first for an ods, and the id a naive
+    /// script copies (the e2e leg's failure mode before the create fix:
+    /// the create path emitted `number-columns-repeated="1024"`, the reader
+    /// mirrored a value-less pseudo-row, and this first id was a pseudo-cell
+    /// with no DOM node — an honest `ODF-E-021` refusal).
+    fn first_ods_cell_tagged_id(src: &[u8]) -> Option<String> {
+        let pkg = parse_odf(src).ok()?;
+        let rr = read_ods(&pkg).ok()?;
+        let ss: Spreadsheet = serde_json::from_slice(&rr.ir).ok()?;
+        for sheet in &ss.sheets {
+            for r in &sheet.rows {
+                if let Some(cell) = r.cells.first() {
+                    let tag = format!("cell:{},{}", cell.row, cell.col);
+                    return Some(
+                        ElementId::derive("sheet_cell", &[&tag], cell)
+                            .as_str()
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        None
+    }
+
+    /// The csv-created ods must carry bare `table:table-column` declarations
+    /// (no `number-columns-repeated`), so the reader mints NO pseudo-row:
+    /// every IR cell carries a real content-anchored id, and the first cell
+    /// id `inspect` surfaces is the real (0,0) cell.
+    #[test]
+    fn test_created_ods_has_no_pseudo_row() {
+        let src = created_csv_like_ods();
+        let content = content_of(&src);
+        assert!(
+            !content.contains("number-columns-repeated"),
+            "create path must not emit a repeated column declaration: {}",
+            content
+        );
+        let pkg = parse_odf(&src).expect("created ods parses");
+        let rr = read_ods(&pkg).expect("reader parses created ods");
+        let ss: Spreadsheet = serde_json::from_slice(&rr.ir).expect("IR deserializes");
+        assert_eq!(ss.sheets.len(), 1);
+        assert_eq!(
+            ss.sheets[0].rows.len(),
+            3,
+            "no pseudo-row ahead of the data"
+        );
+        for sheet in &ss.sheets {
+            for r in &sheet.rows {
+                for cell in &r.cells {
+                    assert_eq!(
+                        cell.id.as_str(),
+                        ods_cell_id(cell.row, cell.col),
+                        "every created-ods cell must carry a real (non-pseudo) id"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The e2e leg's core regression: `set_cell_value` addressed by the
+    /// FIRST inspect-emitted cell id of a csv-created ods must resolve and
+    /// apply (accepted=true, value written + text synced, neighbour cell
+    /// untouched) — before the create fix this id was a pseudo-cell and the
+    /// op was honestly refused with `ODF-E-021`.
+    #[test]
+    fn test_created_ods_first_inspect_cell_id_set_cell_value() {
+        let src = created_csv_like_ods();
+        let first = first_ods_cell_tagged_id(&src).expect("first cell tagged id");
+        let ops = vec![PatchOp::SetCellValue {
+            cell: eid(&first),
+            value: "E2E-EDITED".into(),
+        }];
+        let res = exec(&src, FormatType::Ods, &ops);
+        assert!(
+            res.accepted,
+            "first inspect-emitted cell id must resolve: {:?}",
+            res.diagnostics
+        );
+        let out = content_of(&res.output);
+        assert!(
+            out.contains("office:string-value=\"E2E-EDITED\""),
+            "value written: {}",
+            out
+        );
+        assert!(
+            out.contains("<text:p>E2E-EDITED</text:p>"),
+            "visible text synced: {}",
+            out
+        );
+        assert!(out.contains("<text:p>qty</text:p>"), "neighbour untouched");
+        assert!(
+            out.contains("<text:p>apple</text:p>"),
+            "row below untouched"
+        );
+        assert_eq!(res.changed_element_ids, vec![first]);
+        assert!(
+            parse_odf(&res.output).is_ok(),
+            "output must be a valid package"
+        );
+    }
+
+    /// Native A1 addressing keeps working on a csv-created ods: with no
+    /// pseudo-row, `A1` is the REAL first cell (before the create fix it
+    /// addressed the pseudo-row and was honestly refused `ODF-E-021`).
+    #[test]
+    fn test_created_ods_native_a1_still_works() {
+        let src = created_csv_like_ods();
+        let ops = vec![PatchOp::SetCellComment {
+            sheet_name: "Sheet1".to_string(),
+            cell_ref: "A1".to_string(),
+            text: "A1 note".to_string(),
+            author: None,
+        }];
+        let res = exec(&src, FormatType::Ods, &ops);
+        assert!(
+            res.accepted,
+            "A1 must address the real first cell: {:?}",
+            res.diagnostics
+        );
+        let out = content_of(&res.output);
+        assert!(
+            out.contains("office:annotation") && out.contains(">A1 note</text:p>"),
+            "comment written: {}",
+            out
+        );
+        // A positional op agrees: row 0 / col 0 is the real "name" cell.
+        let sid = first_id_of_kind(&src, "ods", TargetKind::Sheet).expect("sheet id");
+        let ops2 = vec![PatchOp::DocxSetTableCell {
+            table: eid(&sid),
+            row: 0,
+            col: 0,
+            content: "renamed".to_string(),
+            runs: None,
+        }];
+        let res2 = exec(&src, FormatType::Ods, &ops2);
+        assert!(res2.accepted, "{:?}", res2.diagnostics);
+        assert!(content_of(&res2.output).contains("renamed"));
+    }
+
+    /// A genuinely bogus id on a csv-created ods keeps the honest refusal:
+    /// `ODF-E-021` (unknown element id), never a silent no-op.
+    #[test]
+    fn test_created_ods_bogus_id_refused() {
+        let src = created_csv_like_ods();
+        let ops = vec![PatchOp::SetCellValue {
+            cell: eid("id-0000000000ff"),
+            value: "X".into(),
+        }];
+        let res = exec(&src, FormatType::Ods, &ops);
+        assert!(!res.accepted);
+        assert!(has_code(&res, "ODF-E-021"));
+    }
+
+    // ------------------------------------------------------------------
     // W6.4 part A fixtures — docx_add_paragraph / docx_set_table_cell /
     // set_style / assign_style / set_cell_comment
     // ------------------------------------------------------------------
@@ -7876,6 +8469,7 @@ mod tests {
             row: 0,
             col: 0,
             content: "New".into(),
+            runs: None,
         }];
         let res = exec(&src, FormatType::Ods, &ops);
         assert!(res.accepted, "{:?}", res.diagnostics);
@@ -7899,6 +8493,7 @@ mod tests {
             row: 0,
             col: 1,
             content: "7".into(),
+            runs: None,
         }];
         let res = exec(&src, FormatType::Ods, &ops);
         assert!(res.accepted, "{:?}", res.diagnostics);
@@ -7916,6 +8511,7 @@ mod tests {
             row: 0,
             col: 1,
             content: "not-a-number".into(),
+            runs: None,
         }];
         let res = exec(&src, FormatType::Ods, &ops);
         assert!(!res.accepted);
@@ -7933,6 +8529,7 @@ mod tests {
             row: 1,
             col: 0,
             content: "42".into(),
+            runs: None,
         }];
         let res = exec(&src, FormatType::Ods, &ops);
         assert!(res.accepted, "{:?}", res.diagnostics);
@@ -7951,6 +8548,7 @@ mod tests {
             row: 0,
             col: 1,
             content: "X".into(),
+            runs: None,
         }];
         let res = exec(&src, FormatType::Ods, &ops);
         assert!(!res.accepted);
@@ -7969,12 +8567,14 @@ mod tests {
                 row: 0,
                 col: 0,
                 content: "A2".into(),
+                runs: None,
             },
             PatchOp::DocxSetTableCell {
                 table: eid(&sid),
                 row: 0,
                 col: 3,
                 content: "B2".into(),
+                runs: None,
             },
         ];
         let res2 = exec(&src, FormatType::Ods, &ops2);
@@ -7996,6 +8596,7 @@ mod tests {
                 row: 0,
                 col,
                 content: "X".into(),
+                runs: None,
             }];
             let res = exec(&src, FormatType::Ods, &ops);
             assert!(!res.accepted, "col {} must refuse", col);
@@ -8015,6 +8616,7 @@ mod tests {
             row: 1,
             col: 0,
             content: "Z".into(),
+            runs: None,
         }];
         let res2 = exec(&src, FormatType::Ods, &ops2);
         assert!(res2.accepted, "{:?}", res2.diagnostics);
@@ -8025,6 +8627,7 @@ mod tests {
             row: 0,
             col: 5,
             content: "X".into(),
+            runs: None,
         }];
         let res3 = exec(&src, FormatType::Ods, &ops3);
         assert!(!res3.accepted);
@@ -8040,6 +8643,7 @@ mod tests {
             row: 9,
             col: 0,
             content: "X".into(),
+            runs: None,
         }];
         let res = exec(&src, FormatType::Ods, &ops);
         assert!(!res.accepted);
@@ -8055,6 +8659,7 @@ mod tests {
             row: 0,
             col: 0,
             content: "X".into(),
+            runs: None,
         }];
         let res = exec(&src, FormatType::Ods, &ops);
         assert!(!res.accepted);
@@ -8079,6 +8684,7 @@ mod tests {
             row: 0,
             col: 0,
             content: "X".into(),
+            runs: None,
         }];
         let res = exec(&src, FormatType::Ods, &ops);
         assert!(res.accepted, "{:?}", res.diagnostics);
@@ -8102,6 +8708,7 @@ mod tests {
             row: 0,
             col: 0,
             content: "New".into(),
+            runs: None,
         }];
         let res = exec(&src, FormatType::Odt, &ops);
         assert!(res.accepted, "{:?}", res.diagnostics);
@@ -8119,6 +8726,7 @@ mod tests {
             row: 0,
             col: 1,
             content: "Plain".into(),
+            runs: None,
         }];
         let res = exec(&src, FormatType::Odt, &ops);
         assert!(res.accepted, "{:?}", res.diagnostics);
@@ -8139,6 +8747,7 @@ mod tests {
             row: 0,
             col: 2,
             content: "Mid".into(),
+            runs: None,
         }];
         let res = exec(&src, FormatType::Odt, &ops);
         assert!(res.accepted, "{:?}", res.diagnostics);
@@ -8155,6 +8764,7 @@ mod tests {
             row: 0,
             col: 3,
             content: "Fresh".into(),
+            runs: None,
         }];
         let res = exec(&src, FormatType::Odt, &ops);
         assert!(res.accepted, "{:?}", res.diagnostics);
@@ -8175,6 +8785,7 @@ mod tests {
             row: 5,
             col: 0,
             content: "X".into(),
+            runs: None,
         }];
         let res = exec(&src, FormatType::Odt, &ops_row);
         assert!(!res.accepted);
@@ -8184,6 +8795,7 @@ mod tests {
             row: 0,
             col: 9,
             content: "X".into(),
+            runs: None,
         }];
         let res2 = exec(&src, FormatType::Odt, &ops_col);
         assert!(!res2.accepted);
@@ -8199,6 +8811,7 @@ mod tests {
             row: 0,
             col: 0,
             content: "X".into(),
+            runs: None,
         }];
         let res = exec(&src, FormatType::Odt, &ops);
         assert!(!res.accepted);
@@ -8221,6 +8834,7 @@ mod tests {
             row: 0,
             col: 0,
             content: "X".into(),
+            runs: None,
         }];
         let res = exec(&src, FormatType::Odp, &ops);
         assert!(!res.accepted);
@@ -8236,6 +8850,7 @@ mod tests {
             row: 0,
             col: 0,
             content: "ReadBack".into(),
+            runs: None,
         }];
         let res = exec(&src, FormatType::Odt, &ops);
         assert!(res.accepted, "{:?}", res.diagnostics);
@@ -10199,6 +10814,7 @@ mod tests {
                 row: 0,
                 col: 0,
                 content: "Z".into(),
+                runs: None,
             }],
         );
         assert!(!res.accepted);
@@ -10237,6 +10853,7 @@ mod tests {
                 row: 0,
                 col: 0,
                 content: "Z".into(),
+                runs: None,
             }],
         );
         assert!(res.accepted, "{:?}", res.diagnostics);

@@ -722,6 +722,54 @@ impl DiagnosticRegistry {
                 description: "LaTeX engine required for pandoc PDF output; no fallback available",
             },
         );
+        // ENG codes — Wave A (A3) create self-gate.
+        entries.insert(
+            "ENG-E-031",
+            CodeEntry {
+                code: "ENG-E-031",
+                severity: Severity::Error,
+                category: "engine",
+                description:
+                    "created {} failed native validation ({} problem(s)) — not reporting success",
+            },
+        );
+        entries.insert(
+            "ENG-E-032",
+            CodeEntry {
+                code: "ENG-E-032",
+                severity: Severity::Error,
+                category: "engine",
+                description: "created document failed the python-pptx load probe: {}",
+            },
+        );
+        entries.insert(
+            "ENG-E-033",
+            CodeEntry {
+                code: "ENG-E-033",
+                severity: Severity::Error,
+                category: "engine",
+                description:
+                    "STICHOS_CREATE_PY_PROBE=on but python-pptx is unavailable for the load probe",
+            },
+        );
+        entries.insert(
+            "ENG-E-034",
+            CodeEntry {
+                code: "ENG-E-034",
+                severity: Severity::Error,
+                category: "engine",
+                description: "template carry-over could not be completed honestly: {}",
+            },
+        );
+        entries.insert(
+            "ENG-I-001",
+            CodeEntry {
+                code: "ENG-I-001",
+                severity: Severity::Info,
+                category: "engine",
+                description: "python-pptx load probe skipped (python-pptx unavailable; STICHOS_CREATE_PY_PROBE=auto)",
+            },
+        );
 
         // LIN (lint) codes
         entries.insert(
@@ -1330,6 +1378,43 @@ impl DiagnosticRegistry {
                 category: "validation",
                 description:
                     "patch batch conflict: `{}` and `{}` target overlapping regions of content.xml",
+            },
+        );
+        // ODF (adapters-odf) codes — Wave A (A3) create self-gate package validation.
+        entries.insert(
+            "ODF-E-024",
+            CodeEntry {
+                code: "ODF-E-024",
+                severity: Severity::Error,
+                category: "validation",
+                description: "dangling ODF manifest entry: `{}` has no matching part",
+            },
+        );
+        entries.insert(
+            "ODF-E-025",
+            CodeEntry {
+                code: "ODF-E-025",
+                severity: Severity::Error,
+                category: "validation",
+                description: "orphan ODF part: `{}` has no META-INF/manifest.xml file-entry",
+            },
+        );
+        entries.insert(
+            "ODF-E-026",
+            CodeEntry {
+                code: "ODF-E-026",
+                severity: Severity::Error,
+                category: "validation",
+                description: "ODF part `{}` is not well-formed XML: {}",
+            },
+        );
+        entries.insert(
+            "ODF-E-027",
+            CodeEntry {
+                code: "ODF-E-027",
+                severity: Severity::Error,
+                category: "validation",
+                description: "ODF mimetype invalid (missing / not first / not stored / bad value)",
             },
         );
         entries.insert(
@@ -3856,6 +3941,17 @@ impl DiagnosticRegistry {
         );
 
         entries.insert(
+            "ENG-W-012",
+            CodeEntry {
+                code: "ENG-W-012",
+                severity: Severity::Warning,
+                category: "engine",
+                description:
+                    "create: requested document properties were NOT applied — the pandoc→{} route has no document-properties write surface",
+            },
+        );
+
+        entries.insert(
             "GP-E-010",
             CodeEntry {
                 code: "GP-E-010",
@@ -3872,6 +3968,37 @@ impl DiagnosticRegistry {
                 severity: Severity::Error,
                 category: "validation",
                 description: "anchor healing mismatch: expected {} but got {}",
+            },
+        );
+
+        // Wave E1 (H1): strict op-payload validation — an unknown top-level
+        // payload key in a PatchOp JSON batch (see patch_payload.rs; the
+        // check is format-neutral, hence the GP- prefix, not OOX-).
+        entries.insert(
+            "GP-E-012",
+            CodeEntry {
+                code: "GP-E-012",
+                severity: Severity::Error,
+                category: "validation",
+                description: "unknown field '{}' in op '{}'",
+            },
+        );
+
+        // G5 (D4, report 04 §4.4): replace_text `old` validation — a non-empty
+        // `old` that does not equal the target element's current text refuses
+        // instead of blindly overwriting the element's text (the pre-G5 routes
+        // ignored `old` entirely).  Format-neutral (emitted from the gp-core
+        // IR path AND the docx/pptx writer routes), hence the GP- prefix —
+        // the GP-E-012 precedent.  ODF keeps its own ODF-E-021 no-match
+        // refusal (substring semantics).
+        entries.insert(
+            "GP-E-013",
+            CodeEntry {
+                code: "GP-E-013",
+                severity: Severity::Error,
+                category: "validation",
+                description:
+                    "replace_text: element '{}' current text does not match `old` — expected {:?}, actual {:?}; refusing a blind whole-text replacement (an empty `old` sets unconditionally)",
             },
         );
 
@@ -4169,7 +4296,8 @@ impl DiagnosticRegistry {
                 code: "OOX-E-056",
                 severity: Severity::Error,
                 category: "validation",
-                description: "SortRange: invalid range '{}' or sort_col outside the range width",
+                description:
+                    "SortRange: invalid or inverted range '{}' (endpoints must be in canonical order) or sort_col outside the range width",
             },
         );
 
@@ -4396,6 +4524,391 @@ impl DiagnosticRegistry {
                 severity: Severity::Warning,
                 category: "validation",
                 description: "XmlPatch is a raw escape hatch — edits are not revision-tracked",
+            },
+        );
+
+        // Wave A (A1): INV-2 honest-refusal codes — a failed or no-op route
+        // must never report accepted silently.
+        entries.insert(
+            "OOX-E-080",
+            CodeEntry {
+                code: "OOX-E-080",
+                severity: Severity::Error,
+                category: "validation",
+                description:
+                    "Patch op '{}' is not routable to the {} format — refusing a silent no-op",
+            },
+        );
+        entries.insert(
+            "OOX-E-081",
+            CodeEntry {
+                code: "OOX-E-081",
+                severity: Severity::Error,
+                category: "validation",
+                description: "Element '{}' not found in the target part — refusing a silent no-op",
+            },
+        );
+        entries.insert(
+            "OOX-E-082",
+            CodeEntry {
+                code: "OOX-E-082",
+                severity: Severity::Error,
+                category: "validation",
+                description:
+                    "set_cell_value: cell '{}' is a shared-string (t=\"s\") cell — replacing the <v> index with literal text would corrupt the workbook; refusing",
+            },
+        );
+        // A2 (audit V1): OOX-E-082's corruption case is now handled (the
+        // route appends a shared string and repoints the <v>); this is the
+        // residual broken-workbook refusal.  OOX-E-082 stays registered —
+        // contracts are additive-only — but is no longer emitted.
+        entries.insert(
+            "OOX-E-083",
+            CodeEntry {
+                code: "OOX-E-083",
+                severity: Severity::Error,
+                category: "validation",
+                description:
+                    "set_cell_value: cell '{}' is a shared-string (t=\"s\") cell but xl/sharedStrings.xml is missing, unparseable, or structurally broken — refusing",
+            },
+        );
+        // A3 (audit V1 follow-up): a value onto a formula cell would silently
+        // contradict the formula (or corrupt a numeric cache with a string),
+        // so the route refuses instead of emitting unloadable/misleading XML.
+        entries.insert(
+            "OOX-E-084",
+            CodeEntry {
+                code: "OOX-E-084",
+                severity: Severity::Error,
+                category: "validation",
+                description:
+                    "set_cell_value: cell '{}' holds a formula — refusing; a value replacement would silently contradict the formula or corrupt its cached result",
+            },
+        );
+        // Wave A (A3): relationships root-namespace integrity (audit V2 root cause).
+        entries.insert(
+            "OOX-E-085",
+            CodeEntry {
+                code: "OOX-E-085",
+                severity: Severity::Error,
+                category: "validation",
+                description:
+                    "relationships part `{}` uses root namespace `{}` instead of the OPC package relationships namespace",
+            },
+        );
+        // Wave A (A5, audit V5): a rich write onto a formula cell would silently
+        // contradict the formula (or corrupt its cached result), so the route
+        // refuses instead of emitting XML that misrepresents the cell — the
+        // set_cell_rich mirror of OOX-E-084.
+        entries.insert(
+            "OOX-E-086",
+            CodeEntry {
+                code: "OOX-E-086",
+                severity: Severity::Error,
+                category: "validation",
+                description:
+                    "set_cell_rich: cell '{}' holds a formula — refusing; rich content would silently contradict the formula or corrupt its cached result",
+            },
+        );
+        // Wave A (A6, audit V6): CT_WorkbookProtection has NO plaintext
+        // `password` attribute (the legacy raw-password attribute exists only
+        // on CT_SheetProtection); emitting one makes the whole workbook
+        // unloadable in openpyxl.  A spec-conformant workbook password
+        // requires the hash form (SHA-512 + salt + spin count), which is not
+        // implemented — refuse honestly instead of writing non-spec XML or
+        // applying protection that implies an unstored password.
+        entries.insert(
+            "OOX-E-087",
+            CodeEntry {
+                code: "OOX-E-087",
+                severity: Severity::Error,
+                category: "validation",
+                description:
+                    "set_workbook_protection: password supplied but workbook password hashing is not implemented — refusing to write a non-spec `password` attribute (CT_WorkbookProtection has none) or apply protection that implies an unstored password",
+            },
+        );
+        // Wave A (A7, audit V8): docx_split_cell used to be a silent no-op on
+        // merged cells — its span lookup read gridSpan among the <w:tc>
+        // element's DIRECT children while the merge writer writes it inside
+        // w:tcPr, so the span always read 1 and the op reported success
+        // without restoring a cell.  The lookup now mirrors the merge writer;
+        // a genuinely unmerged target (no gridSpan, or gridSpan=1) is an
+        // honest refusal (INV-2), never a silent success.
+        entries.insert(
+            "OOX-E-088",
+            CodeEntry {
+                code: "OOX-E-088",
+                severity: Severity::Error,
+                category: "validation",
+                description:
+                    "docx_split_cell: cell at row {} col {} is not horizontally merged (no gridSpan in w:tcPr, or gridSpan=1) — nothing to split",
+            },
+        );
+        // Wave C (C1, audit C10/finding 5): docx_set_para_props operand
+        // validation — an invalid enum value or a contradictory
+        // first_line+hanging pair is an honest refusal (INV-2), never a
+        // silent coercion into schema-invalid or misleading markup.
+        entries.insert(
+            "OOX-E-089",
+            CodeEntry {
+                code: "OOX-E-089",
+                severity: Severity::Error,
+                category: "validation",
+                description:
+                    "docx_set_para_props: invalid value '{}' for '{}' — refusing instead of silently coercing (valid: {})",
+            },
+        );
+
+        entries.insert(
+            "OOX-E-090",
+            CodeEntry {
+                code: "OOX-E-090",
+                severity: Severity::Error,
+                category: "validation",
+                description:
+                    "set_core_props: refusing — '{}' (no valid core-properties field, invalid W3CDTF date, or missing/unparseable docProps/core.xml)",
+            },
+        );
+        // Wave C (C3, audit W10/R22/G2): the pptx AddHyperlink route refuses
+        // an empty or XML-illegal target instead of writing an unloadable
+        // relationship (INV-2: never a silent no-op, never corrupt output).
+        entries.insert(
+            "OOX-E-091",
+            CodeEntry {
+                code: "OOX-E-091",
+                severity: Severity::Error,
+                category: "validation",
+                description:
+                    "add_hyperlink: invalid hyperlink target '{}' — refusing (empty/whitespace-only, or contains an XML 1.0-illegal control character)",
+            },
+        );
+        // Wave C (C4, audit C7/P19): docx_add_section operand validation —
+        // an invalid start_type, or a body without a sentinel w:sectPr to
+        // inherit from, is an honest refusal (INV-2), never a silent
+        // coercion or a fabricated empty section.
+        entries.insert(
+            "OOX-E-092",
+            CodeEntry {
+                code: "OOX-E-092",
+                severity: Severity::Error,
+                category: "validation",
+                description:
+                    "docx_add_section: refusing — '{}' (invalid start_type, or the document body carries no w:sectPr to inherit from)",
+            },
+        );
+        // Wave C (C4, audit C12): docx_delete_style unknown-target refusal —
+        // deleting a style that does not exist is an honest refusal (INV-2),
+        // never a silent no-op.
+        entries.insert(
+            "OOX-E-093",
+            CodeEntry {
+                code: "OOX-E-093",
+                severity: Severity::Error,
+                category: "validation",
+                description:
+                    "docx_delete_style: refusing — '{}' (no style with that w:styleId, or the package carries no parseable word/styles.xml)",
+            },
+        );
+        // Wave C (C4, audit C18/P3b): docx_merge_cells merge-region
+        // validation — a degenerate 1x1 "merge", an inverted/out-of-range
+        // region, or an already-merged target cell is an honest refusal
+        // (INV-2).  The pre-A1 route swallowed the writer's Err and reported
+        // accepted=true while writing nothing (the P3b silent no-op).
+        entries.insert(
+            "OOX-E-094",
+            CodeEntry {
+                code: "OOX-E-094",
+                severity: Severity::Error,
+                category: "validation",
+                description:
+                    "docx_merge_cells: refusing — '{}' (degenerate or out-of-range merge region, or an already-merged target cell)",
+            },
+        );
+        // Wave C (C5, audit S5/R15): pptx_set_table_props operand validation —
+        // a no-field "set", a malformed tableStyleId GUID, a width/height
+        // vector whose length does not match the table's column/row count, a
+        // negative width/height, or a bare table (C5-remainder: a graphicFrame
+        // without <p:xfrm> cannot honour the extent-sync contract; python-pptx
+        // raises InvalidXmlError on that edge, measured 1.0.2) are honest
+        // refusals (INV-2), never a schema-invalid or ambiguous write.
+        entries.insert(
+            "OOX-E-095",
+            CodeEntry {
+                code: "OOX-E-095",
+                severity: Severity::Error,
+                category: "validation",
+                description:
+                    "pptx_set_table_props: refusing — '{}' (no property field supplied, malformed tableStyleId GUID, col_widths_pt/row_heights_pt length != table column/row count, a negative width/height, or a bare table — a graphicFrame without <p:xfrm> whose extent cannot be re-synced, C5-remainder)",
+            },
+        );
+        // Wave C (C5, audit S5/G9): pptx_set_paragraph_props operand
+        // validation — a no-field "set", an out-of-range paragraph index, an
+        // indent level > 8, an unknown alignment name, contradictory
+        // line_spacing + line_spacing_pt, an out-of-range spacing value, a
+        // two-bullet payload, a multi-char/empty bullet_char, or half a
+        // table-cell address (C5-remainder) are honest refusals (INV-2),
+        // never a silent coercion.
+        entries.insert(
+            "OOX-E-096",
+            CodeEntry {
+                code: "OOX-E-096",
+                severity: Severity::Error,
+                category: "validation",
+                description:
+                    "pptx_set_paragraph_props: refusing — '{}' (no property field supplied, paragraph index out of range, level > 8, unknown alignment, both line_spacing and line_spacing_pt, a spacing value out of range, bullet_char + bullet_none=true together, a bullet_char that is not exactly one character, table_row without table_col or vice versa, or a graphicFrame target without cell addressing)",
+            },
+        );
+        // Wave C (C6, audit G15): set_row_col_dim operand validation — an op
+        // with no target index, an index outside the sheet grid (col > 16384 /
+        // row > 1048576, in whichever basis index_basis selects), an
+        // outline_level above ECMA-376's 0..=7, or an unknown index_basis is
+        // an honest refusal (INV-2), never a silent no-op or a grid-exceeding
+        // <col>/<row> element.
+        entries.insert(
+            "OOX-E-097",
+            CodeEntry {
+                code: "OOX-E-097",
+                severity: Severity::Error,
+                category: "validation",
+                description:
+                    "set_row_col_dim: refusing — '{}' (no target index supplied, index outside the sheet grid, outline_level above 7, or unknown index_basis)",
+            },
+        );
+        // Wave C (C7a, audit 03-python-pptx V11): pptx_add_chart operand
+        // validation — an unknown chart_type, an empty series list, empty
+        // categories, a series whose values length != the categories length,
+        // or negative/zero geometry is an honest refusal (INV-2), never a
+        // silently coerced chart.
+        entries.insert(
+            "OOX-E-098",
+            CodeEntry {
+                code: "OOX-E-098",
+                severity: Severity::Error,
+                category: "validation",
+                description:
+                    "pptx_add_chart: refusing — '{}' (unknown chart_type, empty series list, empty categories, series values length != categories length, or negative/zero geometry)",
+            },
+        );
+        // C6-closure tranche (audit §10.5 C6 criteria-write): set_auto_filter
+        // filter_columns operand validation — a duplicate col_id within one
+        // op, an empty values list, or a col_id outside the range's column
+        // span is an honest refusal (INV-2), never a schema-invalid or
+        // ambiguous <filterColumn>.  Wave G4 (X3) widens the class to the
+        // customFilters/top10 operands: no/multiple criterion kinds on one
+        // spec, empty custom_filters, custom_filters_and without
+        // custom_filters, empty condition val, unknown filter operator, >2
+        // conditions (CT_CustomFilters maxOccurs=2), top10 val <= 0.
+        entries.insert(
+            "OOX-E-099",
+            CodeEntry {
+                code: "OOX-E-099",
+                severity: Severity::Error,
+                category: "validation",
+                description:
+                    "set_auto_filter: refusing — '{}' (duplicate col_id within one op, empty filter values, col_id outside the filter range's column span, or a malformed customFilters/top10 operand: no/multiple criterion kinds, empty custom_filters, custom_filters_and without custom_filters, empty condition val, unknown operator, more than two conditions, or top10 val <= 0)",
+            },
+        );
+        // G2 follow-up (reverify P1 corruption class): the replace_text id
+        // DID resolve to a real element, but the element carries no text
+        // carrier — the span mutation would inject a raw text child at the
+        // element level (e.g. `<p:sp>ALPHA</p:sp>`), which is schema-invalid
+        // and invisible to python-pptx read-backs.  Honest refusal, never
+        // corruption (honesty doctrine).
+        entries.insert(
+            "OOX-E-100",
+            CodeEntry {
+                code: "OOX-E-100",
+                severity: Severity::Error,
+                category: "validation",
+                description:
+                    "Element '{}' is not text-editable — the resolved target has no text carrier (no w:t/a:t or text node in its subtree); refusing a corrupting raw-text injection",
+            },
+        );
+        // G5 (D4, report 04 §4.6): docx_set_table_cell operand validation —
+        // an empty `runs` payload refuses (a no-op payload is never a silent
+        // success; pass `content` for a plain-text set or a non-empty runs
+        // list).
+        entries.insert(
+            "OOX-E-101",
+            CodeEntry {
+                code: "OOX-E-101",
+                severity: Severity::Error,
+                category: "validation",
+                description:
+                    "docx_set_table_cell: 'runs' must not be empty — pass content for a plain-text set or a non-empty runs list",
+            },
+        );
+        // G6 (D4, report 04 §4.4): set_run_props operand validation — an
+        // unknown `highlight` (outside the ECMA ST_Highlight,
+        // python-docx-compatible set) or `vert_align` (outside
+        // superscript/subscript) refuses instead of writing a
+        // schema-invalid w:val or silently dropping the field.
+        entries.insert(
+            "OOX-E-102",
+            CodeEntry {
+                code: "OOX-E-102",
+                severity: Severity::Error,
+                category: "validation",
+                description:
+                    "set_run_props: refusing — '{}' is not a valid ECMA ST_Highlight / ST_VerticalAlignRun value (highlight: black, blue, cyan, darkBlue, darkCyan, darkGray, darkGreen, darkMagenta, darkRed, darkYellow, green, lightGray, magenta, red, white, yellow; vertAlign: superscript, subscript)",
+            },
+        );
+        // G5b (2026-12-30): docx table-style resolution — a `style` value
+        // matching neither a `w:styleId` nor a style `w:name` in
+        // word/styles.xml refuses instead of writing a dangling
+        // `<w:tblStyle>` reference (python-docx silently falls back to
+        // "Normal Table" reading a dangling id — a mis-apply, no diagnostic).
+        entries.insert(
+            "OOX-E-103",
+            CodeEntry {
+                code: "OOX-E-103",
+                severity: Severity::Error,
+                category: "validation",
+                description:
+                    "docx table style: refusing — '{}' matches neither a w:styleId nor a style w:name in word/styles.xml; pass a styleId or the exact style name (python-docx matches names)",
+            },
+        );
+        // A2 (2026-12-30, carried G12 / pptx reverify N5): a same-batch slide
+        // target that resolves to a part an earlier op in the batch deleted —
+        // the edit would be silently discarded by the removal pass, so the
+        // batch refuses (pptx writer ghost-target honesty net).
+        entries.insert(
+            "OOX-E-104",
+            CodeEntry {
+                code: "OOX-E-104",
+                severity: Severity::Error,
+                category: "validation",
+                description:
+                    "pptx batch: slide target resolved to '{}' — a part an earlier op in this batch deleted; the edit would apply to nothing, so the batch refuses (address a surviving slide by ordinal, part name, or id-…)",
+            },
+        );
+        // B6 (2026-12-31, workplan 2026-12-30): docx nested-table depth limit
+        // — `docx_add_nested_table` supports ONE nesting level (top-level
+        // table → nested table); a target table that is itself nested refuses
+        // instead of betting the grid machinery on deeper structures (the
+        // OOX-E-080 no-safe-target-class precedent).
+        entries.insert(
+            "OOX-E-106",
+            CodeEntry {
+                code: "OOX-E-106",
+                severity: Severity::Error,
+                category: "validation",
+                description:
+                    "docx_add_nested_table: target table '{}' is itself nested (depth {}) — the op supports one nesting level (a top-level table's cell), so a nested-in-nested insert refuses rather than risk the outer grid; address a top-level table",
+            },
+        );
+        // A2 (2026-12-30, carried G12 / pptx reverify N5): residual
+        // snapshot-resolution warning — a decimal slide_id out of range of
+        // the post-mutation deck that resolved via the slideN part-name
+        // convention against the batch-start part map.
+        entries.insert(
+            "OOX-W-401",
+            CodeEntry {
+                code: "OOX-W-401",
+                severity: Severity::Warning,
+                category: "validation",
+                description:
+                    "pptx batch: slide_id '{}' resolved to '{}' via the slideN part-name fallback against the batch-start deck — an earlier op in this batch restructured the slide list, so ordinals address the post-mutation deck and this ordinal was out of range; address slides by id-… or part name for deterministic targeting",
             },
         );
 
@@ -4896,6 +5409,20 @@ mod tests {
             "OOX-E-078",
             "OOX-E-079",
             "OOX-W-400",
+            // Wave A (A1): INV-2 honest-refusal codes.
+            "OOX-E-080",
+            "OOX-E-081",
+            "OOX-E-082",
+            // Wave A (A2): residual shared-string refusal.
+            "OOX-E-083",
+            // Wave A (A3): formula-cell value refusal.
+            "OOX-E-084",
+            // Wave A (A3): relationships root-namespace integrity (audit V2).
+            "OOX-E-085",
+            // Wave A (A5): set_cell_rich formula-cell refusal (audit V5).
+            "OOX-E-086",
+            // Wave A (A6): set_workbook_protection password refusal (audit V6).
+            "OOX-E-087",
             "RHI-E-007",
             "RHI-E-008",
             "ODF-E-001",
@@ -4906,6 +5433,11 @@ mod tests {
             "ODF-E-021",
             "ODF-E-022",
             "ODF-E-023",
+            // Wave A (A3): ODF create self-gate package validation.
+            "ODF-E-024",
+            "ODF-E-025",
+            "ODF-E-026",
+            "ODF-E-027",
             "ODF-R200",
             "ODF-R201",
             "ODF-R210",
@@ -4948,6 +5480,12 @@ mod tests {
             "ENG-E-134",
             "ENG-E-135",
             "ENG-E-030",
+            // Wave A (A3): create self-gate.
+            "ENG-E-031",
+            "ENG-E-032",
+            "ENG-E-033",
+            "ENG-E-034",
+            "ENG-I-001",
             "ENG-E-201",
             "ENG-E-202",
             "ENG-E-203",

@@ -27,7 +27,8 @@ pub struct ScriptDocRequest<'a> {
     pub path: &'a std::path::Path,
     /// Output path for committed bytes (default: `<stem>.edited.<ext>` beside the source).
     pub output: Option<&'a std::path::Path>,
-    /// Apply without tracked revisions (docx default is tracked).
+    /// Apply without a revision-tracking context (committed batches are never
+    /// wrapped in revision markup — A9 / audit V10).
     pub direct: bool,
     /// Author name for revision markup.
     pub author: &'a str,

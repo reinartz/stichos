@@ -877,6 +877,7 @@ fn test_xlsx_autofilter_write() {
     let op = gp_core::patch::PatchOp::SetAutoFilter {
         sheet_name: sheet.clone(),
         range: Some(XLSX_FILTER_RANGE.into()),
+        filter_columns: None,
     };
     let writer = adapters_ooxml::xlsx_writer::XlsxPatchWriter::new(&pkg, vec![op]);
     let result = writer.write();
@@ -955,21 +956,50 @@ fn tiny_png() -> Vec<u8> {
 
 /// test_pptx_shape_write — apply SetShapeProps PatchOp against a real IR
 /// shape id, verify the slide part actually changed (R26.5-6c: bogus ids must
-/// error, real ids must modify).
+/// error, real ids must modify). The target is the first corpus deck whose
+/// slides carry an sp-based shape (`SlideElementKind::Other(_)` — the kind
+/// every `a:sp` surfaces as); a chart-only deck's first slide carries only
+/// the chart's Drawing frame, whose fill does not land in an `a:sp` chain, so
+/// the deck is skipped (same find-the-first-deck pattern as
+/// test_pptx_table_cell_text_write).
 #[test]
 fn test_pptx_shape_write() {
     let files = corpus_files("pptx");
     if files.is_empty() {
         return;
     }
-    let data = std::fs::read(files.first().unwrap()).expect("read corpus pptx");
+    let is_sp_based =
+        |e: &gp_core::ir::SlideElement| matches!(e.kind, gp_core::ir::SlideElementKind::Other(_));
+    let mut chosen: Option<(Vec<u8>, String, String)> = None;
+    for file in &files {
+        let data = std::fs::read(file).expect("read corpus pptx");
+        let pkg = match adapters_ooxml::opc::parse_opc(&data) {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        let pres = ir_pres(&pkg);
+        if let Some(slide) = pres
+            .slides
+            .iter()
+            .find(|s| s.elements.iter().any(is_sp_based))
+        {
+            let shape = slide
+                .elements
+                .iter()
+                .find(|e| is_sp_based(e))
+                .expect("slide with an sp-based element yields one");
+            chosen = Some((data, slide.id.to_string(), shape.id.to_string()));
+            break;
+        }
+    }
+    let (data, slide_id, shape_id) = match chosen {
+        Some(c) => c,
+        None => return, // no corpus deck with an sp-based shape
+    };
     let pkg = adapters_ooxml::opc::parse_opc(&data).expect("parse pptx");
-    let pres = ir_pres(&pkg);
-    let slide = pres.slides.first().expect("corpus deck has slides");
-    let shape = slide.elements.first().expect("corpus slide has shapes");
     let op = gp_core::patch::PatchOp::SetShapeProps {
-        slide_id: slide.id.to_string(),
-        shape_id: shape.id.to_string(),
+        slide_id: slide_id.clone(),
+        shape_id,
         x_pt: Some(100.0),
         y_pt: Some(50.0),
         width_pt: Some(200.0),
@@ -1001,7 +1031,7 @@ fn test_pptx_shape_write() {
     .expect("shape fill must be solidFill inside spPr inside the target sp");
     // An unresolvable shape id must error, not silently no-op.
     let bad = gp_core::patch::PatchOp::SetShapeProps {
-        slide_id: slide.id.to_string(),
+        slide_id: slide_id.clone(),
         shape_id: "no-such-shape".into(),
         x_pt: Some(1.0),
         y_pt: None,
@@ -1255,6 +1285,9 @@ fn test_xlsx_rowcol_dim_write() {
         row_index: None,
         height: None,
         hidden: None,
+        outline_level: None,
+        collapsed: None,
+        index_basis: None,
     };
     let writer = adapters_ooxml::xlsx_writer::XlsxPatchWriter::new(&pkg, vec![op]);
     let result = writer.write();
@@ -1806,25 +1839,45 @@ fn test_pptx_insert_picture_write() {
 }
 
 /// test_pptx_slide_text_write — apply SetSlideText against a real IR shape:
-/// the intended text must appear in the output (R26.5-6c).
+/// the intended text must appear in the output (R26.5-6c). The target deck is
+/// the first corpus deck carrying a text shape (a chart-only deck carries
+/// none — same find-the-first-deck pattern as test_pptx_table_cell_text_write).
 #[test]
 fn test_pptx_slide_text_write() {
     let files = corpus_files("pptx");
     if files.is_empty() {
         return;
     }
-    let data = std::fs::read(files.first().unwrap()).expect("read corpus pptx");
+    let mut chosen: Option<(Vec<u8>, String, String)> = None;
+    for file in &files {
+        let data = std::fs::read(file).expect("read corpus pptx");
+        let pkg = match adapters_ooxml::opc::parse_opc(&data) {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        let pres = ir_pres(&pkg);
+        if let Some(slide) = pres
+            .slides
+            .iter()
+            .find(|s| s.elements.iter().any(|e| e.text.is_some()))
+        {
+            let shape = slide
+                .elements
+                .iter()
+                .find(|e| e.text.is_some())
+                .expect("slide with text carries a text shape");
+            chosen = Some((data, slide.id.to_string(), shape.id.to_string()));
+            break;
+        }
+    }
+    let (data, slide_id, shape_id) = match chosen {
+        Some(c) => c,
+        None => return, // no corpus deck with a text shape
+    };
     let pkg = adapters_ooxml::opc::parse_opc(&data).expect("parse pptx");
-    let pres = ir_pres(&pkg);
-    let slide = pres.slides.first().expect("corpus deck has slides");
-    let shape = slide
-        .elements
-        .iter()
-        .find(|e| e.text.is_some())
-        .expect("corpus slide has a text shape");
     let op = gp_core::patch::PatchOp::SetSlideText {
-        slide_id: slide.id.to_string(),
-        shape_id: shape.id.to_string(),
+        slide_id,
+        shape_id,
         text: "New Title".into(),
     };
     let patch_result = adapters_ooxml::pptx_writer::PptxPatchWriter::new(&pkg, vec![op])
@@ -1952,16 +2005,23 @@ fn test_docx_insert_write() {
         kind: "inserted-node".to_string(),
     };
     let writer = adapters_ooxml::docx_writer::DocxPatchWriter::new(&pkg, vec![op]);
+    // A1 (INV-2): an unmatched element id is an honest refusal (OOX-E-081),
+    // never a silent no-op.
     let result = writer.write();
-    match result {
-        Ok(pr) => assert!(!pr
-            .diagnostics
+    let diags: Vec<gp_core::diagnostics::Diagnostic> = match result {
+        Ok(pr) => pr.diagnostics,
+        Err(diags) => diags,
+    };
+    assert!(
+        diags
             .iter()
-            .any(|d| d.severity == gp_core::diagnostics::Severity::Error)),
-        Err(diags) => assert!(!diags
+            .any(|d| d.code == "OOX-E-081" && d.severity == gp_core::diagnostics::Severity::Error),
+        "unmatched element id must refuse with OOX-E-081, got: {:?}",
+        diags
             .iter()
-            .any(|d| d.severity == gp_core::diagnostics::Severity::Error)),
-    }
+            .map(|d| (&d.code, &d.message))
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -1974,16 +2034,23 @@ fn test_docx_replace_text_write() {
         new: "zzz_replacement_text_xyz".to_string(),
     };
     let writer = adapters_ooxml::docx_writer::DocxPatchWriter::new(&pkg, vec![op]);
+    // A1 (INV-2): an unmatched element id is an honest refusal (OOX-E-081),
+    // never a silent no-op.
     let result = writer.write();
-    match result {
-        Ok(pr) => assert!(!pr
-            .diagnostics
+    let diags: Vec<gp_core::diagnostics::Diagnostic> = match result {
+        Ok(pr) => pr.diagnostics,
+        Err(diags) => diags,
+    };
+    assert!(
+        diags
             .iter()
-            .any(|d| d.severity == gp_core::diagnostics::Severity::Error)),
-        Err(diags) => assert!(!diags
+            .any(|d| d.code == "OOX-E-081" && d.severity == gp_core::diagnostics::Severity::Error),
+        "unmatched element id must refuse with OOX-E-081, got: {:?}",
+        diags
             .iter()
-            .any(|d| d.severity == gp_core::diagnostics::Severity::Error)),
-    }
+            .map(|d| (&d.code, &d.message))
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -1994,16 +2061,23 @@ fn test_docx_delete_write() {
         elem: gp_core::ir::ElementId::default(),
     };
     let writer = adapters_ooxml::docx_writer::DocxPatchWriter::new(&pkg, vec![op]);
+    // A1 (INV-2): an unmatched element id is an honest refusal (OOX-E-081),
+    // never a silent no-op.
     let result = writer.write();
-    match result {
-        Ok(pr) => assert!(!pr
-            .diagnostics
+    let diags: Vec<gp_core::diagnostics::Diagnostic> = match result {
+        Ok(pr) => pr.diagnostics,
+        Err(diags) => diags,
+    };
+    assert!(
+        diags
             .iter()
-            .any(|d| d.severity == gp_core::diagnostics::Severity::Error)),
-        Err(diags) => assert!(!diags
+            .any(|d| d.code == "OOX-E-081" && d.severity == gp_core::diagnostics::Severity::Error),
+        "unmatched element id must refuse with OOX-E-081, got: {:?}",
+        diags
             .iter()
-            .any(|d| d.severity == gp_core::diagnostics::Severity::Error)),
-    }
+            .map(|d| (&d.code, &d.message))
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -2017,19 +2091,27 @@ fn test_docx_set_run_props_write() {
             italic: false,
             font_name: Some("Arial".to_string()),
             font_size_pt: Some(14.0),
+            ..Default::default()
         },
     };
     let writer = adapters_ooxml::docx_writer::DocxPatchWriter::new(&pkg, vec![op]);
+    // A1 (INV-2): an unmatched element id is an honest refusal (OOX-E-081),
+    // never a silent no-op.
     let result = writer.write();
-    match result {
-        Ok(pr) => assert!(!pr
-            .diagnostics
+    let diags: Vec<gp_core::diagnostics::Diagnostic> = match result {
+        Ok(pr) => pr.diagnostics,
+        Err(diags) => diags,
+    };
+    assert!(
+        diags
             .iter()
-            .any(|d| d.severity == gp_core::diagnostics::Severity::Error)),
-        Err(diags) => assert!(!diags
+            .any(|d| d.code == "OOX-E-081" && d.severity == gp_core::diagnostics::Severity::Error),
+        "unmatched element id must refuse with OOX-E-081, got: {:?}",
+        diags
             .iter()
-            .any(|d| d.severity == gp_core::diagnostics::Severity::Error)),
-    }
+            .map(|d| (&d.code, &d.message))
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -2041,20 +2123,27 @@ fn test_xlsx_set_cell_value_write() {
         value: "zzz_test_cell_value_xyz".to_string(),
     };
     let writer = adapters_ooxml::xlsx_writer::XlsxPatchWriter::new(&pkg, vec![op]);
+    // A1 (INV-2): an unmatched element id is an honest refusal (OOX-E-081),
+    // never a silent no-op.
     let result = writer.write();
-    match result {
-        Ok(pr) => assert!(!pr
-            .diagnostics
+    let diags: Vec<gp_core::diagnostics::Diagnostic> = match result {
+        Ok(pr) => pr.diagnostics,
+        Err(diags) => diags,
+    };
+    assert!(
+        diags
             .iter()
-            .any(|d| d.severity == gp_core::diagnostics::Severity::Error)),
-        Err(diags) => assert!(!diags
+            .any(|d| d.code == "OOX-E-081" && d.severity == gp_core::diagnostics::Severity::Error),
+        "unmatched element id must refuse with OOX-E-081, got: {:?}",
+        diags
             .iter()
-            .any(|d| d.severity == gp_core::diagnostics::Severity::Error)),
-    }
+            .map(|d| (&d.code, &d.message))
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test]
-fn test_xlsx_set_cell_rich_write() {
+fn test_xlsx_set_cell_rich_unmatched_id_refused() {
     let data = std::fs::read(corpus_files("xlsx").first().unwrap()).expect("read corpus xlsx");
     let pkg = adapters_ooxml::opc::parse_opc(&data).expect("parse xlsx");
     let op = gp_core::patch::PatchOp::SetCellRich {
@@ -2068,16 +2157,265 @@ fn test_xlsx_set_cell_rich_write() {
         }],
     };
     let writer = adapters_ooxml::xlsx_writer::XlsxPatchWriter::new(&pkg, vec![op]);
+    // A1 (INV-2): an unmatched element id is an honest refusal (OOX-E-081),
+    // never a silent no-op.
     let result = writer.write();
-    match result {
-        Ok(pr) => assert!(!pr
-            .diagnostics
+    let diags: Vec<gp_core::diagnostics::Diagnostic> = match result {
+        Ok(pr) => pr.diagnostics,
+        Err(diags) => diags,
+    };
+    assert!(
+        diags
             .iter()
-            .any(|d| d.severity == gp_core::diagnostics::Severity::Error)),
-        Err(diags) => assert!(!diags
+            .any(|d| d.code == "OOX-E-081" && d.severity == gp_core::diagnostics::Severity::Error),
+        "unmatched element id must refuse with OOX-E-081, got: {:?}",
+        diags
             .iter()
-            .any(|d| d.severity == gp_core::diagnostics::Severity::Error)),
-    }
+            .map(|d| (&d.code, &d.message))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// A5 (audit V5): `set_cell_rich` on a real cell REPLACES the cell's content
+/// with a single rich `<is>` — the exact defect the pre-A5 route had (it
+/// appended a second `<is>` beside the old `<v>`/`<is>`; schema-invalid, and
+/// openpyxl read the OLD value).  This uses the shared-strings fixture's A1
+/// (`t="s"`), so the write must also CONVERT the cell to `t="inlineStr"` (no
+/// SST append — the reader only surfaces inline runs, audit R11).
+#[test]
+fn test_xlsx_set_cell_rich_write() {
+    let path = corpus_blobs().join("shared-strings-xlsx-001.xlsx");
+    let data = std::fs::read(&path).expect("read shared-strings fixture");
+    let pkg = adapters_ooxml::opc::parse_opc(&data).expect("parse xlsx");
+    let marker = "zzz_rich_write_marker";
+    let op = gp_core::patch::PatchOp::SetCellRich {
+        cell: gp_core::ir::ElementId::from_str("A1"),
+        runs: vec![
+            gp_core::ir::CellRun {
+                text: "bold ".to_string(),
+                bold: Some(true),
+                color: None,
+                strikethrough: None,
+                size: None,
+            },
+            gp_core::ir::CellRun {
+                text: marker.to_string(),
+                bold: None,
+                color: Some("FF0000".to_string()),
+                strikethrough: None,
+                size: None,
+            },
+        ],
+    };
+    let result = adapters_ooxml::xlsx_writer::XlsxPatchWriter::new(&pkg, vec![op]).write();
+    let output = match result {
+        Ok(r) => r.output,
+        Err(d) => panic!(
+            "set_cell_rich on a real cell must apply, got refusal: {:?}",
+            d.iter().map(|x| (&x.code, &x.message)).collect::<Vec<_>>()
+        ),
+    };
+    let parts = opc_part_map(&output);
+    // A1 became t="inlineStr" carrying exactly ONE rich <is>; the old t="s"
+    // <v> is gone (replacement, not append).
+    check_rich_cell_replaced(&parts, "A1", None, marker, "set_cell_rich unit")
+        .expect("A1 must be replaced by a single rich <is>");
+    let sheet = String::from_utf8_lossy(
+        parts
+            .get("xl/worksheets/sheet1.xml")
+            .expect("worksheet part survives"),
+    )
+    .into_owned();
+    assert!(
+        sheet.contains("<b/>"),
+        "bold run property missing:\n{sheet}"
+    );
+    assert!(
+        sheet.contains(r#"rgb="00FF0000""#),
+        "run color not normalized to openpyxl ARGB:\n{sheet}"
+    );
+    // The shared-string cell's old <v> is gone from A1 (the SST itself is
+    // untouched — the conversion is single-part).
+    assert!(
+        !sheet.contains(r#"<c r="A1" t="s"><v>0</v></c>"#),
+        "A1 must not keep its old t=\"s\" <v>:\n{sheet}"
+    );
+}
+
+/// A5 (audit V5): `set_cell_rich` on a formula cell refuses with OOX-E-086 —
+/// the `set_cell_rich` mirror of `set_cell_value`'s OOX-E-084.  Rich content
+/// would silently contradict the formula or corrupt its cached result, so the
+/// route refuses instead (INV-2).
+#[test]
+fn test_xlsx_set_cell_rich_formula_cell_refused() {
+    let path = corpus_blobs().join("formulas-cached-xlsx-001.xlsx");
+    let data = std::fs::read(&path).expect("read formulas fixture");
+    let pkg = adapters_ooxml::opc::parse_opc(&data).expect("parse xlsx");
+    // B1 = <f>SUM(D1:D5)</f><v>30</v> — a formula cell.
+    let op = gp_core::patch::PatchOp::SetCellRich {
+        cell: gp_core::ir::ElementId::from_str("B1"),
+        runs: vec![gp_core::ir::CellRun {
+            text: "zzz_formula_refusal".to_string(),
+            bold: None,
+            color: None,
+            strikethrough: None,
+            size: None,
+        }],
+    };
+    let result = adapters_ooxml::xlsx_writer::XlsxPatchWriter::new(&pkg, vec![op]).write();
+    let diags: Vec<gp_core::diagnostics::Diagnostic> = match result {
+        Ok(pr) => pr.diagnostics,
+        Err(diags) => diags,
+    };
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == "OOX-E-086" && d.severity == gp_core::diagnostics::Severity::Error),
+        "formula cell must refuse with OOX-E-086, got: {:?}",
+        diags
+            .iter()
+            .map(|d| (&d.code, &d.message))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// A2 / audit V1: the shared-strings corpus fixture exercises the `t="s"` write
+/// route end-to-end.  `set_cell_value` on A1 (a shared-string cell) must append
+/// a new `<si>` to `xl/sharedStrings.xml`, bump `uniqueCount` (4→5), repoint
+/// A1's `<v>` to the new index, and leave `count` (the number of `t="s"` cell
+/// references) and every other cell untouched — never replace the index with
+/// literal text (the corruption the pre-A2 route produced).
+#[test]
+fn test_xlsx_set_cell_value_shared_string_corpus() {
+    let path = corpus_blobs().join("shared-strings-xlsx-001.xlsx");
+    let data = std::fs::read(&path).expect("read shared-strings fixture");
+    let pkg = adapters_ooxml::opc::parse_opc(&data).expect("parse xlsx");
+    let marker = "zzz_shared_string_marker_zzz";
+    let op = gp_core::patch::PatchOp::SetCellValue {
+        cell: gp_core::ir::ElementId::from_str("A1"),
+        value: marker.to_string(),
+    };
+    let result = adapters_ooxml::xlsx_writer::XlsxPatchWriter::new(&pkg, vec![op]).write();
+    let output = match result {
+        Ok(r) => r.output,
+        Err(d) => panic!(
+            "set_cell_value on a t=\"s\" cell must apply, got refusal: {:?}",
+            d.iter().map(|x| (&x.code, &x.message)).collect::<Vec<_>>()
+        ),
+    };
+    let parts = opc_part_map(&output);
+    let sst = String::from_utf8_lossy(
+        parts
+            .get("xl/sharedStrings.xml")
+            .expect("sharedStrings part survives"),
+    )
+    .into_owned();
+    let sheet = String::from_utf8_lossy(
+        parts
+            .get("xl/worksheets/sheet1.xml")
+            .expect("worksheet part survives"),
+    )
+    .into_owned();
+
+    // The table grew by exactly one <si> and uniqueCount was bumped to match;
+    // count (the t="s" reference total) is unchanged by a repoint.
+    assert_eq!(
+        sst.matches("<si>").count(),
+        5,
+        "expected 5 <si> entries:\n{sst}"
+    );
+    assert!(
+        sst.contains(r#"uniqueCount="5""#),
+        "uniqueCount not bumped:\n{sst}"
+    );
+    assert!(sst.contains(r#"count="5""#), "count should stay 5:\n{sst}");
+    // The new entry carries the marker; the four originals are preserved
+    // (including the ampersand escape and the xml:space="preserve" entry).
+    assert!(
+        sst.contains(&format!("<si><t>{marker}</t></si>")),
+        "appended <si> missing:\n{sst}"
+    );
+    assert!(sst.contains("<si><t>Alpha</t></si>"), "si[0] lost:\n{sst}");
+    assert!(
+        sst.contains("<si><t>Beta &amp; Co</t></si>"),
+        "si[1] lost:\n{sst}"
+    );
+    assert!(
+        sst.contains(r#"<si><t xml:space="preserve"> padded </t></si>"#),
+        "si[2] (whitespace) lost:\n{sst}"
+    );
+    assert!(sst.contains("<si><t>Gamma</t></si>"), "si[3] lost:\n{sst}");
+    // A1 keeps t="s" and its <v> is repointed to the new index 4; B3 still
+    // reuses si[0] (index 0), proving the repoint did not disturb other cells.
+    assert!(
+        sheet.contains(r#"<c r="A1" t="s"><v>4</v></c>"#),
+        "A1 not repointed to index 4:\n{sheet}"
+    );
+    assert!(
+        sheet.contains(r#"<c r="B3" t="s"><v>0</v></c>"#),
+        "B3 should still reuse si[0]:\n{sheet}"
+    );
+}
+
+/// A3 / audit V1 follow-up: the shared-strings fixture's B2 is an untyped
+/// (numeric-default) cell.  `set_cell_value` with a string value must convert
+/// it to `t="inlineStr"` — never splice the literal into the numeric `<v>`
+/// (which would leave an untyped `<v>` that Excel/openpyxl read as a number and
+/// choke on).  The shared-string cells and the SST are untouched by the
+/// conversion (it is single-part).
+#[test]
+fn test_xlsx_set_cell_value_numeric_to_string_corpus() {
+    let path = corpus_blobs().join("shared-strings-xlsx-001.xlsx");
+    let data = std::fs::read(&path).expect("read shared-strings fixture");
+    let pkg = adapters_ooxml::opc::parse_opc(&data).expect("parse xlsx");
+    let value = "a & b <c>";
+    let op = gp_core::patch::PatchOp::SetCellValue {
+        cell: gp_core::ir::ElementId::from_str("B2"),
+        value: value.to_string(),
+    };
+    let result = adapters_ooxml::xlsx_writer::XlsxPatchWriter::new(&pkg, vec![op]).write();
+    let output = match result {
+        Ok(r) => r.output,
+        Err(d) => panic!(
+            "set_cell_value(string) on a numeric cell must convert, got refusal: {:?}",
+            d.iter().map(|x| (&x.code, &x.message)).collect::<Vec<_>>()
+        ),
+    };
+    let parts = opc_part_map(&output);
+    let sheet = String::from_utf8_lossy(
+        parts
+            .get("xl/worksheets/sheet1.xml")
+            .expect("worksheet part survives"),
+    )
+    .into_owned();
+    let sst = String::from_utf8_lossy(
+        parts
+            .get("xl/sharedStrings.xml")
+            .expect("sharedStrings part survives"),
+    )
+    .into_owned();
+
+    // B2 converted to a loadable, escaped inlineStr — the numeric <v> is gone.
+    assert!(
+        sheet.contains(r#"<c r="B2" t="inlineStr"><is><t>a &amp; b &lt;c&gt;</t></is></c>"#),
+        "B2 must become a loadable inlineStr:\n{sheet}"
+    );
+    assert!(!sheet.contains("<v>42</v>"), "stale numeric <v>:\n{sheet}");
+    // The shared-string cells are untouched (A1 still points at si[0]).
+    assert!(
+        sheet.contains(r#"<c r="A1" t="s"><v>0</v></c>"#),
+        "A1 must be untouched:\n{sheet}"
+    );
+    // The conversion is single-part — the SST did not grow.
+    assert_eq!(
+        sst.matches("<si>").count(),
+        4,
+        "SST must be untouched:\n{sst}"
+    );
+    assert!(
+        sst.contains(r#"uniqueCount="4""#),
+        "uniqueCount must stay 4:\n{sst}"
+    );
 }
 
 #[test]
@@ -2091,16 +2429,23 @@ fn test_docx_track_insert_write() {
         timestamp: "2026-11-26T00:00:00Z".to_string(),
     };
     let writer = adapters_ooxml::docx_writer::DocxPatchWriter::new(&pkg, vec![op]);
+    // A1 (INV-2): an unmatched element id is an honest refusal (OOX-E-081),
+    // never a silent no-op.
     let result = writer.write();
-    match result {
-        Ok(pr) => assert!(!pr
-            .diagnostics
+    let diags: Vec<gp_core::diagnostics::Diagnostic> = match result {
+        Ok(pr) => pr.diagnostics,
+        Err(diags) => diags,
+    };
+    assert!(
+        diags
             .iter()
-            .any(|d| d.severity == gp_core::diagnostics::Severity::Error)),
-        Err(diags) => assert!(!diags
+            .any(|d| d.code == "OOX-E-081" && d.severity == gp_core::diagnostics::Severity::Error),
+        "unmatched element id must refuse with OOX-E-081, got: {:?}",
+        diags
             .iter()
-            .any(|d| d.severity == gp_core::diagnostics::Severity::Error)),
-    }
+            .map(|d| (&d.code, &d.message))
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -2113,16 +2458,172 @@ fn test_docx_track_delete_write() {
         timestamp: "2026-11-26T00:00:00Z".to_string(),
     };
     let writer = adapters_ooxml::docx_writer::DocxPatchWriter::new(&pkg, vec![op]);
+    // A1 (INV-2): an unmatched element id is an honest refusal (OOX-E-081),
+    // never a silent no-op.
     let result = writer.write();
-    match result {
-        Ok(pr) => assert!(!pr
+    let diags: Vec<gp_core::diagnostics::Diagnostic> = match result {
+        Ok(pr) => pr.diagnostics,
+        Err(diags) => diags,
+    };
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == "OOX-E-081" && d.severity == gp_core::diagnostics::Severity::Error),
+        "unmatched element id must refuse with OOX-E-081, got: {:?}",
+        diags
+            .iter()
+            .map(|d| (&d.code, &d.message))
+            .collect::<Vec<_>>()
+    );
+}
+
+// ===========================================================================
+// A1 (INV-2) — silent-accept class regression tests
+//
+// Doctrine (docs/alignment-audit-2026-12-13.md V4): every failed or no-op
+// route must report `accepted=false` plus a registry diagnostic.  These
+// tests drive the FULL apply route (`OoxmlExecutor::execute`) with the
+// audit's probe classes and assert honest refusal.  Each fails against the
+// pre-A1 behaviour (silent `accepted=true`, diagnostics dropped).
+// ===========================================================================
+
+/// V15/V4 class through the apply route: an element id matching no cell is
+/// an honest refusal (OOX-E-081), never a silent no-op.
+#[test]
+fn test_a1_executor_unmatched_cell_id_refused() {
+    let data = std::fs::read(corpus_files("xlsx").first().unwrap()).expect("read corpus xlsx");
+    let op = gp_core::patch::PatchOp::SetCellValue {
+        cell: gp_core::ir::ElementId::from_str("ZZ99_NOT_A_CELL"),
+        value: "a1-refusal-probe".to_string(),
+    };
+    let result = adapters_ooxml::executor::OoxmlExecutor::default().execute(
+        &data,
+        gp_core::executor::FormatType::Xlsx,
+        &[op],
+    );
+    assert!(
+        !result.accepted,
+        "unmatched cell id must not be accepted; diagnostics: {:?}",
+        result.diagnostics
+    );
+    assert!(
+        result
             .diagnostics
             .iter()
-            .any(|d| d.severity == gp_core::diagnostics::Severity::Error)),
-        Err(diags) => assert!(!diags
+            .any(|d| d.code == "OOX-E-081" && d.severity == gp_core::diagnostics::Severity::Error),
+        "expected OOX-E-081 Error refusal, got: {:?}",
+        result
+            .diagnostics
             .iter()
-            .any(|d| d.severity == gp_core::diagnostics::Severity::Error)),
-    }
+            .map(|d| (&d.code, &d.message))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// V4 class: an op that is not routable to the target format (freeze panes
+/// on a presentation) is refused with OOX-E-080 — the pptx route catch-all
+/// must never drop ops silently.
+#[test]
+fn test_a1_executor_pptx_catchall_op_refused() {
+    let data = std::fs::read(corpus_files("pptx").first().unwrap()).expect("read corpus pptx");
+    let op = gp_core::patch::PatchOp::SetFreezePane {
+        sheet_name: "Sheet1".to_string(),
+        row: 1,
+        col: 0,
+    };
+    let result = adapters_ooxml::executor::OoxmlExecutor::default().execute(
+        &data,
+        gp_core::executor::FormatType::Pptx,
+        &[op],
+    );
+    assert!(
+        !result.accepted,
+        "unroutable op on pptx must not be accepted; diagnostics: {:?}",
+        result.diagnostics
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "OOX-E-080" && d.severity == gp_core::diagnostics::Severity::Error),
+        "expected OOX-E-080 Error refusal, got: {:?}",
+        result
+            .diagnostics
+            .iter()
+            .map(|d| (&d.code, &d.message))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// V4 class: a docx op with an unresolvable anchor is refused — the executor
+/// must carry the writer's Error diagnostic and flip `accepted`.
+#[test]
+fn test_a1_executor_docx_bad_anchor_refused() {
+    let data = std::fs::read(corpus_files("docx").first().unwrap()).expect("read corpus docx");
+    let op = gp_core::patch::PatchOp::DocxAddParagraph {
+        anchor: gp_core::ir::ElementId::from_str("para:99999"),
+        content: "a1-anchor-probe".to_string(),
+        style: None,
+        runs: None,
+    };
+    let result = adapters_ooxml::executor::OoxmlExecutor::default().execute(
+        &data,
+        gp_core::executor::FormatType::Docx,
+        &[op],
+    );
+    assert!(
+        !result.accepted,
+        "bad anchor must not be accepted; diagnostics: {:?}",
+        result.diagnostics
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == gp_core::diagnostics::Severity::Error),
+        "expected an Error-severity refusal diagnostic, got: {:?}",
+        result
+            .diagnostics
+            .iter()
+            .map(|d| (&d.code, &d.message))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// V4 class (docx sub-case): replying to a comment id that does not exist is
+/// an honest refusal (OOX-E-081) — never a fabricated success on an
+/// unchanged file.  Uses the corpus blob whose comments are 0, 1, 2.
+#[test]
+fn test_a1_executor_docx_reply_nonexistent_comment_refused() {
+    let blob = corpus_blobs().join("comments-annotations-docx-001.docx");
+    let data = std::fs::read(&blob).expect("read comments-annotations-docx-001.docx");
+    let op = gp_core::patch::PatchOp::DocxReplyComment {
+        comment: gp_core::ir::ElementId::from_str("comment:999"),
+        content: "a1-reply-probe".to_string(),
+        author: None,
+    };
+    let result = adapters_ooxml::executor::OoxmlExecutor::default().execute(
+        &data,
+        gp_core::executor::FormatType::Docx,
+        &[op],
+    );
+    assert!(
+        !result.accepted,
+        "reply to nonexistent comment must not be accepted; diagnostics: {:?}",
+        result.diagnostics
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "OOX-E-081" && d.severity == gp_core::diagnostics::Severity::Error),
+        "expected OOX-E-081 Error refusal, got: {:?}",
+        result
+            .diagnostics
+            .iter()
+            .map(|d| (&d.code, &d.message))
+            .collect::<Vec<_>>()
+    );
 }
 
 // ===========================================================================
@@ -2147,88 +2648,14 @@ mod gap_registry {
     /// for files that carry no valid operand for the op, `input-already-has-marker:*`
     /// for files where the absent-before half cannot be proven.
     static GAPS: &[(&str, &str, &str)] = &[
-        ("delete", "cjk-text-docx-001.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
-        ("delete", "cjk-text-docx-002.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
-        ("delete", "comments-annotations-docx-001.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
-        ("delete", "comments-annotations-docx-002.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
-        ("delete", "custom-styles-docx-001.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
-        ("delete", "custom-styles-docx-002.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
-        ("delete", "embedded-ole-docx-001.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
-        ("delete", "embedded-ole-docx-002.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
-        ("delete", "footnotes-endnotes-docx-001.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
-        ("delete", "footnotes-endnotes-docx-002.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
-        ("delete", "headers-fields-docx-001.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
-        ("delete", "headers-fields-docx-002.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
-        ("delete", "huge-cell-text-docx-001.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
-        ("delete", "image-textwrap-docx-001.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
-        ("delete", "image-textwrap-docx-002.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
-        ("delete", "long-tables-docx-001.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
-        ("delete", "long-tables-docx-002.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
-        ("delete", "merged-cells-docx-001.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
-        ("delete", "merged-cells-docx-002.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
-        ("delete", "numbering-restarts-docx-001.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
-        ("delete", "numbering-restarts-docx-002.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
-        ("delete", "protected-readonly-docx-001.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
-        ("delete", "revision-delete-docx-001.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
+        // G8 (OD7): the ~30 "writer-defect:OOX-E-002 DeleteNode …" delete
+        // entries are RETIRED — the DeleteNode route now resolves
+        // parent-side and 40 of the 41 corpus docx files apply the sweep's
+        // run delete.  The one remaining gap is the honest no-target file
+        // below (its only run sits inside a w:ins, so the sweep's
+        // package-unique-text resolver finds nothing to delete).
         ("delete", "revision-empty-body-docx-001.docx",
-         "no-resolvable-target: no run carries a package-unique text, so the removal cannot be asserted (the delete path also fails corpus-wide with OOX-E-002)"),
-        ("delete", "revision-insert-docx-001.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
-        ("delete", "revision-mixed-docx-001.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
-        ("delete", "revision-multi-author-docx-001.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
-        ("delete", "revision-table-row-docx-001.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
-        ("delete", "rtl-text-docx-001.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
-        ("delete", "rtl-text-docx-002.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
-        ("delete", "scanned-ocr-docx-001.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
-        ("delete", "smartart-drawing-docx-001.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
-        ("delete", "smartart-drawing-docx-002.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
-        ("delete", "smartart-drawing-docx-003.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
-        ("delete", "toc-fields-docx-001.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
-        ("delete", "toc-fields-docx-002.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
-        ("delete", "tracked-changes-docx-001.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
-        ("delete", "tracked-changes-docx-002.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
-        ("delete", "tracked-changes-docx-003.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
-        ("delete", "unicode-edge-docx-001.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
-        ("delete", "unicode-edge-docx-002.docx",
-         "writer-defect:OOX-E-002 DeleteNode resolves the located span among its own children, so no corpus docx delete applies"),
+         "no-resolvable-target: no run with a package-unique text to delete"),
         ("remove_table", "cjk-text-xlsx-001.xlsx",
          "no-resolvable-target: workbook declares no ListObject table (no tableParts anywhere)"),
         ("remove_table", "comments-annotations-xlsx-001.xlsx",
@@ -2265,12 +2692,20 @@ mod gap_registry {
          "no-resolvable-target: workbook declares no ListObject table (no tableParts anywhere)"),
         ("remove_table", "rtl-sheets-xlsx-001.xlsx",
          "no-resolvable-target: workbook declares no ListObject table (no tableParts anywhere)"),
-        ("remove_table", "rtl-sheets-xlsx-002.xlsx",
-         "no-resolvable-target: workbook declares no ListObject table (no tableParts anywhere)"),
-        ("remove_table", "tracked-changes-xlsx-001.xlsx",
-         "no-resolvable-target: workbook declares no ListObject table (no tableParts anywhere)"),
+         ("remove_table", "rtl-sheets-xlsx-002.xlsx",
+          "no-resolvable-target: workbook declares no ListObject table (no tableParts anywhere)"),
+         ("remove_table", "shared-strings-xlsx-001.xlsx",
+          "no-resolvable-target: workbook declares no ListObject table (no tableParts anywhere)"),
+         ("remove_table", "shared-strings-xlsx-002.xlsx",
+          "no-resolvable-target: workbook declares no ListObject table (no tableParts anywhere)"),
+         ("remove_table", "tracked-changes-xlsx-001.xlsx",
+          "no-resolvable-target: workbook declares no ListObject table (no tableParts anywhere)"),
         ("remove_table", "unicode-edge-xlsx-001.xlsx",
          "no-resolvable-target: workbook declares no ListObject table (no tableParts anywhere)"),
+        ("set_table_cell_text", "charts-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape (OOX-E-040 unresolvable slide id)"),
+        ("set_table_cell_text", "charts-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape (OOX-E-040 unresolvable slide id)"),
         ("set_table_cell_text", "cjk-text-pptx-001.pptx",
          "no-resolvable-target: deck has no table shape (OOX-E-040 unresolvable slide id)"),
         ("set_table_cell_text", "cjk-text-pptx-002.pptx",
@@ -2294,6 +2729,8 @@ mod gap_registry {
         ("set_table_cell_text", "long-deck-300-pptx-001.pptx",
          "no-resolvable-target: deck has no table shape (OOX-E-040 unresolvable slide id)"),
         ("set_table_cell_text", "long-deck-300-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape (OOX-E-040 unresolvable slide id)"),
+        ("set_table_cell_text", "multi-master-pptx-001.pptx",
          "no-resolvable-target: deck has no table shape (OOX-E-040 unresolvable slide id)"),
         ("set_table_cell_text", "numbering-restarts-pptx-001.pptx",
          "no-resolvable-target: deck has no table shape (OOX-E-040 unresolvable slide id)"),
@@ -2363,10 +2800,14 @@ mod gap_registry {
          "no-resolvable-target: workbook has a single sheet; deleting the only sheet is refused (OOX-E-045)"),
         ("delete_sheet", "protected-readonly-xlsx-001.xlsx",
          "no-resolvable-target: workbook has a single sheet; deleting the only sheet is refused (OOX-E-045)"),
-        ("delete_sheet", "rtl-sheets-xlsx-001.xlsx",
-         "no-resolvable-target: workbook has a single sheet; deleting the only sheet is refused (OOX-E-045)"),
-        ("delete_sheet", "tracked-changes-xlsx-001.xlsx",
-         "no-resolvable-target: workbook has a single sheet; deleting the only sheet is refused (OOX-E-045)"),
+         ("delete_sheet", "rtl-sheets-xlsx-001.xlsx",
+          "no-resolvable-target: workbook has a single sheet; deleting the only sheet is refused (OOX-E-045)"),
+         ("delete_sheet", "shared-strings-xlsx-001.xlsx",
+          "no-resolvable-target: workbook has a single sheet; deleting the only sheet is refused (OOX-E-045)"),
+         ("delete_sheet", "shared-strings-xlsx-002.xlsx",
+          "no-resolvable-target: workbook has a single sheet; deleting the only sheet is refused (OOX-E-045)"),
+         ("delete_sheet", "tracked-changes-xlsx-001.xlsx",
+          "no-resolvable-target: workbook has a single sheet; deleting the only sheet is refused (OOX-E-045)"),
         ("delete_sheet", "unicode-edge-xlsx-001.xlsx",
          "no-resolvable-target: workbook has a single sheet; deleting the only sheet is refused (OOX-E-045)"),
         ("unmerge_cells", "cjk-text-xlsx-001.xlsx",
@@ -2399,10 +2840,14 @@ mod gap_registry {
          "no-resolvable-target: worksheet declares no mergeCell to unmerge"),
         ("unmerge_cells", "rtl-sheets-xlsx-001.xlsx",
          "no-resolvable-target: worksheet declares no mergeCell to unmerge"),
-        ("unmerge_cells", "rtl-sheets-xlsx-002.xlsx",
-         "no-resolvable-target: worksheet declares no mergeCell to unmerge"),
-        ("unmerge_cells", "tracked-changes-xlsx-001.xlsx",
-         "no-resolvable-target: worksheet declares no mergeCell to unmerge"),
+         ("unmerge_cells", "rtl-sheets-xlsx-002.xlsx",
+          "no-resolvable-target: worksheet declares no mergeCell to unmerge"),
+         ("unmerge_cells", "shared-strings-xlsx-001.xlsx",
+          "no-resolvable-target: worksheet declares no mergeCell to unmerge"),
+         ("unmerge_cells", "shared-strings-xlsx-002.xlsx",
+          "no-resolvable-target: worksheet declares no mergeCell to unmerge"),
+         ("unmerge_cells", "tracked-changes-xlsx-001.xlsx",
+          "no-resolvable-target: worksheet declares no mergeCell to unmerge"),
         ("unmerge_cells", "unicode-edge-xlsx-001.xlsx",
          "no-resolvable-target: worksheet declares no mergeCell to unmerge"),
         ("copy_sheet", "comments-annotations-xlsx-001.xlsx",
@@ -2504,6 +2949,10 @@ mod gap_registry {
          "no-resolvable-target: single-slide deck has no slide order to move (identity move stays byte-identical)"),
         ("pptx_move_slide", "unicode-edge-pptx-002.pptx",
          "no-resolvable-target: single-slide deck has no slide order to move (identity move stays byte-identical)"),
+        ("pptx_delete_table", "charts-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_delete_table", "charts-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
         ("pptx_delete_table", "cjk-text-pptx-001.pptx",
          "no-resolvable-target: deck has no table shape"),
         ("pptx_delete_table", "cjk-text-pptx-002.pptx",
@@ -2527,6 +2976,8 @@ mod gap_registry {
         ("pptx_delete_table", "long-deck-300-pptx-001.pptx",
          "no-resolvable-target: deck has no table shape"),
         ("pptx_delete_table", "long-deck-300-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_delete_table", "multi-master-pptx-001.pptx",
          "no-resolvable-target: deck has no table shape"),
         ("pptx_delete_table", "numbering-restarts-pptx-001.pptx",
          "no-resolvable-target: deck has no table shape"),
@@ -2552,6 +3003,10 @@ mod gap_registry {
          "no-resolvable-target: deck has no table shape"),
         ("pptx_delete_table", "unicode-edge-pptx-002.pptx",
          "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_row", "charts-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_row", "charts-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
         ("pptx_add_table_row", "cjk-text-pptx-001.pptx",
          "no-resolvable-target: deck has no table shape"),
         ("pptx_add_table_row", "cjk-text-pptx-002.pptx",
@@ -2575,6 +3030,8 @@ mod gap_registry {
         ("pptx_add_table_row", "long-deck-300-pptx-001.pptx",
          "no-resolvable-target: deck has no table shape"),
         ("pptx_add_table_row", "long-deck-300-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_row", "multi-master-pptx-001.pptx",
          "no-resolvable-target: deck has no table shape"),
         ("pptx_add_table_row", "numbering-restarts-pptx-001.pptx",
          "no-resolvable-target: deck has no table shape"),
@@ -2600,6 +3057,10 @@ mod gap_registry {
          "no-resolvable-target: deck has no table shape"),
         ("pptx_add_table_row", "unicode-edge-pptx-002.pptx",
          "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_col", "charts-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_col", "charts-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
         ("pptx_add_table_col", "cjk-text-pptx-001.pptx",
          "no-resolvable-target: deck has no table shape"),
         ("pptx_add_table_col", "cjk-text-pptx-002.pptx",
@@ -2623,6 +3084,8 @@ mod gap_registry {
         ("pptx_add_table_col", "long-deck-300-pptx-001.pptx",
          "no-resolvable-target: deck has no table shape"),
         ("pptx_add_table_col", "long-deck-300-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_add_table_col", "multi-master-pptx-001.pptx",
          "no-resolvable-target: deck has no table shape"),
         ("pptx_add_table_col", "numbering-restarts-pptx-001.pptx",
          "no-resolvable-target: deck has no table shape"),
@@ -2648,6 +3111,10 @@ mod gap_registry {
          "no-resolvable-target: deck has no table shape"),
         ("pptx_add_table_col", "unicode-edge-pptx-002.pptx",
          "no-resolvable-target: deck has no table shape"),
+        ("pptx_set_table_cell_props", "charts-pptx-001.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_set_table_cell_props", "charts-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
         ("pptx_set_table_cell_props", "cjk-text-pptx-001.pptx",
          "no-resolvable-target: deck has no table shape"),
         ("pptx_set_table_cell_props", "cjk-text-pptx-002.pptx",
@@ -2671,6 +3138,8 @@ mod gap_registry {
         ("pptx_set_table_cell_props", "long-deck-300-pptx-001.pptx",
          "no-resolvable-target: deck has no table shape"),
         ("pptx_set_table_cell_props", "long-deck-300-pptx-002.pptx",
+         "no-resolvable-target: deck has no table shape"),
+        ("pptx_set_table_cell_props", "multi-master-pptx-001.pptx",
          "no-resolvable-target: deck has no table shape"),
         ("pptx_set_table_cell_props", "numbering-restarts-pptx-001.pptx",
          "no-resolvable-target: deck has no table shape"),
@@ -2696,6 +3165,10 @@ mod gap_registry {
          "no-resolvable-target: deck has no table shape"),
         ("pptx_set_table_cell_props", "unicode-edge-pptx-002.pptx",
          "no-resolvable-target: deck has no table shape"),
+        ("pptx_set_picture_crop", "charts-pptx-001.pptx",
+         "no-resolvable-target: deck has no picture"),
+        ("pptx_set_picture_crop", "charts-pptx-002.pptx",
+         "no-resolvable-target: deck has no picture"),
         ("pptx_set_picture_crop", "cjk-text-pptx-001.pptx",
          "no-resolvable-target: deck has no picture"),
         ("pptx_set_picture_crop", "cjk-text-pptx-002.pptx",
@@ -2720,6 +3193,8 @@ mod gap_registry {
          "no-resolvable-target: deck has no picture"),
         ("pptx_set_picture_crop", "merged-cells-pptx-002.pptx",
          "no-resolvable-target: deck has no picture"),
+        ("pptx_set_picture_crop", "multi-master-pptx-001.pptx",
+         "no-resolvable-target: deck has no picture"),
         ("pptx_set_picture_crop", "numbering-restarts-pptx-001.pptx",
          "no-resolvable-target: deck has no picture"),
         ("pptx_set_picture_crop", "numbering-restarts-pptx-002.pptx",
@@ -2740,6 +3215,28 @@ mod gap_registry {
          "no-resolvable-target: deck has no picture"),
         ("pptx_set_picture_crop", "unicode-edge-pptx-002.pptx",
          "no-resolvable-target: deck has no picture"),
+        // B4: charts-pptx-001 is the first corpus deck whose slides carry no
+        // text shape (chart graphic frames surface as Drawing, never as text),
+        // so the three text-target ops honestly refuse it.
+        // D2: charts-pptx-002 (five chart slides, no text shapes) refuses the
+        // same three ops for the same reason.
+        ("set_slide_text", "charts-pptx-001.pptx",
+         "no-resolvable-target: deck has no shape carrying text"),
+        ("set_slide_text", "charts-pptx-002.pptx",
+         "no-resolvable-target: deck has no shape carrying text"),
+        ("pptx_delete_shape", "charts-pptx-001.pptx",
+         "no-resolvable-target: deck has no shape carrying text"),
+        ("pptx_delete_shape", "charts-pptx-002.pptx",
+         "no-resolvable-target: deck has no shape carrying text"),
+        ("pptx_add_run_text", "charts-pptx-001.pptx",
+         "no-resolvable-target: deck has no shape carrying text"),
+        ("pptx_add_run_text", "charts-pptx-002.pptx",
+         "no-resolvable-target: deck has no shape carrying text"),
+        // A6 (audit V6): the workbook-protection sweep is flag-only now (a
+        // password operand refuses OOX-E-087); this corpus file already
+        // carries the marker attribute, so absent-before cannot be proven.
+        ("set_workbook_protection", "protected-readonly-xlsx-001.xlsx",
+         "input-already-has-marker: input workbookProtection already carries lockStructure=\"1\""),
     ];
 
     /// The declared reason for an `(op, file)` pair, if it is a declared gap.
@@ -2785,8 +3282,10 @@ const DOCX_TRACK_INSERT_MARKER: &str = "ZZNETTINSNODE";
 /// Structural token for the tracked-delete ops (no free-text field exists; the
 /// writer wraps the target in `<w:del …>`).
 const DOCX_DEL_TOKEN: &str = "<w:del ";
-/// Author attribute the writer stamps on every tracked deletion.
-const DOCX_DEL_AUTHOR_NEEDLE: &str = "w:author=\"stichos\"";
+/// Author attribute the writer stamps on every tracked deletion — the op's
+/// `author` field, threaded through (A9 / audit V10; the pre-A9 wrapper
+/// hardcoded "stichos"). Must match the author the sweeps pass below.
+const DOCX_DEL_AUTHOR_NEEDLE: &str = "w:author=\"test-author\"";
 const XLSX_FREEZE_TOKEN: &str = "state=\"frozen\"";
 const XLSX_FILTER_RANGE: &str = "A1:D7";
 const XLSX_FILTER_TOKEN: &str = "ref=\"A1:D7\"";
@@ -2806,7 +3305,6 @@ const XLSX_RICH_MARKER: &str = "ZZNETRICHCELL";
 const XLSX_SHEET_MARKER: &str = "ZZNETNEWSHEET";
 const XLSX_RENAME_MARKER: &str = "ZZNETRENAMED";
 const XLSX_COPY_MARKER: &str = "ZZNETCOPY";
-const XLSX_WBPROTECT_PASS: &str = "ZZNETWBPASS";
 const XLSX_COMMENT_MARKER: &str = "ZZNETCOMMENT";
 const XLSX_FORMULA_MARKER: &str = "ZZNETFORMULA";
 const XLSX_MERGE_RANGE: &str = "ZZ100:ZZ102";
@@ -3174,6 +3672,55 @@ fn xlsx_value_cell_refs(sheet: &Option<gp_core::ir::Spreadsheet>) -> Vec<String>
         })
         .map(|c| cell_ref_a1(c.row, c.col))
         .collect()
+}
+
+/// A5: the target cell for the `set_cell_rich` sweep — the first cell of the
+/// workbook-order first sheet that carries content AND no formula.  The route
+/// refuses formula cells (`OOX-E-086`) and empty cells (`OOX-E-081`), so the
+/// target must be content-bearing and formula-free.  [`xlsx_value_cell_refs`]
+/// is NOT safe here: the reader falls back to a formula's cached value, so a
+/// formula cell looks like a value cell (e.g. `formulas-cached-xlsx-001` B1 =
+/// `SUM(D1:D5)` cached `30`) and would be refused.
+///
+/// Also returns the cell's pre-apply plain text (for the old-value-absence
+/// check) and a resolver note when no such cell exists (the writer then
+/// honestly refuses, and the sweep reconciles the failure against the registry).
+fn xlsx_rich_target_cell(f: &SweepFile) -> (String, Option<String>, Option<String>) {
+    let sheet = ir_sheet(&f.pkg);
+    let Some(sh) = sheet.as_ref().and_then(|s| s.sheets.first()) else {
+        return (
+            "ZZ999999".to_string(),
+            None,
+            Some("no-resolvable-target: workbook has no sheet".to_string()),
+        );
+    };
+    for row in &sh.rows {
+        for c in &row.cells {
+            if c.formula.is_some() {
+                continue;
+            }
+            let has_content = c.value.as_deref().is_some_and(|v| !v.is_empty())
+                || c.rich.as_ref().is_some_and(|r| !r.is_empty());
+            if !has_content {
+                continue;
+            }
+            let old = c
+                .value
+                .clone()
+                .or_else(|| {
+                    c.rich
+                        .as_ref()
+                        .map(|runs| runs.iter().map(|r| r.text.as_str()).collect::<String>())
+                })
+                .filter(|s| !s.is_empty());
+            return (cell_ref_a1(c.row, c.col), old, None);
+        }
+    }
+    (
+        "ZZ999999".to_string(),
+        None,
+        Some("no-resolvable-target: workbook has no content cell without a formula".to_string()),
+    )
 }
 
 /// Table names declared on the first sheet.
@@ -3800,7 +4347,19 @@ fn check_string_payload(
             continue;
         }
         if uri.ends_with("sharedStrings.xml") {
-            match check_chain(&text, marker, &["t", "sst"], &format!("{what} [{uri}]")) {
+            // A2 (audit V1): a `set_cell_value` on a `t="s"` cell appends a new
+            // `<si><t>…</t></si>` to the shared-string table, so the marker's
+            // ancestor chain is `t` → `si` → `sst` (innermost first).  The old
+            // expectation `["t", "sst"]` was unsatisfiable for any valid SST —
+            // CT_SST's only children are `<si>`, so no `<t>` is a direct child
+            // of `<sst>` — and was never exercised because the corpus had zero
+            // sharedStrings files before the shared-strings fixture landed.
+            match check_chain(
+                &text,
+                marker,
+                &["t", "si", "sst"],
+                &format!("{what} [{uri}]"),
+            ) {
                 Ok(()) => return Ok(()),
                 Err(e) => errs.push(e),
             }
@@ -3823,6 +4382,177 @@ fn check_string_payload(
     } else {
         Err(errs.join(" | "))
     }
+}
+
+/// Does the opening tag `<tag …>` carry attribute `name` with value `value`?
+/// The attribute name must be delimited (the byte before it is whitespace or
+/// the tag has no preceding attribute), so `r` does not match a longer name
+/// ending in `r`, and `r="A1"` does not match `r="A10"` (the closing quote is
+/// part of the needle).
+fn open_tag_has_attr(tag: &str, name: &str, value: &str) -> bool {
+    let rest = tag.trim_start_matches('<');
+    let needle = format!("{name}=\"{value}\"");
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    while i + needle.len() <= rest.len() {
+        if &rest[i..i + needle.len()] == needle.as_str()
+            && (i == 0 || bytes[i - 1].is_ascii_whitespace())
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// The full `<c …>…</c>` block of the cell whose `r` attribute is `cell_ref`
+/// (attribute-order agnostic — the writer sorts attributes, so `r`/`s`/`t`
+/// order is not guaranteed to match the source).  Cells never nest, so the
+/// first closing tag whose local name is `c` after the opening tag closes the
+/// block; a self-closing cell yields just its opening tag.  `None` if no such
+/// cell exists.
+fn cell_block_by_ref(part: &str, cell_ref: &str) -> Option<String> {
+    let bytes = part.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        let name: String = part[i + 1..]
+            .chars()
+            .take_while(|c| !(c.is_whitespace() || *c == '/' || *c == '>' || *c == '!'))
+            .collect();
+        if local_name(&name) != "c" {
+            i += 1;
+            continue;
+        }
+        // End of the opening tag: the first '>' outside a quoted attribute.
+        let mut j = i + 1;
+        let mut quote: Option<u8> = None;
+        while j < bytes.len() {
+            let c = bytes[j];
+            match quote {
+                Some(q) if c == q => quote = None,
+                Some(_) => {}
+                None if c == b'"' || c == b'\'' => quote = Some(c),
+                None if c == b'>' => break,
+                None => {}
+            }
+            j += 1;
+        }
+        let open_end = j.min(bytes.len().saturating_sub(1));
+        let open_tag = &part[i..=open_end];
+        if open_tag_has_attr(open_tag, "r", cell_ref) {
+            if open_tag.trim_end().ends_with("/>") {
+                return Some(open_tag.to_string());
+            }
+            // First closing tag with local name `c` closes the cell (cells do
+            // not nest; the inner <is>/<r>/<t>/<rPr> close with their own names).
+            let mut k = open_end + 1;
+            while k < bytes.len() {
+                if part[k..].starts_with("</") {
+                    let mut e = k + 2;
+                    while e < bytes.len() && bytes[e] != b'>' {
+                        e += 1;
+                    }
+                    let close_name: String = part[k + 2..e.min(bytes.len())]
+                        .chars()
+                        .take_while(|c| *c != '>' && !c.is_whitespace())
+                        .collect();
+                    if local_name(&close_name) == "c" {
+                        let end = e.min(bytes.len().saturating_sub(1));
+                        return Some(part[i..=end].to_string());
+                    }
+                }
+                k += 1;
+            }
+            return None;
+        }
+        i = open_end + 1;
+    }
+    None
+}
+
+/// A5 (audit V5): verify a `set_cell_rich` write REPLACED the target cell's
+/// content with a single rich `<is>` — the exact defect the pre-A5 route had
+/// (it appended a second `<is>` beside the old `<v>`/`<is>`, producing
+/// schema-invalid XML whose OLD value openpyxl still read).  The worksheet
+/// part is located the same way the route resolves it: the first part in
+/// BTreeMap (sorted-URI) order carrying a cell with `r = cell_ref` — for a
+/// multi-sheet workbook that is not necessarily the workbook-order first sheet.
+///
+/// Cell-scoped invariants:
+///   - the cell carries `t="inlineStr"`;
+///   - exactly one `<is>` child (replacement, not append);
+///   - no `<v>` child (any prior numeric/shared-string cache is gone);
+///   - the marker's ancestor chain is `t → r → is → c`.
+///
+/// `old_value`, when `Some` and not a substring of `marker`, must be absent
+/// from the cell's `<is>` content (proves the prior text was replaced).  The
+/// absence check is scoped to the `<is>` content, not the whole cell block: a
+/// short old value (e.g. a numeric `1`) would otherwise false-positive against
+/// the cell reference `r="A1"`.
+fn check_rich_cell_replaced(
+    out: &BTreeMap<String, Vec<u8>>,
+    cell_ref: &str,
+    old_value: Option<&str>,
+    marker: &str,
+    what: &str,
+) -> Result<(), String> {
+    let mut uris: Vec<&String> = out
+        .keys()
+        .filter(|u| u.contains("worksheets/") && u.ends_with(".xml"))
+        .collect();
+    uris.sort();
+    let (uri, text, cell) = uris
+        .into_iter()
+        .find_map(|u| {
+            let t = String::from_utf8_lossy(&out[u]).into_owned();
+            cell_block_by_ref(&t, cell_ref).map(|b| (u, t, b))
+        })
+        .ok_or_else(|| format!("{what}: no worksheet part carries cell {cell_ref:?}"))?;
+
+    let open_end = cell.find('>').unwrap_or(cell.len());
+    let open_tag = &cell[..open_end];
+    if !open_tag_has_attr(open_tag, "t", "inlineStr") {
+        return Err(format!(
+            "{what} [{uri}]: cell {cell_ref} is not t=\"inlineStr\": {open_tag}"
+        ));
+    }
+    let is_count = tag_positions(&cell, "is").len();
+    if is_count != 1 {
+        return Err(format!(
+            "{what} [{uri}]: cell {cell_ref} must carry exactly one <is> (found {is_count}) — \
+             the pre-A5 route appended a second <is> beside the old content: {cell}"
+        ));
+    }
+    if !tag_positions(&cell, "v").is_empty() {
+        return Err(format!(
+            "{what} [{uri}]: cell {cell_ref} still carries a <v> after the rich write: {cell}"
+        ));
+    }
+    // Marker ancestor chain t → r → is → c (innermost first).
+    check_chain(
+        &text,
+        marker,
+        &["t", "r", "is", "c"],
+        &format!("{what} [{uri}]"),
+    )?;
+    // Old content replaced (scoped to the <is> content to avoid the cell-ref
+    // false positive on short numeric old values).
+    if let Some(old) = old_value {
+        if !old.is_empty() && !marker.contains(old) {
+            let is_content = element_block(&cell, "is").unwrap_or_default();
+            if is_content.contains(old) {
+                return Err(format!(
+                    "{what} [{uri}]: old value {old:?} survived in cell {cell_ref} — content was \
+                     not replaced: {cell}"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 // ===========================================================================
@@ -3987,6 +4717,7 @@ fn sweep_docx_set_run_props() {
                 italic: false,
                 font_name: Some(DOCX_FONT_MARKER.into()),
                 font_size_pt: Some(14.0),
+                ..Default::default()
             },
         };
         let out = sweep_apply(
@@ -4251,6 +4982,7 @@ fn sweep_xlsx_set_auto_filter() {
         let op = PatchOp::SetAutoFilter {
             sheet_name: sheet.clone(),
             range: Some(XLSX_FILTER_RANGE.into()),
+            filter_columns: None,
         };
         let out = sweep_apply(
             f,
@@ -4284,6 +5016,9 @@ fn sweep_xlsx_set_rowcol_dim() {
             row_index: Some(0),
             height: Some(28.31),
             hidden: Some(false),
+            outline_level: None,
+            collapsed: None,
+            index_basis: None,
         };
         let out = sweep_apply(
             f,
@@ -4602,7 +5337,9 @@ fn sweep_xlsx_set_cell_value() {
 #[test]
 fn sweep_xlsx_set_cell_rich() {
     run_sweep("set_cell_rich", "xlsx", |f| {
-        let (cell, note) = sweep_xlsx_cell(f, false);
+        // A5: target a cell that carries content AND no formula — the route
+        // refuses formula cells (OOX-E-086) and empty cells (OOX-E-081).
+        let (cell, old_value, note) = xlsx_rich_target_cell(f);
         let op = PatchOp::SetCellRich {
             cell: gp_core::ir::ElementId::from_str(&cell),
             runs: vec![gp_core::ir::CellRun {
@@ -4622,7 +5359,17 @@ fn sweep_xlsx_set_cell_rich() {
             None,
             note.as_deref(),
         )?;
-        check_string_payload(&out, XLSX_RICH_MARKER, "set_cell_rich")
+        check_string_payload(&out, XLSX_RICH_MARKER, "set_cell_rich")?;
+        // A5 (audit V5): the write REPLACED the cell's content with a single
+        // rich <is> — the pre-A5 route appended a second <is> beside the old
+        // content (schema-invalid; openpyxl read the old value).
+        check_rich_cell_replaced(
+            &out,
+            &cell,
+            old_value.as_deref(),
+            XLSX_RICH_MARKER,
+            "set_cell_rich",
+        )
     });
 }
 
@@ -4904,9 +5651,12 @@ fn sweep_xlsx_reorder_sheet() {
 
 #[test]
 fn sweep_xlsx_set_workbook_protection() {
+    // A6 (audit V6): flag-only write — a `password` operand now refuses
+    // (OOX-E-087), so the sweep exercises the spec lockStructure path that
+    // openpyxl loads (asserted via pyoracle `wb.security`).
     run_sweep("set_workbook_protection", "xlsx", |f| {
         let op = PatchOp::SetWorkbookProtection {
-            password: Some(XLSX_WBPROTECT_PASS.into()),
+            password: None,
             protect_structure: Some(true),
             protect_windows: None,
         };
@@ -4915,7 +5665,7 @@ fn sweep_xlsx_set_workbook_protection() {
             "xlsx",
             "set_workbook_protection",
             vec![op],
-            Some(XLSX_WBPROTECT_PASS),
+            Some("lockStructure=\"1\""),
             None,
             None,
         )?;
@@ -4923,7 +5673,7 @@ fn sweep_xlsx_set_workbook_protection() {
             .ok_or_else(|| "set_workbook_protection: workbook.xml missing".to_string())?;
         check_chain(
             &wb,
-            XLSX_WBPROTECT_PASS,
+            "lockStructure=\"1\"",
             &["workbookProtection", "workbook"],
             "set_workbook_protection",
         )
@@ -6341,83 +7091,253 @@ fn gap_registry_is_consistent() {
 /// MAINTENANCE: a NEW write op must be added to `OP_ROUTES` below, or the
 /// forward check will never see it; the variant-existence check pins both
 /// lists to the `PatchOp` enum in `gp-core/src/patch.rs`.
+// (wire name, Rust variant, format note)
+// D1: moved from inside `ooxml_op_coverage` to module scope so the
+// `ooxml_load_assertion_coverage` net enforces against the SAME list — one
+// source of truth, no duplication drift.
+const OP_ROUTES: &[(&str, &str, &str)] = &[
+    // W3 docx structural ops — enforced via guard/pyoracle, NOT sweeps.
+    ("docx_add_paragraph", "DocxAddParagraph", "docx"),
+    ("docx_add_table", "DocxAddTable", "docx"),
+    ("docx_set_table_cell", "DocxSetTableCell", "docx"),
+    ("docx_merge_cells", "DocxMergeCells", "docx"),
+    ("docx_split_cell", "DocxSplitCell", "docx"),
+    ("docx_add_row", "DocxAddRow", "docx"),
+    ("docx_add_col", "DocxAddCol", "docx"),
+    ("docx_set_section_props", "DocxSetSectionProps", "docx"),
+    ("docx_insert_break", "DocxInsertBreak", "docx"),
+    ("docx_set_header_footer", "DocxSetHeaderFooter", "docx"),
+    ("docx_add_note", "DocxAddNote", "docx"),
+    ("docx_reply_comment", "DocxReplyComment", "docx"),
+    ("docx_resolve_comment", "DocxResolveComment", "docx"),
+    ("docx_add_comment", "DocxAddComment", "docx"),
+    ("docx_set_list_props", "DocxSetListProps", "docx"),
+    ("docx_set_style_ext", "DocxSetStyleExt", "docx"),
+    ("docx_set_cell_props", "DocxSetCellProps", "docx"),
+    // Wave C1 (audit C10 / ranked finding 5): paragraph-level direct
+    // formatting.  Acceptance sources: capability-guard probe in
+    // tests/capability_guard.rs (docx_write_paragraphs) + pyoracle
+    // read-back in harness/pyoracle/test_write_parity.py.
+    ("docx_set_para_props", "DocxSetParaProps", "docx"),
+    // B5 (workplan 2026-12-30, 2026-12-31): table-level props — the
+    // python-docx Table.alignment/autofit/table_direction surface.
+    // Acceptance sources: capability-guard probe (docx_write_tables) +
+    // pyoracle read-back in harness/pyoracle/test_wave_b_final.py.
+    ("docx_set_table_props", "DocxSetTableProps", "docx"),
+    // B6 (workplan 2026-12-30, 2026-12-31): nested tables — the python-docx
+    // `_Cell.add_table` surface.  Acceptance sources: capability-guard
+    // probe (docx_write_tables) + pyoracle read-back in
+    // harness/pyoracle/test_wave_b_final.py.
+    ("docx_add_nested_table", "DocxAddNestedTable", "docx"),
+    // Wave C4 (audit C7/P19/C12/C18): section append, style delete, and
+    // the vertical/rectangular merge extension.  Acceptance sources:
+    // capability-guard probes (docx_write_sections / docx_write_styles)
+    // AND pyoracle read-backs in harness/pyoracle/test_write_parity.py
+    // (test_docx_add_section*, test_docx_delete_style*, test_docx_merge_
+    // cells_*).  `docx_merge_cells` (above) is the same wire — C4 adds
+    // the optional `row_end` field, not a new route.
+    ("docx_add_section", "DocxAddSection", "docx"),
+    ("docx_delete_style", "DocxDeleteStyle", "docx"),
+    // W4 xlsx structural ops.
+    ("add_sheet", "AddSheet", "xlsx"),
+    ("delete_sheet", "DeleteSheet", "xlsx"),
+    ("rename_sheet", "RenameSheet", "xlsx"),
+    ("reorder_sheet", "ReorderSheet", "xlsx"),
+    ("copy_sheet", "CopySheet", "xlsx"),
+    ("set_workbook_protection", "SetWorkbookProtection", "xlsx"),
+    ("set_cell_comment", "SetCellComment", "xlsx"),
+    ("write_formula", "WriteFormula", "xlsx"),
+    ("merge_cells", "MergeCells", "xlsx"),
+    ("unmerge_cells", "UnmergeCells", "xlsx"),
+    ("insert_rows", "InsertRows", "xlsx"),
+    ("delete_rows", "DeleteRows", "xlsx"),
+    ("insert_cols", "InsertCols", "xlsx"),
+    ("delete_cols", "DeleteCols", "xlsx"),
+    ("sort_range", "SortRange", "xlsx"),
+    (
+        "set_conditional_format",
+        "SetConditionalFormat",
+        "xlsx (W4-extended)",
+    ),
+    (
+        "set_data_validation",
+        "SetDataValidation",
+        "xlsx (W4-extended)",
+    ),
+    // A5 (audit V5): legacy pre-W4 xlsx route.  Added to OP_ROUTES (not
+    // LEGACY_WIRES) so the FORWARD check enforces its acceptance coverage —
+    // satisfied by the corpus sweep `sweep_xlsx_set_cell_rich` (and the
+    // capability guard probe).  Single source of truth: the reverse check
+    // picks the wire up via `known_wires`, which is built from both lists.
+    ("set_cell_rich", "SetCellRich", "xlsx (legacy, pre-W4; A5)"),
+    // A6 (audit V6): legacy pre-W4 xlsx route, added to OP_ROUTES (not
+    // LEGACY_WIRES) so the FORWARD check enforces its acceptance coverage —
+    // satisfied by the corpus sweep `sweep_xlsx_set_sheet_protection`, the
+    // capability guard probe, AND the new pyoracle openpyxl load assertion
+    // (the sheet `password=` attribute is spec-legal on CT_SheetProtection).
+    (
+        "set_sheet_protection",
+        "SetSheetProtection",
+        "xlsx (legacy, pre-W4; A6)",
+    ),
+    // A10 (audit V7): legacy pre-W4 xlsx route, added to OP_ROUTES (not
+    // LEGACY_WIRES) so the FORWARD check enforces its acceptance coverage —
+    // satisfied by the corpus sweep `sweep_xlsx_set_cell_style`, the
+    // capability guard probes (`xlsx_write_cell_styles` /
+    // `xlsx_write_number_formats`), AND the new pyoracle openpyxl merge
+    // read-back (probe M10: `set_cell_style` now MERGES instead of
+    // destructively resetting unlisted style props).
+    (
+        "set_cell_style",
+        "SetCellStyle",
+        "xlsx (legacy, pre-W4; A10)",
+    ),
+    // C6 (audit G10/G15): legacy pre-W4 xlsx routes, added to OP_ROUTES
+    // (not LEGACY_WIRES) so the FORWARD check enforces their acceptance
+    // coverage — satisfied by the corpus sweeps
+    // (`sweep_xlsx_set_auto_filter` / `sweep_xlsx_set_rowcol_dim`), the
+    // capability-guard probes (`xlsx_write_autofilter` with the C6
+    // criteria-preservation arm AND the C6-closure criteria-write /
+    // replace / OOX-E-099-refusal arms / `xlsx_write_row_col_dims` with
+    // the C6 outlineLevel+merge+refusal arms), AND the pyoracle openpyxl
+    // read-backs (test_xlsx_auto_filter_preserves_criteria /
+    // test_xlsx_auto_filter_criteria_write /
+    // test_xlsx_row_col_dim_outline_level) in
+    // harness/pyoracle/test_write_parity.py.
+    (
+        "set_auto_filter",
+        "SetAutoFilter",
+        "xlsx (legacy, pre-W4; C6)",
+    ),
+    (
+        "set_row_col_dim",
+        "SetRowColDim",
+        "xlsx (legacy, pre-W4; C6)",
+    ),
+    // W5 pptx structural ops.
+    ("pptx_add_slide", "PptxAddSlide", "pptx"),
+    ("pptx_delete_slide", "PptxDeleteSlide", "pptx"),
+    ("pptx_duplicate_slide", "PptxDuplicateSlide", "pptx"),
+    ("pptx_move_slide", "PptxMoveSlide", "pptx"),
+    ("pptx_add_shape", "PptxAddShape", "pptx"),
+    ("pptx_delete_shape", "PptxDeleteShape", "pptx"),
+    ("pptx_add_table", "PptxAddTable", "pptx"),
+    ("pptx_delete_table", "PptxDeleteTable", "pptx"),
+    ("pptx_add_table_row", "PptxAddTableRow", "pptx"),
+    ("pptx_add_table_col", "PptxAddTableCol", "pptx"),
+    ("pptx_set_table_cell_props", "PptxSetTableCellProps", "pptx"),
+    ("pptx_add_run_text", "PptxAddRunText", "pptx"),
+    ("pptx_set_picture_crop", "PptxSetPictureCrop", "pptx"),
+    // Wave C5 (audit S5/R15/R17/G9): table-property and paragraph-
+    // property parity.  Acceptance sources: capability-guard probes
+    // (pptx_write_tables / pptx_write_rich_text — the C5 ops chained
+    // onto the W5 writes) AND the pyoracle python-pptx read-backs
+    // (test_pptx_set_table_props*, test_pptx_set_paragraph_props*) in
+    // harness/pyoracle/test_write_parity.py.  No corpus sweep: the ops
+    // need a table/textbox target with known geometry, which the guard
+    // fixtures and the python-pptx-built oracle decks provide.
+    ("pptx_set_table_props", "PptxSetTableProps", "pptx"),
+    ("pptx_set_paragraph_props", "PptxSetParagraphProps", "pptx"),
+    // Wave C7a (audit 03-python-pptx V11): chart creation. Acceptance
+    // sources: the capability-guard probe (pptx_write_charts — byte-visible
+    // chart part + CT override + rel + graphicFrame AND the B4-reader
+    // round-trip of the written bytes) AND the pyoracle python-pptx
+    // read-backs (test_pptx_add_chart*) in
+    // harness/pyoracle/test_write_parity.py.  No corpus sweep: the corpus
+    // chart deck (charts-pptx-001) is the READ fixture; the write route is
+    // proven on the guard fixture and the python-pptx-built oracle decks
+    // (same posture as the C5 ops above).
+    ("pptx_add_chart", "PptxAddChart", "pptx"),
+    // B5 (audit §3-6): three real pre-W5 routes the net always omitted.
+    // Acceptance sources verified before adding: corpus sweeps
+    // (`sweep_pptx_insert_picture` / `sweep_pptx_set_slide_notes` /
+    // `sweep_pptx_set_table_cell_text`) AND capability-guard probes
+    // (`PatchOp::InsertPicture` in docx_write_images/
+    // docx_write_drawings_media, `PatchOp::SetSlideNotes` in
+    // pptx_write_notes, `PatchOp::SetTableCellText` in
+    // pptx_write_table_cells).  Listed so the FORWARD check enforces
+    // that coverage mechanically from here on.  InsertPicture is
+    // format-shared (the docx writer routes it too); the sweep is
+    // pptx-side.
+    (
+        "insert_picture",
+        "InsertPicture",
+        "docx+pptx (legacy, pre-W5)",
+    ),
+    ("set_slide_notes", "SetSlideNotes", "pptx (legacy, pre-W5)"),
+    (
+        "set_table_cell_text",
+        "SetTableCellText",
+        "pptx (legacy, pre-W5)",
+    ),
+    // W8 escape hatch.
+    ("xml_patch", "XmlPatch", "docx+xlsx+pptx"),
+    // Wave C2 (audit V14/R34/W22/C14): core-properties merge edit.
+    // Acceptance sources: capability-guard probes
+    // (docx/xlsx/pptx `_write_core_properties` over the corpus cjk-text
+    // files + `_read_core_properties` IR assertions) AND the pyoracle
+    // read-back in harness/pyoracle/test_write_parity.py.  No corpus
+    // sweep: the corpus files carry core.xml but the guard probes already
+    // run the op over three real corpus packages (one per format).
+    ("set_core_props", "SetCoreProps", "docx+xlsx+pptx"),
+    // Wave C3 (audit W10/R22/G2): run hyperlink.  The DOCX route is
+    // pre-existing (sweep_docx_add_hyperlink + the docx hyperlinks row);
+    // C3 adds the PPTX route (a:hlinkClick + external rel on the target
+    // shape's first run, guarded by pptx_write_hyperlinks).  Acceptance
+    // sources: the docx corpus sweep, the capability-guard probes (docx +
+    // pptx_write_hyperlinks), and the pyoracle read-backs (python-docx /
+    // python-pptx) in harness/pyoracle/test_write_parity.py.
+    (
+        "add_hyperlink",
+        "AddHyperlink",
+        "docx+pptx (pptx route new in C3)",
+    ),
+    // Wave C3 (audit W10/R22/G2): xlsx cell hyperlink — the route is
+    // pre-existing (W4, sweep_xlsx_set_cell_hyperlink + the
+    // xlsx_write_hyperlinks guard probe); C3 adds the pyoracle openpyxl
+    // read-back, which (via the reverse check) pins this wire here.
+    ("set_cell_hyperlink", "SetCellHyperlink", "xlsx"),
+];
+
+// (wire name, Rust variant) — legacy routes the pyoracle ODF section also
+// exercises; known wires for the reverse check, not new-op routes.
+const LEGACY_WIRES: &[(&str, &str)] = &[
+    ("replace_text", "ReplaceText"),
+    ("delete", "Delete"),
+    ("set_style", "SetStyle"),
+    ("assign_style", "AssignStyle"),
+    ("set_run_props", "SetRunProps"),
+    ("set_cell_value", "SetCellValue"),
+    ("set_shape_props", "SetShapeProps"),
+    ("set_slide_text", "SetSlideText"),
+];
+
+// (wire name, Rust variant) — wires that are REAL PatchOp variants and appear
+// in pyoracle ops-JSON, but are policy-denied before any writer route exists,
+// so they belong in neither OP_ROUTES nor LEGACY_WIRES.  G8 (OD7): the
+// element-scoped `delete` op was reclassified DeletePart → MacroPartWrite and
+// now routes; its revision-family sibling `track_delete` STAYS
+// DeniedAction::DeletePart (denied end-to-end in gp-core
+// c10_contract_tests.rs; pinned at the CLI surface by the track_delete arm of
+// test_docx_delete_readback in test_write_parity.py).  Listed here so the
+// reverse check knows the name without pretending it is a route.
+const POLICY_DENIED_WIRES: &[(&str, &str)] = &[("track_delete", "TrackDelete")];
+
+/// D1 (loadability sweep, scope decision 4): wires EXEMPT from the
+/// `ooxml_load_assertion_coverage` requirement, each with a written
+/// justification.  The list is explicit — a wire is never silently skipped.
+/// Every entry must name a wire in `OP_ROUTES` or `LEGACY_WIRES` (the net
+/// checks for dead entries).
+// G8 (OD7): the former `delete` exclusion is RETIRED — the element-scoped
+// delete op now passes the default policy (DeletePart stays denied for
+// package-level part removal), so the CLI surface reaches a successful
+// delete and the wire carries a real python-docx load oracle
+// (test_docx_delete_readback in test_write_parity.py).  The list stays
+// explicit — a wire is never silently skipped.
+const LOAD_ASSERTION_EXCLUSIONS: &[(&str, &str)] = &[];
+
 #[test]
 fn ooxml_op_coverage() {
-    // (wire name, Rust variant, format note)
-    const OP_ROUTES: &[(&str, &str, &str)] = &[
-        // W3 docx structural ops — enforced via guard/pyoracle, NOT sweeps.
-        ("docx_add_paragraph", "DocxAddParagraph", "docx"),
-        ("docx_add_table", "DocxAddTable", "docx"),
-        ("docx_set_table_cell", "DocxSetTableCell", "docx"),
-        ("docx_merge_cells", "DocxMergeCells", "docx"),
-        ("docx_split_cell", "DocxSplitCell", "docx"),
-        ("docx_add_row", "DocxAddRow", "docx"),
-        ("docx_add_col", "DocxAddCol", "docx"),
-        ("docx_set_section_props", "DocxSetSectionProps", "docx"),
-        ("docx_insert_break", "DocxInsertBreak", "docx"),
-        ("docx_set_header_footer", "DocxSetHeaderFooter", "docx"),
-        ("docx_add_note", "DocxAddNote", "docx"),
-        ("docx_reply_comment", "DocxReplyComment", "docx"),
-        ("docx_resolve_comment", "DocxResolveComment", "docx"),
-        ("docx_set_list_props", "DocxSetListProps", "docx"),
-        ("docx_set_style_ext", "DocxSetStyleExt", "docx"),
-        ("docx_set_cell_props", "DocxSetCellProps", "docx"),
-        // W4 xlsx structural ops.
-        ("add_sheet", "AddSheet", "xlsx"),
-        ("delete_sheet", "DeleteSheet", "xlsx"),
-        ("rename_sheet", "RenameSheet", "xlsx"),
-        ("reorder_sheet", "ReorderSheet", "xlsx"),
-        ("copy_sheet", "CopySheet", "xlsx"),
-        ("set_workbook_protection", "SetWorkbookProtection", "xlsx"),
-        ("set_cell_comment", "SetCellComment", "xlsx"),
-        ("write_formula", "WriteFormula", "xlsx"),
-        ("merge_cells", "MergeCells", "xlsx"),
-        ("unmerge_cells", "UnmergeCells", "xlsx"),
-        ("insert_rows", "InsertRows", "xlsx"),
-        ("delete_rows", "DeleteRows", "xlsx"),
-        ("insert_cols", "InsertCols", "xlsx"),
-        ("delete_cols", "DeleteCols", "xlsx"),
-        ("sort_range", "SortRange", "xlsx"),
-        (
-            "set_conditional_format",
-            "SetConditionalFormat",
-            "xlsx (W4-extended)",
-        ),
-        (
-            "set_data_validation",
-            "SetDataValidation",
-            "xlsx (W4-extended)",
-        ),
-        // W5 pptx structural ops.
-        ("pptx_add_slide", "PptxAddSlide", "pptx"),
-        ("pptx_delete_slide", "PptxDeleteSlide", "pptx"),
-        ("pptx_duplicate_slide", "PptxDuplicateSlide", "pptx"),
-        ("pptx_move_slide", "PptxMoveSlide", "pptx"),
-        ("pptx_add_shape", "PptxAddShape", "pptx"),
-        ("pptx_delete_shape", "PptxDeleteShape", "pptx"),
-        ("pptx_add_table", "PptxAddTable", "pptx"),
-        ("pptx_delete_table", "PptxDeleteTable", "pptx"),
-        ("pptx_add_table_row", "PptxAddTableRow", "pptx"),
-        ("pptx_add_table_col", "PptxAddTableCol", "pptx"),
-        ("pptx_set_table_cell_props", "PptxSetTableCellProps", "pptx"),
-        ("pptx_add_run_text", "PptxAddRunText", "pptx"),
-        ("pptx_set_picture_crop", "PptxSetPictureCrop", "pptx"),
-        // W8 escape hatch.
-        ("xml_patch", "XmlPatch", "docx+xlsx+pptx"),
-    ];
-    // (wire name, Rust variant) — legacy routes the pyoracle ODF section also
-    // exercises; known wires for the reverse check, not new-op routes.
-    const LEGACY_WIRES: &[(&str, &str)] = &[
-        ("replace_text", "ReplaceText"),
-        ("delete", "Delete"),
-        ("set_style", "SetStyle"),
-        ("assign_style", "AssignStyle"),
-        ("set_run_props", "SetRunProps"),
-        ("set_cell_value", "SetCellValue"),
-        ("set_shape_props", "SetShapeProps"),
-        ("set_slide_text", "SetSlideText"),
-    ];
-
     let sweep_src = include_str!("real_corpus_apply.rs");
     let guard_src = include_str!("capability_guard.rs");
     let py_src = include_str!("../../../harness/pyoracle/test_write_parity.py");
@@ -6500,6 +7420,9 @@ fn ooxml_op_coverage() {
     for (wire, _) in LEGACY_WIRES {
         known_wires.insert(wire);
     }
+    for (wire, _) in POLICY_DENIED_WIRES {
+        known_wires.insert(wire);
+    }
     let mut unknown: Vec<&str> = py_ops
         .iter()
         .map(String::as_str)
@@ -6515,6 +7438,11 @@ fn ooxml_op_coverage() {
     let mut pairs: Vec<(&str, &str)> = Vec::new();
     pairs.extend(OP_ROUTES.iter().map(|(wire, variant, _)| (*wire, *variant)));
     pairs.extend(LEGACY_WIRES.iter().map(|(wire, variant)| (*wire, *variant)));
+    pairs.extend(
+        POLICY_DENIED_WIRES
+            .iter()
+            .map(|(wire, variant)| (*wire, *variant)),
+    );
     for (wire, variant) in &pairs {
         assert!(
             patch_src.contains(*variant),
@@ -6528,6 +7456,338 @@ fn ooxml_op_coverage() {
          {} pyoracle op names, all known",
         OP_ROUTES.len(),
         py_ops.len()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// D1 enforcement net — every write-route wire needs a LOAD-ASSERTED oracle
+// ---------------------------------------------------------------------------
+
+/// Extract the ops-JSON wire names from a Python source slice.  Byte-level
+/// scanner mirroring the one inside `ooxml_op_coverage` (at every `"op"`
+/// pattern, skip whitespace, expect `:`, skip whitespace, expect `"`, read
+/// until the next `"`) — deliberately NOT substring matching, so
+/// "merge_cells" never picks up "docx_merge_cells" or "pptx_add_table".
+fn py_extract_op_names(body: &str) -> Vec<String> {
+    let bytes = body.as_bytes();
+    let mut ops: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        if bytes[i..i + 4] != *b"\"op\"" {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 4;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j >= bytes.len() || bytes[j] != b':' {
+            i += 1;
+            continue;
+        }
+        j += 1;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j >= bytes.len() || bytes[j] != b'"' {
+            i += 1;
+            continue;
+        }
+        j += 1;
+        let start = j;
+        while j < bytes.len() && bytes[j] != b'"' {
+            j += 1;
+        }
+        if j >= bytes.len() {
+            break; // unterminated string literal — nothing more to extract
+        }
+        ops.push(body[start..j].to_string());
+        i = j + 1;
+    }
+    ops
+}
+
+/// Byte positions of ARG-BEARING python-lib load calls in a source slice:
+/// `docx.Document(`, `openpyxl.load_workbook(`, `Presentation(` (the last
+/// covers both bare `Presentation(out)` and `pptx.Presentation(out)`).  An
+/// occurrence counts only when at least one non-whitespace character sits
+/// before the matching `)` — fixture-construction calls (`docx.Document()`,
+/// `Presentation()`) must NOT read as loads, or every test would be
+/// "covered" by its own fixture builder.
+fn py_load_positions(body: &str) -> Vec<usize> {
+    const PATTERNS: [&str; 3] = ["docx.Document(", "openpyxl.load_workbook(", "Presentation("];
+    let bytes = body.as_bytes();
+    let mut positions: Vec<usize> = Vec::new();
+    for pat in PATTERNS {
+        let pb = pat.as_bytes();
+        let mut i = 0;
+        while i + pb.len() <= bytes.len() {
+            if bytes[i..i + pb.len()] == *pb {
+                let mut j = i + pb.len();
+                let mut depth = 1usize;
+                let mut saw_arg = false;
+                while j < bytes.len() && depth > 0 {
+                    match bytes[j] {
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                    if depth > 0 && !bytes[j].is_ascii_whitespace() {
+                        saw_arg = true;
+                    }
+                    j += 1;
+                }
+                if depth == 0 && saw_arg {
+                    positions.push(i);
+                }
+                i += 1;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    positions.sort_unstable();
+    positions
+}
+
+/// Byte position of the first stichos-CLI driver call in a test body —
+/// the three apply drivers of test_write_parity.py (`_apply`,
+/// `_apply_expect_reject`, `_script`).  A test without one does not run a
+/// route through the CLI and never counts as a write oracle.
+fn py_first_apply(body: &str) -> Option<usize> {
+    const APPLY_DRIVERS: [&str; 3] = ["_apply(", "_apply_expect_reject(", "_script("];
+    let bytes = body.as_bytes();
+    let mut best: Option<usize> = None;
+    for drv in APPLY_DRIVERS {
+        let db = drv.as_bytes();
+        let mut i = 0;
+        while i + db.len() <= bytes.len() {
+            if bytes[i..i + db.len()] == *db {
+                best = Some(best.map_or(i, |b: usize| b.min(i)));
+                break;
+            }
+            i += 1;
+        }
+    }
+    best
+}
+
+/// Byte positions of every call site of `helper` (`helper(`) in a body.
+fn py_call_positions(body: &str, helper: &str) -> Vec<usize> {
+    let pat = format!("{helper}(");
+    let pb = pat.as_bytes();
+    let bytes = body.as_bytes();
+    let mut positions: Vec<usize> = Vec::new();
+    let mut i = 0;
+    while i + pb.len() <= bytes.len() {
+        if bytes[i..i + pb.len()] == *pb {
+            positions.push(i);
+        }
+        i += 1;
+    }
+    positions
+}
+
+/// D1 (loadability sweep) enforcement net: every wire in `OP_ROUTES` and
+/// `LEGACY_WIRES` must have at least one pyoracle test that
+/// (a) runs the route through the stichos CLI — one of the file's drivers
+///     (`_apply` / `_apply_expect_reject` / `_script`),
+/// (b) LOADS a file with the format's python lib — `docx.Document(X)`,
+///     `openpyxl.load_workbook(X)` or `Presentation(X)` — with a REAL
+///     argument (fixture-construction calls do not count), and
+/// (c) does so AFTER the write (the load sits after the first driver call,
+///     either directly or through a module-level helper whose body loads —
+///     e.g. `_sheetnames`).
+///
+/// Wires that genuinely cannot be load-asserted must sit in
+/// `LOAD_ASSERTION_EXCLUSIONS` with a written justification — explicit,
+/// never a silent skip (D1 scope decision 4).  ODF-format routes are out of
+/// scope for this requirement per the W6 doctrine (odfpy GPL-banned, no
+/// python ODF lib exists — the ODF oracles are stdlib-only); every wire in
+/// the two lists above is an OOXML route (docx/xlsx/pptx), whose python
+/// libs exist.
+///
+/// Honesty notes on the mechanism (a SOURCE scan — the repo's net precedent,
+/// `ooxml_op_coverage` does the same):
+/// - It cannot prove the loaded file is the apply's OUTPUT (no dataflow);
+///   the arg-bearing + after-the-write rules kill the two false-positive
+///   classes that matter (fixture construction, input-only loads).
+/// - The doctrine's third leg (value assertions) is human review — a net
+///   that "checked" them would be theater.
+/// - This net complements `ooxml_op_coverage` (which enforces that SOME
+///   acceptance source exists); together they enforce that the pyoracle
+///   source is a load+value oracle, not a byte-substring check.
+#[test]
+fn ooxml_load_assertion_coverage() {
+    let py_src = include_str!("../../../harness/pyoracle/test_write_parity.py");
+
+    // --- split into top-level function bodies ------------------------------
+    // A function starts at a column-0 `def ` line and runs until the next
+    // one; module-level constants/decorators in between ride along with the
+    // PRECEDING function's tail (harmless: none of them carries a load
+    // pattern or an ops-JSON key).
+    let mut funcs: Vec<(String, String)> = Vec::new(); // (name, body)
+    let mut cur: Option<(String, String)> = None;
+    for line in py_src.lines() {
+        if let Some(rest) = line.strip_prefix("def ") {
+            if let Some(done) = cur.take() {
+                funcs.push(done);
+            }
+            let name = rest
+                .split('(')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            cur = Some((name, String::new()));
+        }
+        if let Some((_, body)) = cur.as_mut() {
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+    if let Some(done) = cur.take() {
+        funcs.push(done);
+    }
+
+    let test_funcs: Vec<&(String, String)> = funcs
+        .iter()
+        .filter(|(name, _)| name.starts_with("test_"))
+        .collect();
+    assert!(
+        test_funcs.len() >= 100,
+        "load-coverage scanner sanity: only {} test functions found — the \
+         file split is broken",
+        test_funcs.len()
+    );
+
+    // Scanner sanity: the op-name universe must stay as broad as the
+    // ooxml_op_coverage net sees (>= 50 distinct wire names).
+    let mut all_ops: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (_, body) in &funcs {
+        for o in py_extract_op_names(body) {
+            all_ops.insert(o);
+        }
+    }
+    assert!(
+        all_ops.len() >= 50,
+        "load-coverage scanner sanity: only {} distinct op names found",
+        all_ops.len()
+    );
+
+    // --- helpers that load (fixpoint, cycle-safe) --------------------------
+    let helper_bodies: std::collections::BTreeMap<&str, &str> = funcs
+        .iter()
+        .filter(|(name, _)| name.starts_with('_'))
+        .map(|(name, body)| (name.as_str(), body.as_str()))
+        .collect();
+    let mut loads_set: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    loop {
+        let mut changed = false;
+        for (name, body) in &helper_bodies {
+            if loads_set.contains(name) {
+                continue;
+            }
+            if !py_load_positions(body).is_empty() {
+                loads_set.insert(name);
+                changed = true;
+                continue;
+            }
+            for other in helper_bodies.keys() {
+                if body.contains(&format!("{other}(")) && loads_set.contains(other) {
+                    loads_set.insert(name);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // --- exclusion-list integrity (explicit, never a silent skip) ----------
+    let mut all_wires: Vec<(&str, &str)> = Vec::new(); // (wire, list name)
+    for (wire, _, _) in OP_ROUTES {
+        all_wires.push((wire, "OP_ROUTES"));
+    }
+    for (wire, _) in LEGACY_WIRES {
+        all_wires.push((wire, "LEGACY_WIRES"));
+    }
+    let known: std::collections::HashSet<&str> = all_wires.iter().map(|(w, _)| *w).collect();
+    for (wire, reason) in LOAD_ASSERTION_EXCLUSIONS {
+        assert!(
+            known.contains(wire),
+            "load-assertion exclusion names an unknown wire: {wire}"
+        );
+        assert!(
+            !reason.trim().is_empty(),
+            "load-assertion exclusion for {wire} needs a written justification"
+        );
+    }
+
+    // --- per-wire coverage --------------------------------------------------
+    let mut uncovered: Vec<String> = Vec::new();
+    let mut covered_count = 0usize;
+    for (wire, list) in &all_wires {
+        if LOAD_ASSERTION_EXCLUSIONS.iter().any(|(w, _)| w == wire) {
+            continue;
+        }
+        let covered = test_funcs.iter().any(|(_name, body)| {
+            if !py_extract_op_names(body).iter().any(|o| o == wire) {
+                return false;
+            }
+            let Some(apply_pos) = py_first_apply(body) else {
+                return false; // does not run the route through the CLI
+            };
+            // (b)+(c): an arg-bearing load after the write, directly...
+            if py_load_positions(body).iter().any(|&p| p > apply_pos) {
+                return true;
+            }
+            // ...or through a loading helper called after the write.
+            for hname in helper_bodies.keys() {
+                if !loads_set.contains(hname) {
+                    continue;
+                }
+                if py_call_positions(body, hname)
+                    .iter()
+                    .any(|&p| p > apply_pos)
+                {
+                    return true;
+                }
+            }
+            false
+        });
+        if covered {
+            covered_count += 1;
+        } else {
+            uncovered.push(format!("{wire} ({list})"));
+        }
+    }
+    assert!(
+        uncovered.is_empty(),
+        "wires with NO load-asserted pyoracle oracle (a test that runs the \
+         route via a CLI driver, then LOADS the result with \
+         docx.Document/openpyxl.load_workbook/Presentation AFTER the write \
+         — arg-bearing calls only; fixture construction does not count): \
+         {}\nAdd the oracle to harness/pyoracle/test_write_parity.py, or \
+         add the wire to LOAD_ASSERTION_EXCLUSIONS with a written \
+         justification.",
+        uncovered.join(", ")
+    );
+
+    println!(
+        "[load-coverage] {} of {} wires load-asserted ({} explicit exclusion{}); \
+         {} py test functions scanned",
+        covered_count,
+        all_wires.len(),
+        LOAD_ASSERTION_EXCLUSIONS.len(),
+        if LOAD_ASSERTION_EXCLUSIONS.len() == 1 {
+            ""
+        } else {
+            "s"
+        },
+        test_funcs.len()
     );
 }
 

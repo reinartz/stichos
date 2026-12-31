@@ -2,7 +2,8 @@
 //! XLSX patch writer — applies IR patch operations to OOXML spreadsheets.
 //!
 //! Routes patch ops to span mutations on worksheet XML, handles SetCellValue,
-//! formula detection, stale cached value tracking, row append, number formats,
+//! SetCellRich (A5: content-replacing rich `<is>` write), formula detection,
+//! stale cached value tracking, row append, number formats,
 //! and XLSX structural operations (freeze pane, auto-filter, conditional formatting,
 //! sheet protection, page setup, cell hyperlinks, defined names, data validation, tables,
 //! cell styles, row/col dimensions).
@@ -52,6 +53,10 @@ const WORKSHEET_CONTENT_TYPE: &str =
     "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml";
 const COMMENTS_CONTENT_TYPE: &str =
     "application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml";
+/// A2 (audit V1): the shared string table part — `t="s"` cells index into it.
+const SST_PART_URI: &str = "xl/sharedStrings.xml";
+const SST_CONTENT_TYPE: &str =
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml";
 
 /// cf_type values [`create_conditional_format`] knows how to build.
 const KNOWN_CF_TYPES: &[&str] = &[
@@ -145,6 +150,27 @@ const STYLESHEET_CHILD_ORDER: &[&str] = &[
     "extLst",
 ];
 
+/// CT_Font child sequence (ECMA-376 Part 1 §18.8.26).  A10: used to place a
+/// synthesized `<b>`/`<i>`/`<color>` at its schema position when a cloned
+/// font does not already carry one.
+const CT_FONT_CHILD_ORDER: &[&str] = &[
+    "b",
+    "i",
+    "strike",
+    "condense",
+    "extend",
+    "outline",
+    "shadow",
+    "u",
+    "vertAlign",
+    "sz",
+    "color",
+    "name",
+    "family",
+    "charset",
+    "scheme",
+];
+
 /// First Text-node span inside a subtree (used for inlineStr `<is><t>`).
 fn find_first_text_span_in(nodes: &[XmlNode]) -> Option<ByteSpan> {
     for n in nodes {
@@ -170,6 +196,165 @@ fn rank_in(order: &[&str], local: &str) -> usize {
         .iter()
         .position(|n| *n == local)
         .unwrap_or(usize::MAX / 2)
+}
+
+// ===========================================================================
+// A11 (OD3-B): inspect-id → native-ref mirrored index
+// ===========================================================================
+
+/// A11 (OD3-B): does this address string look like an inspect-emitted
+/// element id (`id-` + hex)?  Native A1 cell refs (`"A1"`) never look like
+/// this, so the shape alone separates the two addressing schemes safely
+/// (OD3-B: ambiguity risk negligible).
+fn looks_like_element_id(s: &str) -> bool {
+    s.starts_with("id-")
+}
+
+/// Parse the coordinate part of a `cell:{row},{col}` tag (both 0-based).
+fn parse_cell_tag_coords(coords: &str) -> Option<(usize, usize)> {
+    let (row, col) = coords.split_once(',')?;
+    Some((row.parse().ok()?, col.parse().ok()?))
+}
+
+/// A11 (OD3-B): the mirrored reader-id index — inspect-emitted cell
+/// `ElementId` strings → (sheet name, native A1 ref).
+///
+/// The keys are EXACTLY the ids `inspect` emits for xlsx cells, because
+/// they are produced by the very same computation: the workbook is parsed
+/// with the regular reader (`xlsx::read_xlsx`), the IR converted with
+/// `gp_core::ir_convert::ir_document_from_spreadsheet`, and the cell-node
+/// ids read off the tagged tree (sheet name from the ancestor `sheet:{name}`
+/// node; native ref computed from the cell tag's `cell:{row},{col}`
+/// coordinates — the inverse of the reader's `cell_ref_to_coords`).  This
+/// follows the W6 ODF precedent (`patch_executor.rs` `build_index` /
+/// `alias_ir_tagged_ids`) but with the XLSX-correct id computation:
+/// ir_convert's `ElementId::derive("sheet_cell", …, &cell_struct)` over the
+/// SERIALIZED SheetCell — NOT the ODF empty-hash pattern, and NOT the
+/// reader's own `SheetCell.id` field (which hashes a different string and
+/// would never match what inspect emits).
+#[derive(Default)]
+struct CellIdIndex {
+    map: BTreeMap<String, (String, String)>,
+}
+
+impl CellIdIndex {
+    /// Build the index by mirroring the reader + ir_convert path.  Any
+    /// failure (unparseable package, IR mismatch) yields an EMPTY index —
+    /// id-shaped addresses then refuse honestly (OOX-E-081), never
+    /// silently mis-resolve.
+    fn build(package: &OpcPackage) -> Self {
+        let mut index = CellIdIndex::default();
+        let Ok(result) = super::xlsx::read_xlsx(package) else {
+            return index;
+        };
+        let Ok(ss) = serde_json::from_slice::<gp_core::ir::Spreadsheet>(&result.ir) else {
+            return index;
+        };
+        let doc = gp_core::ir_convert::ir_document_from_spreadsheet(&ss);
+        let mut sheet: Option<String> = None;
+        index_walk(&doc.root, &mut sheet, &mut index.map);
+        index
+    }
+
+    /// Build the index ONLY when the batch carries an id-shaped cell
+    /// address (perf: ref-only batches pay no workbook re-parse).  One
+    /// index per batch — never per op, so batches with many cell ops parse
+    /// the workbook exactly once.
+    fn maybe_for_ops(package: &OpcPackage, ops: &[PatchOp]) -> Self {
+        let needed = ops.iter().any(|op| match op {
+            PatchOp::SetCellValue { cell, .. } | PatchOp::SetCellRich { cell, .. } => {
+                looks_like_element_id(cell.as_str())
+            }
+            PatchOp::SetCellStyle { cell_ref, .. }
+            | PatchOp::SetCellComment { cell_ref, .. }
+            | PatchOp::WriteFormula { cell_ref, .. }
+            | PatchOp::SetCellHyperlink { cell_ref, .. }
+            | PatchOp::SetDataValidation { cell_ref, .. } => looks_like_element_id(cell_ref),
+            PatchOp::MergeCells { range, .. }
+            | PatchOp::UnmergeCells { range, .. }
+            | PatchOp::SortRange { range, .. } => looks_like_element_id(range),
+            _ => false,
+        });
+        if needed {
+            CellIdIndex::build(package)
+        } else {
+            CellIdIndex::default()
+        }
+    }
+
+    /// Look up an id-shaped address; `None` = unknown id (caller refuses
+    /// with OOX-E-081 — A1 doctrine).
+    fn lookup(&self, id: &str) -> Option<(&str, &str)> {
+        self.map
+            .get(id)
+            .map(|(sheet, native)| (sheet.as_str(), native.as_str()))
+    }
+}
+
+/// Walk the tagged tree recording every cell node's id → (sheet, native
+/// ref).  The sheet name comes from the nearest ancestor `sheet:{name}`
+/// node; the native ref is `col_index_to_letters(col + 1)` + `row + 1`
+/// (the cell tag's coordinates are 0-based, Excel refs are 1-based).
+fn index_walk(
+    node: &gp_core::ir::TaggedNode,
+    sheet: &mut Option<String>,
+    out: &mut BTreeMap<String, (String, String)>,
+) {
+    if let Some(name) = node.tag.strip_prefix("sheet:") {
+        *sheet = Some(name.to_string());
+    } else if let Some(coords) = node.tag.strip_prefix("cell:") {
+        if let (Some(name), Some((row, col))) = (sheet.as_deref(), parse_cell_tag_coords(coords)) {
+            let native = format!("{}{}", col_index_to_letters((col as u32) + 1), row + 1);
+            out.entry(node.id.as_str().to_string())
+                .or_insert_with(|| (name.to_string(), native));
+        }
+    }
+    for child in &node.children {
+        index_walk(child, sheet, out);
+    }
+}
+
+/// A11 (OD3-B) resolution order — NATIVE REF FIRST, then id index.
+///
+/// A native A1 ref (anything not id-shaped) passes through UNCHANGED — the
+/// route's existing `r`-attribute match is the resolver and its behaviour
+/// is untouched.  An id-shaped address (`id-…`) resolves through the
+/// mirrored index to the native ref of the cell inspect pointed at; a
+/// genuinely unknown id refuses with OOX-E-081 (A1 doctrine — never a
+/// silent no-op).
+fn resolve_cell_address(index: &CellIdIndex, addr: &str) -> Result<String, Diagnostic> {
+    if !looks_like_element_id(addr) {
+        return Ok(addr.to_string());
+    }
+    match index.lookup(addr) {
+        Some((_sheet, native)) => Ok(native.to_string()),
+        None => Err(element_not_found_diag(&ElementId::from_str(addr))),
+    }
+}
+
+/// A11 (OD3-B): look up an id-shaped address in the mirror index.
+/// `None` = not id-shaped OR unknown id (caller refuses with OOX-E-081).
+fn id_lookup<'a>(cell_ids: &'a CellIdIndex, addr: &str) -> Option<(&'a str, &'a str)> {
+    if looks_like_element_id(addr) {
+        cell_ids.lookup(addr)
+    } else {
+        None
+    }
+}
+
+/// A11 (OD3-B): resolve a sheet name (from a resolved id) to a worksheet
+/// part URI — exact match, then case-insensitive.  No single-sheet
+/// fallback: an id names the sheet its cell lives on.
+fn sheet_uri_for_name(sheet: &str, sheet_targets: &[(String, String)]) -> Option<String> {
+    sheet_targets
+        .iter()
+        .find(|(n, _)| n == sheet)
+        .or_else(|| {
+            sheet_targets
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(sheet))
+        })
+        .map(|(_, u)| u.clone())
 }
 
 // ===========================================================================
@@ -226,8 +411,71 @@ struct StructuralCtx {
     /// (SetCellComment reuses it across ops so one sheet never gets two
     /// comments parts).
     sheet_comments: BTreeMap<String, String>,
+    /// A2 (audit V1): the shared-strings doc when this batch touches a
+    /// `t="s"` cell — parsed once and appended across ops so the repointed
+    /// `<v>` indices stay unique within the batch; emitted by write() step
+    /// 4b into `new_parts`.
+    sst: Option<XmlDocument>,
     /// op-level info/warning diagnostics collected during the pass.
     info: Vec<Diagnostic>,
+}
+
+/// A3 (audit V1 follow-up): the per-cell decision `set_cell_value` makes for a
+/// target cell, derived from the cell's current type (`t`), whether it carries
+/// a formula (`<f>`), and whether the incoming value is valid for that type.
+/// `route_set_cell_value` acts on `ReplaceText`/`RefuseFormula` and defers the
+/// two structural outcomes; the structural pass owns the deferred kinds.  The
+/// invariant (D1 loadability): a decision never produces XML the writer knows
+/// is unloadable — a value is only ever `ReplaceText`d into a cell whose type
+/// accepts it, otherwise the cell is converted to a string type or refused.
+#[derive(Debug, Clone)]
+enum CellValueDecision {
+    /// The value is valid for the cell's current type — replace the `<v>` (or
+    /// `<is><t>`) text span in place (the span-mutation pass).
+    ReplaceText(ByteSpan),
+    /// `t="s"` — append an `<si>` to the shared-strings table and repoint the
+    /// `<v>` index (A2; the structural pass).
+    SharedString,
+    /// The value is NOT valid for the cell's current type (e.g. a string onto
+    /// a numeric/boolean/error cell), or the cell is a RICH inlineStr (`<is>`
+    /// carrying `<r>` runs — G1/X1: a first-run splice would leave the stale
+    /// formatting runs in place) — convert the cell to `t="inlineStr"`
+    /// with `<is><t>…</t></is>` (the structural pass, A3).  inlineStr is
+    /// chosen over SST-append because it needs no sharedStrings part, so the
+    /// conversion works on every workbook (openpyxl-authored files — the bulk
+    /// of the corpus — carry no SST at all).
+    ConvertToInlineStr,
+    /// The cell carries a formula (`<f>`) — refusing is the honest outcome:
+    /// replacing the cached `<v>` would silently contradict the formula (and a
+    /// string value would corrupt a numeric cache).
+    RefuseFormula,
+}
+
+/// A5 (audit V5): the per-cell decision `set_cell_rich` makes for a target
+/// cell, derived from whether it carries a formula (`<f>`) and whether it
+/// carries any content (`<v>`/`<is>`).  Unlike `set_cell_value` there is no
+/// in-place span splice: a rich write always rewrites the cell as a single
+/// `t="inlineStr"` `<is>` holding `<r>` runs, so every accepted outcome is
+/// deferred to the structural pass (`op_set_cell_rich_deferred`).  The
+/// invariant (D1 loadability): the cell ends up with EXACTLY ONE `<is>` — the
+/// pre-A5 route APPENDED a second `<is>` next to the old content
+/// (schema-invalid; openpyxl read the OLD value — audit V5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CellRichDecision {
+    /// The cell carries content — rewrite it as `t="inlineStr"` with one rich
+    /// `<is>`.  `inlineStr` cells keep their type; every other content type
+    /// (numeric / boolean / error / str / shared-string / unknown `t`)
+    /// converts.  A `t="s"` cell converts rather than appending a rich `<si>`
+    /// to the SST because (a) the conversion needs no sharedStrings part (it
+    /// works even when the SST is missing or broken — the A2 refusal class)
+    /// and (b) the reader only surfaces inline-string runs; SST runs are
+    /// flattened on read (audit R11), so an SST write would silently lose the
+    /// formatting on read-back.
+    WriteInlineRich,
+    /// The cell carries a formula (`<f>`) — refusing is the honest outcome,
+    /// mirroring `CellValueDecision::RefuseFormula`: rich content would
+    /// silently contradict the formula or corrupt its cached result.
+    RefuseFormula,
 }
 
 impl<'a> XlsxPatchWriter<'a> {
@@ -257,8 +505,13 @@ impl<'a> XlsxPatchWriter<'a> {
         // workbook.xml `<sheet name r:id>` + OPC relationships.
         let sheet_targets = self.build_sheet_targets();
 
+        // 1d. A11 (OD3-B): the inspect-id mirror index — built lazily, ONLY
+        // when the batch carries an id-shaped cell address (ref-only
+        // batches pay no workbook re-parse).  One index per batch.
+        let cell_ids = CellIdIndex::maybe_for_ops(&self.package, &self.ops);
+
         // 2. Route patch ops to span mutations (cell text / rich text / delete).
-        let mutations_by_part = match self.route_ops(&parts) {
+        let mutations_by_part = match self.route_ops(&parts, &cell_ids) {
             Ok(m) => m,
             Err(e) => {
                 diags.extend(e);
@@ -295,14 +548,34 @@ impl<'a> XlsxPatchWriter<'a> {
         // workbook and styles parts, plus package-level rels/parts/CT effects.
         let mut ctx = StructuralCtx::default();
         for op in &self.ops {
-            match self.apply_structural_op(op, &mut parts, &mut wb_parts, &sheet_targets, &mut ctx)
-            {
+            match self.apply_structural_op(
+                op,
+                &mut parts,
+                &mut wb_parts,
+                &sheet_targets,
+                &cell_ids,
+                &mut ctx,
+            ) {
                 Ok(Some(id)) => changed_element_ids.push(id),
                 Ok(None) => {}
                 Err(d) => diags.push(d),
             }
         }
         diags.extend(ctx.info.drain(..));
+
+        // 4b. A2 (audit V1): emit the batch-accumulated shared-strings doc
+        // when any op touched a `t="s"` cell (op_set_cell_value_shared
+        // appends across ops so the `<v>` indices stay unique).  Step 5c
+        // then replaces the part (it always exists here — a `t="s"` cell
+        // without an SST part was refused with OOX-E-083).
+        if let Some(sst) = ctx.sst.as_mut() {
+            sst.mark_dirty();
+            let data = sst.to_bytes();
+            ctx.new_parts.insert(
+                SST_PART_URI.to_string(),
+                (SST_CONTENT_TYPE.to_string(), data),
+            );
+        }
 
         if diags.iter().any(|d| d.severity == Severity::Error) {
             return Err(diags);
@@ -312,10 +585,12 @@ impl<'a> XlsxPatchWriter<'a> {
         // untouched parts pass through byte-identical (zero-patch guarantee).
         let mut mutations: BTreeMap<String, PartMutation> = BTreeMap::new();
         for (uri, doc) in parts.iter_mut() {
-            // The span-mutation path (SetCellValue / SetCellRich) replaces the
-            // doc with a freshly parsed clean tree whose source already holds
-            // the spliced bytes; emit those parts even though the dirty flag
-            // is off (R26.5-3 sweep found the dirty-only gate dropped them).
+            // The span-mutation path (SetCellValue) replaces the doc with a
+            // freshly parsed clean tree whose source already holds the spliced
+            // bytes; emit those parts even though the dirty flag is off
+            // (R26.5-3 sweep found the dirty-only gate dropped them).  A5:
+            // SetCellRich no longer routes through the span pass — its write
+            // is a structural-pass DOM edit that marks the doc dirty.
             if doc.is_dirty() || modified_parts.contains(uri) {
                 let data = doc.to_bytes();
                 mutations.insert(
@@ -657,9 +932,13 @@ impl<'a> XlsxPatchWriter<'a> {
     }
 
     /// Route patch ops to span mutations.
+    ///
+    /// `cell_ids` is the A11 (OD3-B) inspect-id mirror index — cell-scoped
+    /// routes resolve their address through it (native ref first, then id).
     fn route_ops(
         &self,
         parts: &BTreeMap<String, XmlDocument>,
+        cell_ids: &CellIdIndex,
     ) -> Result<BTreeMap<String, Vec<SpanMutation>>, Vec<Diagnostic>> {
         let mut diags = Vec::new();
         let mut mutations_by_part: BTreeMap<String, Vec<SpanMutation>> = BTreeMap::new();
@@ -667,13 +946,16 @@ impl<'a> XlsxPatchWriter<'a> {
         for op in &self.ops {
             match op {
                 PatchOp::SetCellValue { cell, value } => {
-                    match self.route_set_cell_value(cell, value, parts, &mut mutations_by_part) {
+                    match self
+                        .route_set_cell_value(cell, value, parts, &mut mutations_by_part, cell_ids)
+                    {
                         Ok(_) => {}
                         Err(e) => diags.extend(e),
                     }
                 }
-                PatchOp::SetCellRich { cell, runs } => {
-                    match self.route_set_cell_rich_text(cell, runs, parts, &mut mutations_by_part) {
+                PatchOp::SetCellRich { cell, .. } => {
+                    match self.route_set_cell_rich_text(cell, parts, &mut mutations_by_part, cell_ids)
+                    {
                         Ok(_) => {}
                         Err(e) => diags.extend(e),
                     }
@@ -729,6 +1011,13 @@ impl<'a> XlsxPatchWriter<'a> {
                 | PatchOp::PptxSetTableCellProps { .. }
                 | PatchOp::PptxAddRunText { .. }
                 | PatchOp::PptxSetPictureCrop { .. }
+                // Wave C5 (audit S5): pptx table/paragraph property parity —
+                // PPTX-only, silently not applicable here.
+                | PatchOp::PptxSetTableProps { .. }
+                | PatchOp::PptxSetParagraphProps { .. }
+                // Wave C7a (audit 03-python-pptx V11): pptx chart creation —
+                // PPTX-only, silently not applicable here.
+                | PatchOp::PptxAddChart { .. }
                 | PatchOp::SetStyle { .. }
                 | PatchOp::AssignStyle { .. }
                 | PatchOp::AddHyperlink { .. } => {
@@ -764,11 +1053,31 @@ impl<'a> XlsxPatchWriter<'a> {
                 | PatchOp::DeleteRows { .. }
                 | PatchOp::InsertCols { .. }
                 | PatchOp::DeleteCols { .. }
-                | PatchOp::SortRange { .. } => {}
+                | PatchOp::SortRange { .. }
+                // C2 (audit R34): core-props merge edit — package-level
+                // docProps/core.xml DOM surgery (apply_structural_op).
+                | PatchOp::SetCoreProps { .. } => {}
                 PatchOp::XmlPatch { .. } => {
                     // W8 escape hatch — already applied by the executor's
                     // package pre-pass before the writer runs; the writer
                     // must never re-apply it.
+                }
+                // Wave A4 (audit V3): comment-add is DOCX-scoped — honest
+                // refusal on xlsx (OOX-E-080), never a silent skip.  The rest
+                // of the Docx* family below keeps its pre-existing behaviour.
+                PatchOp::DocxAddComment { .. } => {
+                    let wire = serde_json::to_value(op)
+                        .ok()
+                        .and_then(|v| v.get("op").and_then(|o| o.as_str()).map(|s| s.to_string()))
+                        .unwrap_or_else(|| "patch_op".to_string());
+                    diags.push(Diagnostic::new(
+                        "OOX-E-080",
+                        Severity::Error,
+                        format!(
+                            "{} is not routable to the xlsx format — refusing a silent no-op",
+                            wire
+                        ),
+                    ));
                 }
                 PatchOp::DocxAddParagraph { .. }
                 | PatchOp::DocxAddTable { .. }
@@ -785,7 +1094,20 @@ impl<'a> XlsxPatchWriter<'a> {
                 | PatchOp::DocxResolveComment { .. }
                 | PatchOp::DocxSetListProps { .. }
                 | PatchOp::DocxSetStyleExt { .. }
-                | PatchOp::DocxSetCellProps { .. } => {}
+                | PatchOp::DocxSetCellProps { .. }
+                | PatchOp::DocxSetParaProps { .. }
+                // B5/B6 (workplan 2026-12-30): table-level props + nested
+                // tables — DOCX-scoped; the family's pre-existing silent-skip
+                // behaviour on xlsx (the docx executor routes them; this arm
+                // only keeps the match exhaustive).
+                | PatchOp::DocxSetTableProps { .. }
+                | PatchOp::DocxAddNestedTable { .. }
+                // C4 (audit C7/C12): docx section-append + style-delete are
+                // DOCX-scoped structural ops — they keep the family's
+                // pre-existing silent-skip behaviour on xlsx (the docx executor
+                // routes them; this arm only keeps the match exhaustive).
+                | PatchOp::DocxAddSection { .. }
+                | PatchOp::DocxDeleteStyle { .. } => {}
             }
         }
 
@@ -797,26 +1119,65 @@ impl<'a> XlsxPatchWriter<'a> {
     }
 
     /// Route SetCellValue op.
+    ///
+    /// A1 (INV-2): an unmatched cell id is refused (OOX-E-081) — never a
+    /// silent no-op.
+    ///
+    /// A2 (audit V1): a shared-string (`t="s"`) target is DEFERRED here —
+    /// the span-mutation pass can only emit worksheet parts, while the fix
+    /// needs `xl/sharedStrings.xml` mutated alongside the sheet (append a
+    /// new `<si>`, repoint the cell's `<v>`).  The structural pass
+    /// (`apply_structural_op` → `op_set_cell_value_shared`) owns `t="s"`
+    /// cells and refuses honestly (OOX-E-083) when the SST is missing or
+    /// malformed.  Replacing the `<v>` index-span with literal text while
+    /// keeping `t="s"` is what corrupted the workbook pre-A1 (V1).
+    ///
+    /// A11 (OD3-B): the address resolves BEFORE matching — a native ref
+    /// passes through (ref-first order), an inspect-emitted `id-…` resolves
+    /// through the mirror index to the native ref of the cell it points at,
+    /// and a genuinely unknown id refuses here with OOX-E-081.
     fn route_set_cell_value(
         &self,
         cell: &ElementId,
         value: &str,
         parts: &BTreeMap<String, XmlDocument>,
         mutations_by_part: &mut BTreeMap<String, Vec<SpanMutation>>,
+        cell_ids: &CellIdIndex,
     ) -> Result<(), Vec<Diagnostic>> {
+        let resolved = match resolve_cell_address(cell_ids, cell.as_str()) {
+            Ok(native) => ElementId::from_str(&native),
+            Err(d) => return Err(vec![d]),
+        };
         for (part_uri, doc) in parts {
-            if let Some(span) = self.find_cell_value_span(doc, cell) {
-                mutations_by_part
-                    .entry(part_uri.clone())
-                    .or_default()
-                    .push(SpanMutation {
-                        span,
-                        kind: MutationKind::ReplaceText(value.to_string()),
-                    });
-                return Ok(());
+            match classify_cell_value(&doc.root, &resolved, value) {
+                // The value is valid for the cell's type — splice it in place.
+                Some(CellValueDecision::ReplaceText(span)) => {
+                    mutations_by_part
+                        .entry(part_uri.clone())
+                        .or_default()
+                        .push(SpanMutation {
+                            span,
+                            kind: MutationKind::ReplaceText(value.to_string()),
+                        });
+                    return Ok(());
+                }
+                // A2/A3: structural outcomes (SST append / inlineStr
+                // conversion) — the structural pass owns them; see
+                // op_set_cell_value_deferred.
+                Some(CellValueDecision::SharedString)
+                | Some(CellValueDecision::ConvertToInlineStr) => return Ok(()),
+                // A3: a formula cell — honest refusal (INV-2), never a value
+                // that silently contradicts the formula or corrupts its cache.
+                Some(CellValueDecision::RefuseFormula) => {
+                    return Err(vec![formula_cell_refusal_diag(cell)])
+                }
+                // Not this part (or an empty cell) — keep looking.
+                None => continue,
             }
         }
-        Ok(())
+        // A1 (INV-2): unmatched element (or an empty `<c/>` — cell creation is
+        // out of scope) — honest refusal, never a silent no-op.
+        Err(vec![element_not_found_diag(cell)])
     }
 
     /// Route ReplaceText op.
@@ -839,7 +1200,8 @@ impl<'a> XlsxPatchWriter<'a> {
                 return Ok(());
             }
         }
-        Ok(())
+        // A1 (INV-2): unmatched element — honest refusal, never a silent no-op.
+        Err(vec![element_not_found_diag(elem)])
     }
 
     /// Route Insert op (row append).
@@ -863,7 +1225,8 @@ impl<'a> XlsxPatchWriter<'a> {
                 return Ok(());
             }
         }
-        Ok(())
+        // A1 (INV-2): unmatched anchor — honest refusal, never a silent no-op.
+        Err(vec![element_not_found_diag(anchor)])
     }
 
     /// Route Delete op.
@@ -885,7 +1248,8 @@ impl<'a> XlsxPatchWriter<'a> {
                 return Ok(());
             }
         }
-        Ok(())
+        // A1 (INV-2): unmatched element — honest refusal, never a silent no-op.
+        Err(vec![element_not_found_diag(elem)])
     }
 
     /// Route TrackInsert op.
@@ -909,7 +1273,8 @@ impl<'a> XlsxPatchWriter<'a> {
                 return Ok(());
             }
         }
-        Ok(())
+        // A1 (INV-2): unmatched anchor — honest refusal, never a silent no-op.
+        Err(vec![element_not_found_diag(anchor)])
     }
 
     /// Route TrackDelete op.
@@ -931,191 +1296,54 @@ impl<'a> XlsxPatchWriter<'a> {
                 return Ok(());
             }
         }
-        Ok(())
+        // A1 (INV-2): unmatched element — honest refusal, never a silent no-op.
+        Err(vec![element_not_found_diag(elem)])
     }
 
-    /// Route SetCellRich op — write rich runs into an `<is>` element.
+    /// Route SetCellRich op — A5 (audit V5): the cell's content is REPLACED
+    /// by a single rich `<is>` instead of appending a second `<is>` next to
+    /// the old `<v>`/`<is>` (the schema-invalid double-`<is>` the pre-A5
+    /// route produced; openpyxl read the OLD value).
+    ///
+    /// The write itself is DOM-level (set `t="inlineStr"`, drop the old
+    /// `<v>`/`<is>`, insert one `<is>` with `<r>` runs), so — exactly like
+    /// `set_cell_value`'s structural outcomes (A2/A3) — this pass only
+    /// CLASSIFIES the target and defers every accepted outcome to the
+    /// structural pass (`op_set_cell_rich_deferred`).  Refusals happen here
+    /// (INV-2): a formula cell (OOX-E-086) or an unmatched/empty cell
+    /// (OOX-E-081 — creating cell content where none exists is out of scope,
+    /// mirroring `route_set_cell_value`).
+    ///
+    /// A11 (OD3-B): the address resolves BEFORE matching (native ref first,
+    /// then the mirror index; unknown ids refuse with OOX-E-081) — exactly
+    /// like [`Self::route_set_cell_value`].
     fn route_set_cell_rich_text(
         &self,
         cell_id: &ElementId,
-        runs: &[gp_core::ir::CellRun],
         parts: &BTreeMap<String, XmlDocument>,
-        mutations_by_part: &mut BTreeMap<String, Vec<SpanMutation>>,
+        _mutations_by_part: &mut BTreeMap<String, Vec<SpanMutation>>,
+        cell_ids: &CellIdIndex,
     ) -> Result<(), Vec<Diagnostic>> {
-        let rich_xml = self.create_rich_text_is(runs);
-        for (part_uri, doc) in parts {
-            if let Some(cell_span) = self.find_cell_span_by_id(doc, cell_id) {
-                // Delete the existing cell content and insert rich text.
-                // We replace the entire cell by inserting the new rich structure.
-                mutations_by_part
-                    .entry(part_uri.clone())
-                    .or_default()
-                    .push(SpanMutation {
-                        span: cell_span,
-                        kind: MutationKind::InsertNode(rich_xml.clone()),
-                    });
-                return Ok(());
+        let resolved = match resolve_cell_address(cell_ids, cell_id.as_str()) {
+            Ok(native) => ElementId::from_str(&native),
+            Err(d) => return Err(vec![d]),
+        };
+        for (_part_uri, doc) in parts {
+            match classify_cell_rich(&doc.root, &resolved) {
+                // The structural pass owns the write (it re-classifies at
+                // apply time, mirroring op_set_cell_value_deferred).
+                Some(CellRichDecision::WriteInlineRich) => return Ok(()),
+                // A5: a formula cell — honest refusal (INV-2), mirroring
+                // set_cell_value's RefuseFormula (OOX-E-084).
+                Some(CellRichDecision::RefuseFormula) => {
+                    return Err(vec![rich_formula_cell_refusal_diag(cell_id)])
+                }
+                // Not this part (or an empty cell) — keep looking.
+                None => continue,
             }
         }
-        Ok(())
-    }
-
-    /// Find a cell's span by matching its cell reference attribute (e.g., r="A1").
-    fn find_cell_span_by_id(&self, doc: &XmlDocument, cell_id: &ElementId) -> Option<ByteSpan> {
-        self.find_cell_node(&doc.root, cell_id)
-    }
-
-    /// Recursively find a cell <c> node by matching its r attribute.
-    fn find_cell_node<'b>(&'b self, node: &'b XmlNode, target_id: &ElementId) -> Option<ByteSpan> {
-        if let XmlNode::Element {
-            attributes,
-            children,
-            span,
-            ..
-        } = node
-        {
-            // Match on 'r' attribute (cell reference like A1) or element id
-            if let Some(r_attr) = attributes.get(&TagName::local("r")) {
-                if r_attr == target_id.as_str() {
-                    return Some(span.clone());
-                }
-            }
-            // Also try matching element IDs stored in alt_text
-            if let Some(id_attr) = attributes.get(&TagName::local("id")) {
-                if id_attr == target_id.as_str() {
-                    return Some(span.clone());
-                }
-            }
-            for child in children {
-                if let Some(found) = self.find_cell_node(child, target_id) {
-                    return Some(found);
-                }
-            }
-        }
-        None
-    }
-
-    /// Build an `<is>` element containing rich run XML from CellRun values.
-    fn create_rich_text_is(&self, runs: &[gp_core::ir::CellRun]) -> XmlNode {
-        let mut children: Vec<XmlNode> = Vec::new();
-        for run in runs {
-            let mut run_children: Vec<XmlNode> = Vec::new();
-
-            // Build <rPr> if any formatting is set
-            let has_formatting = run.color.is_some()
-                || run.strikethrough == Some(true)
-                || run.bold == Some(true)
-                || run.size.is_some();
-
-            if has_formatting {
-                let mut rp_children: Vec<XmlNode> = Vec::new();
-
-                if run.bold == Some(true) {
-                    rp_children.push(XmlNode::Element {
-                        name: TagName::local("b"),
-                        attributes: BTreeMap::new(),
-                        namespaces: vec![],
-                        children: vec![],
-                        span: ByteSpan {
-                            offset: 0,
-                            length: 2,
-                        },
-                    });
-                }
-
-                if run.strikethrough == Some(true) {
-                    rp_children.push(XmlNode::Element {
-                        name: TagName::local("strike"),
-                        attributes: BTreeMap::new(),
-                        namespaces: vec![],
-                        children: vec![],
-                        span: ByteSpan {
-                            offset: 0,
-                            length: 6,
-                        },
-                    });
-                }
-
-                if let Some(size) = run.size {
-                    let mut sz_attrs = BTreeMap::new();
-                    sz_attrs.insert(TagName::local("val"), format!("{:.1}", size));
-                    rp_children.push(XmlNode::Element {
-                        name: TagName::local("sz"),
-                        attributes: sz_attrs,
-                        namespaces: vec![],
-                        children: vec![XmlNode::Text {
-                            text: format!("{:.1}", size),
-                            span: ByteSpan {
-                                offset: 0,
-                                length: 3,
-                            },
-                        }],
-                        span: ByteSpan {
-                            offset: 0,
-                            length: 6,
-                        },
-                    });
-                }
-
-                if let Some(ref color) = run.color {
-                    let mut color_attrs = BTreeMap::new();
-                    // Excel uses ARGB; prefix "00" for non-transparent RGB
-                    color_attrs.insert(TagName::local("rgb"), format!("00{}", color));
-                    rp_children.push(XmlNode::Element {
-                        name: TagName::local("color"),
-                        attributes: color_attrs,
-                        namespaces: vec![],
-                        children: vec![],
-                        span: ByteSpan {
-                            offset: 0,
-                            length: 6,
-                        },
-                    });
-                }
-
-                run_children.push(XmlNode::Element {
-                    name: TagName::local("rPr"),
-                    attributes: BTreeMap::new(),
-                    namespaces: vec![],
-                    children: rp_children,
-                    span: ByteSpan {
-                        offset: 0,
-                        length: 4,
-                    },
-                });
-            }
-
-            // Add <t> element with the run text
-            run_children.push(XmlNode::Text {
-                text: run.text.clone(),
-                span: ByteSpan {
-                    offset: 0,
-                    length: run.text.len(),
-                },
-            });
-
-            children.push(XmlNode::Element {
-                name: TagName::local("r"),
-                attributes: BTreeMap::new(),
-                namespaces: vec![],
-                children: run_children,
-                span: ByteSpan {
-                    offset: 0,
-                    length: 2,
-                },
-            });
-        }
-
-        XmlNode::Element {
-            name: TagName::local("is"),
-            attributes: BTreeMap::new(),
-            namespaces: vec![],
-            children,
-            span: ByteSpan {
-                offset: 0,
-                length: 2,
-            },
-        }
+        // A1 (INV-2): unmatched cell — honest refusal, never a silent no-op.
+        Err(vec![element_not_found_diag(cell_id)])
     }
 
     /// Detect stale cached values by scanning formula references.
@@ -1142,12 +1370,6 @@ impl<'a> XlsxPatchWriter<'a> {
             })
     }
 
-    /// Find the value span of a cell.
-    fn find_cell_value_span(&self, doc: &XmlDocument, cell_id: &ElementId) -> Option<ByteSpan> {
-        // Look for <v> elements near the cell reference.
-        self.find_cell_value_node(&doc.root, cell_id)
-    }
-
     /// Recursively find a node by matching its ID attribute.
     fn find_node_by_id<'b>(
         &'b self,
@@ -1172,52 +1394,6 @@ impl<'a> XlsxPatchWriter<'a> {
             }
             for child in children {
                 if let Some(found) = self.find_node_by_id(child, target_id) {
-                    return Some(found);
-                }
-            }
-        }
-        None
-    }
-
-    /// Find a cell value node by matching cell reference.
-    fn find_cell_value_node(&self, node: &XmlNode, cell_id: &ElementId) -> Option<ByteSpan> {
-        if let XmlNode::Element {
-            attributes,
-            children,
-            ..
-        } = node
-        {
-            if let Some(r_attr) = attributes.get(&TagName::local("r")) {
-                if r_attr == cell_id.as_str() {
-                    // Look for <v> child.
-                    for child in children {
-                        if let XmlNode::Element {
-                            name,
-                            children: inner,
-                            ..
-                        } = child
-                        {
-                            if name.local_name == "v" {
-                                for text_child in inner {
-                                    if let XmlNode::Text { span, .. } = text_child {
-                                        return Some(span.clone());
-                                    }
-                                }
-                            }
-                            // inlineStr cells carry their text in <is><t>
-                            // (or <is><r><t>); target the first <t> text node
-                            // (R26.5-3: corpus sheets are mostly inlineStr).
-                            if name.local_name == "is" {
-                                if let Some(span) = find_first_text_span_in(inner) {
-                                    return Some(span);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            for child in children {
-                if let Some(found) = self.find_cell_value_node(child, cell_id) {
                     return Some(found);
                 }
             }
@@ -1323,7 +1499,14 @@ impl<'a> XlsxPatchWriter<'a> {
     }
 
     /// Create a <col> element for column dimensions.
-    fn create_col_element(&self, min: usize, width: Option<f64>, hidden: Option<bool>) -> XmlNode {
+    fn create_col_element(
+        &self,
+        min: usize,
+        width: Option<f64>,
+        hidden: Option<bool>,
+        outline_level: Option<u8>,
+        collapsed: Option<bool>,
+    ) -> XmlNode {
         let mut attrs = BTreeMap::new();
         // min is 0-based; Excel uses 1-based
         attrs.insert(TagName::local("min"), (min + 1).to_string());
@@ -1335,6 +1518,16 @@ impl<'a> XlsxPatchWriter<'a> {
             attrs.insert(
                 TagName::local("hidden"),
                 if h { "1" } else { "0" }.to_string(),
+            );
+        }
+        // C6 (audit G15): ECMA-376 grouping attributes on <col>.
+        if let Some(ol) = outline_level {
+            attrs.insert(TagName::local("outlineLevel"), ol.to_string());
+        }
+        if let Some(c) = collapsed {
+            attrs.insert(
+                TagName::local("collapsed"),
+                if c { "1" } else { "0" }.to_string(),
             );
         }
         // Default style index
@@ -1358,6 +1551,8 @@ impl<'a> XlsxPatchWriter<'a> {
         index: usize,
         height: Option<f64>,
         hidden: Option<bool>,
+        outline_level: Option<u8>,
+        collapsed: Option<bool>,
     ) -> XmlNode {
         let mut attrs = BTreeMap::new();
         // index is 0-based; Excel uses 1-based
@@ -1369,6 +1564,16 @@ impl<'a> XlsxPatchWriter<'a> {
             attrs.insert(
                 TagName::local("hidden"),
                 if h { "1" } else { "0" }.to_string(),
+            );
+        }
+        // C6 (audit G15): ECMA-376 grouping attributes on <row>.
+        if let Some(ol) = outline_level {
+            attrs.insert(TagName::local("outlineLevel"), ol.to_string());
+        }
+        if let Some(c) = collapsed {
+            attrs.insert(
+                TagName::local("collapsed"),
+                if c { "1" } else { "0" }.to_string(),
             );
         }
 
@@ -2019,12 +2224,53 @@ impl<'a> XlsxPatchWriter<'a> {
 
     /// Apply one structural op as schema-ordered DOM edits on the worksheet,
     /// workbook and styles parts, plus package-level rels/parts/CT effects.
+    /// A11 (OD3-B): resolve a single-cell address for the ops that carry NO
+    /// sheet field (SetCellStyle / SetCellHyperlink / SetDataValidation /
+    /// WriteFormula) → (worksheet part URI, native cell ref).
+    ///
+    /// Resolution order: a NATIVE ref passes through to the existing
+    /// first-sheet convention UNCHANGED; an id-shaped address resolves
+    /// through the mirror index to (the cell's OWN sheet, native ref) — the
+    /// op targets the cell inspect actually pointed at, not necessarily the
+    /// first sheet.  A genuinely unknown id refuses with OOX-E-081 (A1
+    /// doctrine — never a silent no-op, never a wrong-cell write).
+    fn resolve_op_cell(
+        &self,
+        op_name: &str,
+        sheet_targets: &[(String, String)],
+        cell_ref: &str,
+        cell_ids: &CellIdIndex,
+    ) -> Result<(String, String), Diagnostic> {
+        if let Some((sheet, native)) = id_lookup(cell_ids, cell_ref) {
+            let uri = sheet_uri_for_name(sheet, sheet_targets).ok_or_else(|| {
+                Diagnostic::new(
+                    "OOX-E-027",
+                    Severity::Error,
+                    format!(
+                        "Cell id '{}' resolves to sheet '{}' which is absent from the workbook's sheet list",
+                        cell_ref, sheet
+                    ),
+                )
+            })?;
+            return Ok((uri, native.to_string()));
+        }
+        let uri = self.first_sheet_uri(sheet_targets).ok_or_else(|| {
+            Diagnostic::new(
+                "OOX-E-027",
+                Severity::Error,
+                format!("No worksheet found for {}", op_name),
+            )
+        })?;
+        Ok((uri, cell_ref.to_string()))
+    }
+
     fn apply_structural_op(
         &self,
         op: &PatchOp,
         parts: &mut BTreeMap<String, XmlDocument>,
         wb_parts: &mut BTreeMap<String, XmlDocument>,
         sheet_targets: &[(String, String)],
+        cell_ids: &CellIdIndex,
         ctx: &mut StructuralCtx,
     ) -> Result<Option<String>, Diagnostic> {
         let mut local_diags: Vec<Diagnostic> = Vec::new();
@@ -2050,6 +2296,9 @@ impl<'a> XlsxPatchWriter<'a> {
                 row_index,
                 height,
                 hidden,
+                outline_level,
+                collapsed,
+                index_basis,
             } => {
                 let uri = match self.resolve_sheet_target_or_collect(
                     sheet_name,
@@ -2060,11 +2309,24 @@ impl<'a> XlsxPatchWriter<'a> {
                     _ => return finish_structural(&mut local_diags, Ok(None)),
                 };
                 self.op_set_rowcol(
-                    parts, &uri, *col_index, *width, *row_index, *height, *hidden,
+                    parts,
+                    &uri,
+                    *col_index,
+                    *width,
+                    *row_index,
+                    *height,
+                    *hidden,
+                    *outline_level,
+                    *collapsed,
+                    index_basis.as_deref(),
                 )
                 .map(Some)
             }
-            PatchOp::SetAutoFilter { sheet_name, range } => {
+            PatchOp::SetAutoFilter {
+                sheet_name,
+                range,
+                filter_columns,
+            } => {
                 let uri = match self.resolve_sheet_target_or_collect(
                     sheet_name,
                     sheet_targets,
@@ -2074,14 +2336,70 @@ impl<'a> XlsxPatchWriter<'a> {
                     _ => return finish_structural(&mut local_diags, Ok(None)),
                 };
                 let range = range.clone().unwrap_or_else(|| "A1".to_string());
-                self.op_simple_child(
-                    parts,
-                    &uri,
-                    self.create_auto_filter(&range),
-                    true,
-                    WORKSHEET_CHILD_ORDER,
-                )
-                .map(|()| Some(ElementId::derive("xlsx_autofilter", &[&uri], &range).to_string()))
+                // C6 (audit G10): repoint an existing <autoFilter>'s @ref and
+                // PRESERVE its filterColumn/sortState children (the pre-C6
+                // route replaced the whole element and destroyed the criteria);
+                // insert a bare element only when none exists yet.
+                // C6-closure tranche: `filter_columns` REPLACES the element's
+                // <filterColumn> children with the new criteria (sortState/
+                // extLst still survive); malformed operands refuse OOX-E-099.
+                self.op_set_auto_filter(parts, &uri, &range, filter_columns.as_deref())
+                    .map(|()| {
+                        // Criteria-aware id: ops WITHOUT filter_columns keep
+                        // the historical range-only key (no id drift); the
+                        // values-kind specs keep the historical C6 key shape
+                        // (also no drift). G4 adds key shapes for the
+                        // customFilters/top10 kinds (new ids — nothing to
+                        // drift from).
+                        let key = match filter_columns {
+                            None => range.clone(),
+                            Some(cols) => {
+                                let summary: Vec<String> = cols
+                                    .iter()
+                                    .map(|c| {
+                                        let crit = match (&c.values, &c.custom_filters, &c.top10) {
+                                            (Some(vals), None, None) => vals.join("\u{1}"),
+                                            (None, Some(cfs), None) => {
+                                                let and = c
+                                                    .custom_filters_and
+                                                    .map(|a| a as u8)
+                                                    .unwrap_or(2);
+                                                let conds: Vec<String> = cfs
+                                                    .iter()
+                                                    .map(|f| {
+                                                        format!(
+                                                            "{}={}",
+                                                            f.operator
+                                                                .as_deref()
+                                                                .unwrap_or("equal"),
+                                                            f.val
+                                                        )
+                                                    })
+                                                    .collect();
+                                                format!("cf{and}:{}", conds.join("\u{1}"))
+                                            }
+                                            (None, None, Some(t)) => format!(
+                                                "t10:{}:{}:{}:{}",
+                                                t.top.map(|b| b as u8).unwrap_or(2),
+                                                t.percent.map(|b| b as u8).unwrap_or(2),
+                                                t.val,
+                                                t.filter_val
+                                                    .map(|v| v.to_string())
+                                                    .unwrap_or_else(|| "-".to_string())
+                                            ),
+                                            // Unreachable: op_set_auto_filter
+                                            // refuses no/multiple criterion
+                                            // kinds up front (OOX-E-099).
+                                            _ => "invalid".to_string(),
+                                        };
+                                        format!("{}:{}", c.col_id, crit)
+                                    })
+                                    .collect();
+                                format!("{}|fc:{}", range, summary.join(";"))
+                            }
+                        };
+                        Some(ElementId::derive("xlsx_autofilter", &[&uri], &key).to_string())
+                    })
             }
             PatchOp::SetConditionalFormat {
                 sheet_name,
@@ -2202,16 +2520,21 @@ impl<'a> XlsxPatchWriter<'a> {
                 target_url,
                 tooltip,
             } => {
-                let Some(uri) = self.first_sheet_uri(sheet_targets) else {
-                    local_diags.push(Diagnostic::new(
-                        "OOX-E-027",
-                        Severity::Error,
-                        "No worksheet found for SetCellHyperlink".to_string(),
-                    ));
-                    return finish_structural(&mut local_diags, Ok(None));
+                // A11 (OD3-B): resolve the address — a native ref keeps the
+                // first-sheet convention; an id-shaped address targets the
+                // cell inspect pointed at (including its sheet); an unknown
+                // id refuses with OOX-E-081.
+                let (uri, cell_ref) = match self.resolve_op_cell(
+                    "SetCellHyperlink",
+                    sheet_targets,
+                    cell_ref,
+                    cell_ids,
+                ) {
+                    Ok(v) => v,
+                    Err(d) => return Err(d),
                 };
                 let rid = next_rid(self.package, &uri, ctx);
-                let node = self.create_hyperlink(cell_ref, &rid, tooltip);
+                let node = self.create_hyperlink(&cell_ref, &rid, tooltip);
                 self.op_in_container(
                     parts,
                     &uri,
@@ -2231,7 +2554,8 @@ impl<'a> XlsxPatchWriter<'a> {
                         mode: Some("External".to_string()),
                     });
                 Ok(Some(
-                    ElementId::derive("xlsx_hyperlink", &[&uri, cell_ref], &target_url).to_string(),
+                    ElementId::derive("xlsx_hyperlink", &[&uri, cell_ref.as_str()], &target_url)
+                        .to_string(),
                 ))
             }
             PatchOp::SetDataValidation {
@@ -2249,16 +2573,20 @@ impl<'a> XlsxPatchWriter<'a> {
                 show_error_message,
                 error_style,
             } => {
-                let Some(uri) = self.first_sheet_uri_checked(sheet_targets) else {
-                    local_diags.push(Diagnostic::new(
-                        "OOX-E-027",
-                        Severity::Error,
-                        "No worksheet found for SetDataValidation".to_string(),
-                    ));
-                    return finish_structural(&mut local_diags, Ok(None));
+                // A11 (OD3-B): resolve the address (native ref → first sheet
+                // as before; id-shaped address → the cell inspect pointed at,
+                // including its sheet; unknown id → OOX-E-081).
+                let (uri, cell_ref) = match self.resolve_op_cell(
+                    "SetDataValidation",
+                    sheet_targets,
+                    cell_ref,
+                    cell_ids,
+                ) {
+                    Ok(v) => v,
+                    Err(d) => return Err(d),
                 };
                 let dv = self.create_data_validation(
-                    cell_ref,
+                    &cell_ref,
                     validation_type,
                     formula1,
                     formula2,
@@ -2283,7 +2611,7 @@ impl<'a> XlsxPatchWriter<'a> {
                 )
                 .map(|()| {
                     Some(
-                        ElementId::derive("xlsx_dv", &[&uri, cell_ref], &validation_type)
+                        ElementId::derive("xlsx_dv", &[&uri, cell_ref.as_str()], &validation_type)
                             .to_string(),
                     )
                 })
@@ -2304,19 +2632,19 @@ impl<'a> XlsxPatchWriter<'a> {
                 number_format,
                 border,
             } => {
-                let Some(uri) = self.first_sheet_uri_checked(sheet_targets) else {
-                    local_diags.push(Diagnostic::new(
-                        "OOX-E-027",
-                        Severity::Error,
-                        "No worksheet found for SetCellStyle".to_string(),
-                    ));
-                    return finish_structural(&mut local_diags, Ok(None));
-                };
+                // A11 (OD3-B): resolve the address (native ref → first sheet
+                // as before; id-shaped address → the cell inspect pointed at,
+                // including its sheet; unknown id → OOX-E-081).
+                let (uri, cell_ref) =
+                    match self.resolve_op_cell("SetCellStyle", sheet_targets, cell_ref, cell_ids) {
+                        Ok(v) => v,
+                        Err(d) => return Err(d),
+                    };
                 self.op_set_cell_style(
                     parts,
                     wb_parts,
                     &uri,
-                    cell_ref,
+                    &cell_ref,
                     font_color.as_deref(),
                     fill_color.as_deref(),
                     *bold,
@@ -2513,30 +2841,60 @@ impl<'a> XlsxPatchWriter<'a> {
                 text,
                 author,
             } => {
-                let uri = match self.resolve_sheet_target_or_collect(
-                    sheet_name,
-                    sheet_targets,
-                    &mut local_diags,
-                ) {
-                    Some(Some(u)) => u,
-                    _ => return finish_structural(&mut local_diags, Ok(None)),
+                // A11 (OD3-B): an id-shaped address identifies the cell's OWN
+                // sheet — the id wins over `sheet_name` (it is the stricter
+                // address: a stale/conflicting sheet_name must not attach the
+                // comment to the wrong cell); a native ref keeps the existing
+                // sheet_name resolution.  Unknown ids refuse with OOX-E-081.
+                let (uri, cell_ref) = if let Some((sheet, native)) = id_lookup(cell_ids, cell_ref) {
+                    let uri = sheet_uri_for_name(sheet, sheet_targets).ok_or_else(|| {
+                        Diagnostic::new(
+                            "OOX-E-027",
+                            Severity::Error,
+                            format!(
+                                "Cell id '{}' resolves to sheet '{}' which is absent from the workbook's sheet list",
+                                cell_ref, sheet
+                            ),
+                        )
+                    })?;
+                    (uri, native.to_string())
+                } else {
+                    let uri = match self.resolve_sheet_target_or_collect(
+                        sheet_name,
+                        sheet_targets,
+                        &mut local_diags,
+                    ) {
+                        Some(Some(u)) => u,
+                        _ => return finish_structural(&mut local_diags, Ok(None)),
+                    };
+                    (uri, cell_ref.clone())
                 };
-                self.op_set_cell_comment(&uri, cell_ref, text, author.as_deref(), ctx)
+                self.op_set_cell_comment(&uri, &cell_ref, text, author.as_deref(), ctx)
                     .map(Some)
             }
             PatchOp::WriteFormula { cell_ref, formula } => {
-                let Some(uri) = self.first_sheet_uri_checked(sheet_targets) else {
-                    return Err(Diagnostic::new(
-                        "OOX-E-027",
-                        Severity::Error,
-                        "No worksheet found for WriteFormula".to_string(),
-                    ));
-                };
-                self.op_write_formula(parts, &uri, cell_ref, formula)
+                // A11 (OD3-B): resolve the address (native ref → first sheet
+                // as before; id-shaped address → the cell inspect pointed at,
+                // including its sheet; unknown id → OOX-E-081).
+                let (uri, cell_ref) =
+                    match self.resolve_op_cell("WriteFormula", sheet_targets, cell_ref, cell_ids) {
+                        Ok(v) => v,
+                        Err(d) => return Err(d),
+                    };
+                self.op_write_formula(parts, &uri, &cell_ref, formula)
                     .map(Some)
             }
             // ---- W4 part 2: merge / row-col shift / sort structural ops -----
             PatchOp::MergeCells { sheet_name, range } => {
+                // A11 (OD3-B): an id-shaped single-cell range resolves to the
+                // native ref of the cell inspect pointed at (multi-cell
+                // ranges stay ref-only — documented scope); unknown ids
+                // refuse with OOX-E-081.  The sheet selection is unchanged
+                // (the op's `sheet_name` field).
+                let range = match resolve_cell_address(cell_ids, range) {
+                    Ok(r) => r,
+                    Err(d) => return Err(d),
+                };
                 let uri = match self.resolve_sheet_target_or_collect(
                     sheet_name,
                     sheet_targets,
@@ -2545,9 +2903,14 @@ impl<'a> XlsxPatchWriter<'a> {
                     Some(Some(u)) => u,
                     _ => return finish_structural(&mut local_diags, Ok(None)),
                 };
-                self.op_merge_cells(parts, &uri, range).map(Some)
+                self.op_merge_cells(parts, &uri, &range).map(Some)
             }
             PatchOp::UnmergeCells { sheet_name, range } => {
+                // A11 (OD3-B): as MergeCells above.
+                let range = match resolve_cell_address(cell_ids, range) {
+                    Ok(r) => r,
+                    Err(d) => return Err(d),
+                };
                 let uri = match self.resolve_sheet_target_or_collect(
                     sheet_name,
                     sheet_targets,
@@ -2556,7 +2919,7 @@ impl<'a> XlsxPatchWriter<'a> {
                     Some(Some(u)) => u,
                     _ => return finish_structural(&mut local_diags, Ok(None)),
                 };
-                self.op_unmerge_cells(parts, &uri, range).map(Some)
+                self.op_unmerge_cells(parts, &uri, &range).map(Some)
             }
             PatchOp::InsertRows {
                 sheet_name,
@@ -2668,6 +3031,15 @@ impl<'a> XlsxPatchWriter<'a> {
                 sort_col,
                 descending,
             } => {
+                // A11 (OD3-B): an id-shaped single-cell range resolves to the
+                // native ref of the cell inspect pointed at (multi-cell
+                // ranges stay ref-only — documented scope); unknown ids
+                // refuse with OOX-E-081.  The sheet selection is unchanged
+                // (the op's `sheet_name` field).
+                let range = match resolve_cell_address(cell_ids, range) {
+                    Ok(r) => r,
+                    Err(d) => return Err(d),
+                };
                 let uri = match self.resolve_sheet_target_or_collect(
                     sheet_name,
                     sheet_targets,
@@ -2676,8 +3048,49 @@ impl<'a> XlsxPatchWriter<'a> {
                     Some(Some(u)) => u,
                     _ => return finish_structural(&mut local_diags, Ok(None)),
                 };
-                self.op_sort_range(parts, &uri, range, *sort_col, *descending)
+                self.op_sort_range(parts, &uri, &range, *sort_col, *descending)
                     .map(Some)
+            }
+            // A2/A3 (audit V1): SetCellValue outcomes the span-mutation pass
+            // defers — shared-string (`t="s"`) SST append + repoint (A2) and
+            // the numeric/boolean/error → inlineStr type conversion (A3).
+            // `route_set_cell_value` defers exactly these two kinds; this arm
+            // no-ops for cells the span pass owns (ReplaceText) or refuses.
+            // A11 (OD3-B): the address re-resolves here (native ref → id) so
+            // the deferred structural write targets the same native cell the
+            // routing pass matched; an unknown id already refused the batch
+            // in route_ops, so this cannot fire for one.
+            PatchOp::SetCellValue { cell, value } => {
+                let native = resolve_cell_address(cell_ids, cell.as_str())?;
+                self.op_set_cell_value_deferred(parts, ctx, &ElementId::from_str(&native), value)
+            }
+            // A5 (audit V5): SetCellRich — the routing pass classifies and
+            // defers (a rich write is DOM-level, never a span splice); this
+            // arm owns the write: the cell's content is REPLACED by a single
+            // rich `<is>`.  Mirrors the SetCellValue deferral above (A11:
+            // same address re-resolution).
+            PatchOp::SetCellRich { cell, runs } => {
+                let native = resolve_cell_address(cell_ids, cell.as_str())?;
+                self.op_set_cell_rich_deferred(parts, &ElementId::from_str(&native), runs)
+            }
+            // Wave C2 (audit R34): core document properties — merge edit of
+            // docProps/core.xml (the part must already exist; a missing/
+            // unparseable part refuses OOX-E-090 — this route never
+            // fabricates one, the W8 XmlPatch doctrine).  The part rides in
+            // `wb_parts` (batch-evolving), so step 5 of write() emits it as a
+            // dirty-part Replace; the original content type is preserved by
+            // the SurgicalWriter.
+            PatchOp::SetCoreProps { .. } => {
+                let patch = super::core_props::CorePropsPatch::from_op(op)?;
+                if !wb_parts.contains_key(super::core_props::CORE_PART) {
+                    let doc = super::core_props::load_core_doc(&self.package)?;
+                    wb_parts.insert(super::core_props::CORE_PART.to_string(), doc);
+                }
+                let doc = wb_parts
+                    .get_mut(super::core_props::CORE_PART)
+                    .expect("core part inserted above");
+                super::core_props::apply_to_dom(doc, &patch)?;
+                Ok(None)
             }
             _ => Ok(None),
         };
@@ -2925,7 +3338,20 @@ impl<'a> XlsxPatchWriter<'a> {
     }
 
     /// SetRowColDim: <col> inside <cols> (schema position before sheetData),
-    /// and ht/customHeight/hidden attributes on the target <row>.
+    /// and ht/customHeight/hidden/outlineLevel attributes on the target
+    /// <row>.
+    ///
+    /// C6 (audit G15): operand validation UP FRONT (OOX-E-097, INV-2 — never
+    /// a silent no-op or a grid-exceeding element): no target index, an index
+    /// outside the sheet grid (col > 16384 / row > 1048576 in the selected
+    /// basis), outline_level > 7, or an unknown index_basis.  `index_basis`
+    /// selects the index convention — `None`/`"zero"` keeps the established
+    /// 0-based wire behaviour, `"one"` addresses indices 1-based (the
+    /// InsertRows convention) and converts internally.  The <col> path MERGES:
+    /// an existing <col> with the same `min` is patched in place (unsupplied
+    /// attrs — style/width/span — survive), a new one is created only when
+    /// absent (the pre-C6 route rebuilt the element and dropped them).
+    #[allow(clippy::too_many_arguments)]
     fn op_set_rowcol(
         &self,
         parts: &mut BTreeMap<String, XmlDocument>,
@@ -2935,15 +3361,90 @@ impl<'a> XlsxPatchWriter<'a> {
         row_index: Option<usize>,
         height: Option<f64>,
         hidden: Option<bool>,
+        outline_level: Option<u8>,
+        collapsed: Option<bool>,
+        index_basis: Option<&str>,
     ) -> Result<String, Diagnostic> {
+        // ---- C6 operand validation (before ANY mutation) ----
+        let one_based = match index_basis {
+            None | Some("zero") => false,
+            Some("one") => true,
+            Some(other) => {
+                return Err(Diagnostic::new(
+                    "OOX-E-097",
+                    Severity::Error,
+                    format!(
+                        "set_row_col_dim: unknown index_basis '{}' — expected \"zero\" (0-based, the default) or \"one\" (1-based)",
+                        other
+                    ),
+                ))
+            }
+        };
+        if col_index.is_none() && row_index.is_none() {
+            return Err(Diagnostic::new(
+                "OOX-E-097",
+                Severity::Error,
+                "set_row_col_dim: no target supplied — col_index and/or row_index is required (a no-field op mutates nothing)".to_string(),
+            ));
+        }
+        if let Some(ol) = outline_level {
+            if ol > 7 {
+                return Err(Diagnostic::new(
+                    "OOX-E-097",
+                    Severity::Error,
+                    format!(
+                        "set_row_col_dim: outline_level {} outside the ECMA-376 range 0..=7 — refusing instead of writing a schema-invalid attribute",
+                        ol
+                    ),
+                ));
+            }
+        }
+        // Convert to the internal 0-based indices, validating the grid bound
+        // in whichever basis the caller selected.  A 1-based index must be
+        // >= 1; a 0-based index must satisfy index+1 <= grid max.
+        let col0 = match col_index {
+            Some(v) => {
+                let grid = to_grid_number(v, one_based)?;
+                if grid > 16384 {
+                    return Err(Diagnostic::new(
+                        "OOX-E-097",
+                        Severity::Error,
+                        format!(
+                            "set_row_col_dim: col_index {} ({}-based) exceeds the sheet grid — the last Excel column is 16384 (XFD)",
+                            v,
+                            if one_based { "1" } else { "0" }
+                        ),
+                    ));
+                }
+                Some((grid - 1) as usize)
+            }
+            None => None,
+        };
+        let row0 = match row_index {
+            Some(v) => {
+                let grid = to_grid_number(v, one_based)?;
+                if grid > 1048576 {
+                    return Err(Diagnostic::new(
+                        "OOX-E-097",
+                        Severity::Error,
+                        format!(
+                            "set_row_col_dim: row_index {} ({}-based) exceeds the sheet grid — the last Excel row is 1048576",
+                            v,
+                            if one_based { "1" } else { "0" }
+                        ),
+                    ));
+                }
+                Some((grid - 1) as usize)
+            }
+            None => None,
+        };
         let doc = parts
             .get_mut(uri)
             .ok_or_else(|| unsupported_sheet(uri, "worksheet part not found"))?;
         let prefix = root_prefix(&doc.root);
         let mut ids = Vec::new();
         if let XmlNode::Element { children, .. } = &mut doc.root {
-            if let Some(ci) = col_index {
-                let col = reprefix(self.create_col_element(ci, width, hidden), &prefix);
+            if let Some(ci) = col0 {
                 // Ensure <cols> container exists at the schema position.
                 let cols_idx = match children.iter().position(|c| node_local(c) == "cols") {
                     Some(i) => i,
@@ -2980,48 +3481,533 @@ impl<'a> XlsxPatchWriter<'a> {
                         node_attr_qname(c, "min").map(|v| v.as_str()) == Some(min_v.as_str())
                     });
                     match dup {
-                        Some(i) => col_children[i] = col,
-                        None => col_children.push(col),
+                        // C6 merge semantics: patch the EXISTING <col> in
+                        // place — unsupplied attrs (style/width/span/bestFit)
+                        // survive; only the supplied ones are written.
+                        Some(i) => {
+                            if let XmlNode::Element { attributes, .. } = &mut col_children[i] {
+                                if let Some(w) = width {
+                                    set_attr(attributes, "width", format!("{:.2}", w));
+                                }
+                                if let Some(h) = hidden {
+                                    set_attr(
+                                        attributes,
+                                        "hidden",
+                                        if h { "1" } else { "0" }.to_string(),
+                                    );
+                                }
+                                if let Some(ol) = outline_level {
+                                    set_attr(attributes, "outlineLevel", ol.to_string());
+                                }
+                                if let Some(c) = collapsed {
+                                    set_attr(
+                                        attributes,
+                                        "collapsed",
+                                        if c { "1" } else { "0" }.to_string(),
+                                    );
+                                }
+                            }
+                        }
+                        None => {
+                            let col = reprefix(
+                                self.create_col_element(
+                                    ci,
+                                    width,
+                                    hidden,
+                                    outline_level,
+                                    collapsed,
+                                ),
+                                &prefix,
+                            );
+                            col_children.push(col);
+                        }
                     }
                     set_attr(cols_attrs, "count", col_children.len().to_string());
                 }
                 ids.push(format!("col{}", ci));
             }
-            if let Some(ri) = row_index {
+            if let Some(ri) = row0 {
                 let r_attr = (ri + 1).to_string();
                 let sd = children.iter_mut().find(|c| node_local(c) == "sheetData");
-                if let Some(XmlNode::Element { children: rows, .. }) = sd {
-                    let row = rows.iter_mut().find(|c| {
-                        node_local(c) == "row"
-                            && node_attr_qname(c, "r").map(|v| v.as_str()) == Some(r_attr.as_str())
-                    });
-                    if let Some(XmlNode::Element { attributes, .. }) = row {
-                        if let Some(h) = height {
-                            set_attr(attributes, "ht", format!("{:.2}", h));
-                            set_attr(attributes, "customHeight", "1".to_string());
-                        }
-                        if let Some(hd) = hidden {
-                            set_attr(attributes, "hidden", if hd { "1" } else { "0" }.to_string());
-                        }
-                        ids.push(format!("row{}", ri));
-                    } else {
-                        // Row element absent: create it at the right ordinal.
-                        rows.push(reprefix(
-                            self.create_row_element(ri, height, hidden),
-                            &prefix,
-                        ));
-                        rows.sort_by_key(|c| {
-                            node_attr_qname(c, "r")
-                                .and_then(|v| v.parse::<usize>().ok())
-                                .unwrap_or(usize::MAX)
+                match sd {
+                    Some(XmlNode::Element { children: rows, .. }) => {
+                        let row = rows.iter_mut().find(|c| {
+                            node_local(c) == "row"
+                                && node_attr_qname(c, "r").map(|v| v.as_str())
+                                    == Some(r_attr.as_str())
                         });
-                        ids.push(format!("row{}", ri));
+                        if let Some(XmlNode::Element { attributes, .. }) = row {
+                            if let Some(h) = height {
+                                set_attr(attributes, "ht", format!("{:.2}", h));
+                                set_attr(attributes, "customHeight", "1".to_string());
+                            }
+                            if let Some(hd) = hidden {
+                                set_attr(
+                                    attributes,
+                                    "hidden",
+                                    if hd { "1" } else { "0" }.to_string(),
+                                );
+                            }
+                            // C6: grouping attrs on the existing <row>.
+                            if let Some(ol) = outline_level {
+                                set_attr(attributes, "outlineLevel", ol.to_string());
+                            }
+                            if let Some(c) = collapsed {
+                                set_attr(
+                                    attributes,
+                                    "collapsed",
+                                    if c { "1" } else { "0" }.to_string(),
+                                );
+                            }
+                            ids.push(format!("row{}", ri));
+                        } else {
+                            // Row element absent: create it at the right ordinal.
+                            rows.push(reprefix(
+                                self.create_row_element(
+                                    ri,
+                                    height,
+                                    hidden,
+                                    outline_level,
+                                    collapsed,
+                                ),
+                                &prefix,
+                            ));
+                            rows.sort_by_key(|c| {
+                                node_attr_qname(c, "r")
+                                    .and_then(|v| v.parse::<usize>().ok())
+                                    .unwrap_or(usize::MAX)
+                            });
+                            ids.push(format!("row{}", ri));
+                        }
+                    }
+                    // C6 (INV-2): a row target with no sheetData to attach to
+                    // is a structural refusal, never a silent no-op.
+                    _ => {
+                        return Err(unsupported_sheet(
+                            uri,
+                            "worksheet has no sheetData — cannot set row dimensions",
+                        ))
                     }
                 }
             }
         }
         doc.mark_dirty();
         Ok(ElementId::derive("xlsx_rowcol", &[uri], &ids.join(",")).to_string())
+    }
+
+    /// ECMA-376 ST_FilterOperator — the six legal `@operator` values of a
+    /// `<customFilter>` (G4 validation; openpyxl's `CustomFilter.operator`
+    /// Set carries the same six).
+    const CUSTOM_FILTER_OPERATORS: &'static [&'static str] = &[
+        "equal",
+        "lessThan",
+        "lessThanOrEqual",
+        "notEqual",
+        "greaterThanOrEqual",
+        "greaterThan",
+    ];
+
+    /// SetAutoFilter (C6, audit G10): repoint an existing <autoFilter>
+    /// element's `@ref` and PRESERVE its children (filterColumn criteria,
+    /// sortState, extLst); insert a bare <autoFilter ref="..."/> at the
+    /// CT_Worksheet schema position only when none exists yet.  The pre-C6
+    /// route replaced the whole element (`op_simple_child` replace=true),
+    /// which destroyed the criteria on every range re-set (probe 29).
+    ///
+    /// C6-closure tranche (audit §10.5 C6 — criteria WRITE): `filter_columns`
+    /// expresses NEW <filterColumn> criteria.  When supplied, the element's
+    /// existing <filterColumn> children are REPLACED by the list (set
+    /// semantics — an explicit empty list clears the criteria); the
+    /// <sortState>/<extLst> children still survive and the new
+    /// <filterColumn> elements sit at the front per the CT_AutoFilter
+    /// sequence.  `None` keeps the C6 preservation-only behaviour.
+    /// Operand validation runs UP FRONT (OOX-E-099, INV-2 — never a partial
+    /// mutation): a duplicate col_id within one op, an empty values list, or
+    /// a col_id outside the range's column span (when the range is parseable
+    /// as an A1 ref — the op never validated range syntax, so an
+    /// unparseable range skips the span check rather than adding a new
+    /// refusal class).
+    ///
+    /// G4 (Wave G, X3): each spec may instead carry a `custom_filters`
+    /// (+ `custom_filters_and`) or `top10` operand — the openpyxl
+    /// FilterColumn(customFilters=/top10=) model, written as the
+    /// <customFilters>/<top10> children of <filterColumn> (exactly one
+    /// criterion kind per spec — CT_FilterColumn is a choice; the new
+    /// malformed shapes refuse OOX-E-099 alongside the C6 ones).
+    fn op_set_auto_filter(
+        &self,
+        parts: &mut BTreeMap<String, XmlDocument>,
+        uri: &str,
+        ref_range: &str,
+        filter_columns: Option<&[gp_core::patch::AutoFilterColumnSpec]>,
+    ) -> Result<(), Diagnostic> {
+        // ---- C6-closure operand validation (before ANY mutation) ----
+        if let Some(cols) = filter_columns {
+            // The range's column span as 0-based absolute indices; a single
+            // cell ref is the degenerate (c, c) span.  None when the range
+            // is unparseable — the span check is then skipped.
+            let span: Option<(usize, usize)> =
+                range_cols(ref_range).or_else(|| parse_a1_ref(ref_range).map(|(c, _)| (c, c)));
+            let mut seen: BTreeSet<usize> = BTreeSet::new();
+            for spec in cols {
+                if !seen.insert(spec.col_id) {
+                    return Err(Diagnostic::new(
+                        "OOX-E-099",
+                        Severity::Error,
+                        format!(
+                            "set_auto_filter: duplicate col_id {} within one op — Excel keeps one criteria set per column, a duplicate is ambiguous",
+                            spec.col_id
+                        ),
+                    ));
+                }
+                // ---- G4 (Wave G, X3): customFilters/top10 operand ----
+                // validation.  Same code, same INV-2 discipline: every
+                // malformed shape refuses BEFORE any mutation.
+                if let Some(vals) = &spec.values {
+                    if vals.is_empty() {
+                        return Err(Diagnostic::new(
+                            "OOX-E-099",
+                            Severity::Error,
+                            format!(
+                                "set_auto_filter: filterColumn col_id {} carries an empty values list — a criterion with no values filters nothing (malformed operand)",
+                                spec.col_id
+                            ),
+                        ));
+                    }
+                }
+                if let Some(cfs) = &spec.custom_filters {
+                    if cfs.is_empty() {
+                        return Err(Diagnostic::new(
+                            "OOX-E-099",
+                            Severity::Error,
+                            format!(
+                                "set_auto_filter: filterColumn col_id {} carries an empty custom_filters list — a criterion with no conditions filters nothing (malformed operand)",
+                                spec.col_id
+                            ),
+                        ));
+                    }
+                    if cfs.len() > 2 {
+                        return Err(Diagnostic::new(
+                            "OOX-E-099",
+                            Severity::Error,
+                            format!(
+                                "set_auto_filter: filterColumn col_id {} carries {} custom filters — ECMA-376 CT_CustomFilters allows at most 2 (the Excel custom-filter dialog has exactly two condition rows)",
+                                spec.col_id,
+                                cfs.len()
+                            ),
+                        ));
+                    }
+                    for (i, cond) in cfs.iter().enumerate() {
+                        if cond.val.is_empty() {
+                            return Err(Diagnostic::new(
+                                "OOX-E-099",
+                                Severity::Error,
+                                format!(
+                                    "set_auto_filter: custom filter #{} on col_id {} carries an empty val — a condition on no value is a malformed operand",
+                                    i + 1,
+                                    spec.col_id
+                                ),
+                            ));
+                        }
+                        if let Some(op) = &cond.operator {
+                            if !Self::CUSTOM_FILTER_OPERATORS.contains(&op.as_str()) {
+                                return Err(Diagnostic::new(
+                                    "OOX-E-099",
+                                    Severity::Error,
+                                    format!(
+                                        "set_auto_filter: custom filter #{} on col_id {} carries an unknown operator '{}' — ECMA-376 ST_FilterOperator allows equal / lessThan / lessThanOrEqual / notEqual / greaterThanOrEqual / greaterThan",
+                                        i + 1,
+                                        spec.col_id,
+                                        op
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+                if spec.custom_filters_and.is_some() && spec.custom_filters.is_none() {
+                    return Err(Diagnostic::new(
+                        "OOX-E-099",
+                        Severity::Error,
+                        format!(
+                            "set_auto_filter: filterColumn col_id {} carries custom_filters_and without custom_filters — the @and flag has nothing to join (malformed operand)",
+                            spec.col_id
+                        ),
+                    ));
+                }
+                if let Some(t) = &spec.top10 {
+                    if !(t.val > 0.0) {
+                        return Err(Diagnostic::new(
+                            "OOX-E-099",
+                            Severity::Error,
+                            format!(
+                                "set_auto_filter: top10 on col_id {} carries val {} — a top/bottom value of zero (or less) keeps nothing and a non-positive value is not a valid rank (malformed operand)",
+                                spec.col_id, t.val
+                            ),
+                        ));
+                    }
+                }
+                // Exactly ONE criterion kind per spec (ECMA-376
+                // CT_FilterColumn is a choice: filters / top10 /
+                // customFilters / …).
+                let kinds = usize::from(spec.values.is_some())
+                    + usize::from(spec.custom_filters.is_some())
+                    + usize::from(spec.top10.is_some());
+                if kinds == 0 {
+                    return Err(Diagnostic::new(
+                        "OOX-E-099",
+                        Severity::Error,
+                        format!(
+                            "set_auto_filter: filterColumn col_id {} carries no criterion operand (values / custom_filters / top10) — a filterColumn with no criterion filters nothing (malformed operand)",
+                            spec.col_id
+                        ),
+                    ));
+                }
+                if kinds > 1 {
+                    return Err(Diagnostic::new(
+                        "OOX-E-099",
+                        Severity::Error,
+                        format!(
+                            "set_auto_filter: filterColumn col_id {} carries {} criterion operands (values / custom_filters / top10) — ECMA-376 CT_FilterColumn is a choice: one criterion kind per column",
+                            spec.col_id, kinds
+                        ),
+                    ));
+                }
+                if let Some((lo, hi)) = span {
+                    // col_id is the 0-based offset WITHIN the range.
+                    if spec.col_id > hi - lo {
+                        return Err(Diagnostic::new(
+                            "OOX-E-099",
+                            Severity::Error,
+                            format!(
+                                "set_auto_filter: col_id {} is outside the column span of filter range '{}' (valid offsets 0..={})",
+                                spec.col_id,
+                                ref_range,
+                                hi - lo
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        // Pass 1: an existing <autoFilter> gets its @ref repointed; its
+        // children (filterColumn criteria, sortState, extLst) survive —
+        // unless new criteria are supplied, which replace the
+        // <filterColumn> children (sortState/extLst still survive).
+        let repointed = {
+            let doc = parts
+                .get_mut(uri)
+                .ok_or_else(|| unsupported_sheet(uri, "worksheet part not found"))?;
+            if !matches!(doc.root, XmlNode::Element { .. }) {
+                return Err(unsupported_sheet(uri, "worksheet root is not an element"));
+            }
+            let mut found = false;
+            if let XmlNode::Element { children, .. } = &mut doc.root {
+                if let Some(i) = children.iter().position(|c| node_local(c) == "autoFilter") {
+                    let prefix = root_prefix(&children[i]);
+                    if let XmlNode::Element {
+                        attributes,
+                        children: af_children,
+                        ..
+                    } = &mut children[i]
+                    {
+                        set_attr(attributes, "ref", ref_range.to_string());
+                        if let Some(cols) = filter_columns {
+                            af_children.retain(|c| node_local(c) != "filterColumn");
+                            for (n, spec) in cols.iter().enumerate() {
+                                af_children.insert(n, self.create_filter_column(spec, &prefix));
+                            }
+                        }
+                        found = true;
+                    }
+                }
+            }
+            if found {
+                doc.mark_dirty();
+            }
+            found
+        };
+        // Pass 2: no existing element — insert one at the schema position
+        // carrying the new criteria (when supplied) as <filterColumn>
+        // children (op_simple_child marks the doc dirty itself).
+        if !repointed {
+            let prefix = {
+                let doc = parts
+                    .get(uri)
+                    .ok_or_else(|| unsupported_sheet(uri, "worksheet part not found"))?;
+                root_prefix(&doc.root)
+            };
+            let mut node = self.create_auto_filter(ref_range);
+            if let (cols, XmlNode::Element { children, .. }) =
+                (filter_columns.unwrap_or(&[]), &mut node)
+            {
+                for spec in cols {
+                    children.push(self.create_filter_column(spec, &prefix));
+                }
+            }
+            let node = reprefix(node, &prefix);
+            self.op_simple_child(parts, uri, node, false, WORKSHEET_CHILD_ORDER)?;
+        }
+        Ok(())
+    }
+
+    /// Build a <filterColumn colId="N"> element carrying the spec's criterion
+    /// operand — EXACTLY ONE (validated up front by [`Self::op_set_auto_filter`],
+    /// OOX-E-099):
+    /// - `values` → the multi-select `<filters><filter val="…"/>…</filters>`
+    ///   wrapper (the ECMA-376 CT_FilterColumn layout openpyxl's
+    ///   `add_filter_column` emits);
+    /// - `custom_filters` (+ `custom_filters_and`) →
+    ///   `<customFilters and="1"><customFilter operator="…" val="…"/>…</customFilters>`
+    ///   (the openpyxl `FilterColumn(customFilters=CustomFilters(…))` layout,
+    ///   openpyxl-verified: the `and` flag serialises as `and="1"/"0"` and is
+    ///   OMITTED when unset; the `operator` attribute is ALWAYS written,
+    ///   defaulting to `"equal"` — openpyxl materialises its own default the
+    ///   same way, so the read-back is definite);
+    /// - `top10` → `<top10 top="…" percent="…" val="…" filterVal="…"/>` (the
+    ///   openpyxl `FilterColumn(top10=Top10(…))` layout, openpyxl-verified:
+    ///   the rank attribute is ECMA `@val`, NOT `rank`; `top`/`percent`/
+    ///   `filterVal` are emit-what-is-set — omitted attributes fall back to
+    ///   the ECMA defaults top=true / percent=false, matching openpyxl's
+    ///   serialisation of unset `Top10` fields).
+    /// Attribute values are XML-escaped (the DOM stores verbatim).
+    fn create_filter_column(
+        &self,
+        spec: &gp_core::patch::AutoFilterColumnSpec,
+        prefix: &Option<String>,
+    ) -> XmlNode {
+        let mut fc_attrs = BTreeMap::new();
+        fc_attrs.insert(TagName::local("colId"), spec.col_id.to_string());
+        // The criterion child — the defensive empty case is unreachable
+        // (op_set_auto_filter refuses a spec with no criterion kind up
+        // front); a bare <filterColumn/> would be schema-valid but is
+        // never produced.
+        let criterion: Vec<XmlNode> = if let Some(vals) = &spec.values {
+            let filters_children: Vec<XmlNode> = vals
+                .iter()
+                .map(|v| {
+                    let mut f_attrs = BTreeMap::new();
+                    f_attrs.insert(TagName::local("val"), escape_xml_attr(v));
+                    XmlNode::Element {
+                        name: mk_tag("filter", prefix),
+                        attributes: f_attrs,
+                        namespaces: vec![],
+                        children: vec![],
+                        span: ByteSpan {
+                            offset: 0,
+                            length: 0,
+                        },
+                    }
+                })
+                .collect();
+            vec![XmlNode::Element {
+                name: mk_tag("filters", prefix),
+                attributes: BTreeMap::new(),
+                namespaces: vec![],
+                children: filters_children,
+                span: ByteSpan {
+                    offset: 0,
+                    length: 0,
+                },
+            }]
+        } else if let Some(cfs) = &spec.custom_filters {
+            let mut cf_attrs = BTreeMap::new();
+            if let Some(and) = spec.custom_filters_and {
+                cf_attrs.insert(
+                    TagName::local("and"),
+                    if and {
+                        "1".to_string()
+                    } else {
+                        "0".to_string()
+                    },
+                );
+            }
+            let conditions: Vec<XmlNode> = cfs
+                .iter()
+                .map(|cond| {
+                    let mut f_attrs = BTreeMap::new();
+                    // operator: always written (openpyxl parity — the
+                    // ECMA/openpyxl default is "equal").
+                    f_attrs.insert(
+                        TagName::local("operator"),
+                        escape_xml_attr(cond.operator.as_deref().unwrap_or("equal")),
+                    );
+                    f_attrs.insert(TagName::local("val"), escape_xml_attr(&cond.val));
+                    XmlNode::Element {
+                        name: mk_tag("customFilter", prefix),
+                        attributes: f_attrs,
+                        namespaces: vec![],
+                        children: vec![],
+                        span: ByteSpan {
+                            offset: 0,
+                            length: 0,
+                        },
+                    }
+                })
+                .collect();
+            vec![XmlNode::Element {
+                name: mk_tag("customFilters", prefix),
+                attributes: cf_attrs,
+                namespaces: vec![],
+                children: conditions,
+                span: ByteSpan {
+                    offset: 0,
+                    length: 0,
+                },
+            }]
+        } else if let Some(t) = &spec.top10 {
+            let mut t_attrs = BTreeMap::new();
+            if let Some(top) = t.top {
+                t_attrs.insert(
+                    TagName::local("top"),
+                    if top {
+                        "1".to_string()
+                    } else {
+                        "0".to_string()
+                    },
+                );
+            }
+            if let Some(percent) = t.percent {
+                t_attrs.insert(
+                    TagName::local("percent"),
+                    if percent {
+                        "1".to_string()
+                    } else {
+                        "0".to_string()
+                    },
+                );
+            }
+            // val: the ECMA CT_Top10 @val (the rank/boundary value) —
+            // required by the schema, always written. Rust's f64 Display
+            // renders 2.0 as "2" and 15.5 as "15.5" (openpyxl-verified
+            // attribute spellings).
+            t_attrs.insert(TagName::local("val"), t.val.to_string());
+            if let Some(fv) = t.filter_val {
+                t_attrs.insert(TagName::local("filterVal"), fv.to_string());
+            }
+            vec![XmlNode::Element {
+                name: mk_tag("top10", prefix),
+                attributes: t_attrs,
+                namespaces: vec![],
+                children: vec![],
+                span: ByteSpan {
+                    offset: 0,
+                    length: 0,
+                },
+            }]
+        } else {
+            vec![]
+        };
+        XmlNode::Element {
+            name: mk_tag("filterColumn", prefix),
+            attributes: fc_attrs,
+            namespaces: vec![],
+            children: criterion,
+            span: ByteSpan {
+                offset: 0,
+                length: 0,
+            },
+        }
     }
 
     /// SetDefinedName: <definedNames> in workbook.xml (schema position after
@@ -3092,9 +4078,25 @@ impl<'a> XlsxPatchWriter<'a> {
         Ok(ElementId::derive("xlsx_defined_name", &["xl/workbook.xml"], &name).to_string())
     }
 
-    /// SetCellStyle: append font/fill/(border)/(numFmt) entries to styles.xml,
-    /// add a cellXfs xf referencing them, and point the cell's `s` attribute
-    /// at the new xf (W3 — previously a pure no-op).
+    /// SetCellStyle (A10 — audit V7): MERGE semantics.  Resolve the cell's
+    /// current `<xf>` (worksheet `s=` attribute → `cellXfs`), then override
+    /// ONLY the props the op supplies:
+    /// - a supplied font prop (bold/italic/font_color) CLONES the existing
+    ///   `<font>` entry and patches `<b>`/`<i>`/`<color>` on the clone — the
+    ///   existing name/size/scheme/etc. survive; `bold`/`italic` `Some(false)`
+    ///   removes an existing `<b>`/`<i>`;
+    /// - a supplied fill_color/border/number_format appends a new entry
+    ///   (numFmt reuses an existing formatCode) as before;
+    /// - every UNSUPPLIED class inherits the existing xf's id verbatim — no
+    ///   reset to 0, no duplicate entry.
+    /// The new xf inherits the existing xf's attributes (`xfId`, `apply*`,
+    /// `pivotButton`, …) and its `<alignment>`/`<protection>` children, marks
+    /// `apply*="1"` for the classes actually overridden, and the cell's `s`
+    /// attribute is repointed at it.  A cell with no `s` attribute inherits
+    /// cellXfs entry 0 (font 0 / fill 0 / border 0 / numFmt 0) and applies the
+    /// supplied props on top.  Cell not found keeps the OOX-W-031 warning
+    /// path.  (W3 introduced the route; pre-A10 it was destructive — every
+    /// unlisted prop reset to style index 0 / defaults.)
     #[allow(clippy::too_many_arguments)]
     fn op_set_cell_style(
         &self,
@@ -3111,6 +4113,13 @@ impl<'a> XlsxPatchWriter<'a> {
     ) -> Result<String, Diagnostic> {
         let styles_uri = "xl/styles.xml";
         let sheet_prefix;
+        // A10: read the cell's current `s=` BEFORE styles.xml is touched so
+        // the merge can resolve the cell's existing xf — the inherit source.
+        // Absent (or unparseable) `s` means the default style: cellXfs entry 0.
+        let existing_style_idx: Option<usize> = parts
+            .get(sheet_uri)
+            .and_then(|doc| find_cell_attr(&doc.root, cell_ref, "s"))
+            .and_then(|v| v.trim().parse::<usize>().ok());
         // --- styles.xml edits -----------------------------------------------
         let xf_index = {
             let doc = wb_parts.get_mut(styles_uri).ok_or_else(|| {
@@ -3164,6 +4173,45 @@ impl<'a> XlsxPatchWriter<'a> {
                             }
                         }
                     };
+                // --- A10: resolve the cell's existing xf — the merge's
+                // inherit source.  Everything the op does not supply is
+                // inherited from this xf verbatim; nothing resets to 0.
+                let mut base_attrs: BTreeMap<TagName, String> = BTreeMap::new();
+                let mut xf_children: Vec<XmlNode> = Vec::new();
+                if let Some(ci) = child_idx_static(children, "cellXfs") {
+                    if let XmlNode::Element { children: xfs, .. } = &children[ci] {
+                        let idx = existing_style_idx.unwrap_or(0);
+                        if let Some(XmlNode::Element {
+                            attributes,
+                            children: xfc,
+                            ..
+                        }) = xfs.get(idx)
+                        {
+                            base_attrs = attributes.clone();
+                            // CT_Xf children are <alignment> then
+                            // <protection>; carry both over so neither
+                            // resets (the op sets neither).
+                            for c in xfc {
+                                let local = node_local(c);
+                                if local == "alignment" || local == "protection" {
+                                    let mut carried = c.clone();
+                                    zero_node_spans(&mut carried);
+                                    xf_children.push(carried);
+                                }
+                            }
+                        }
+                    }
+                }
+                let inherit_attr = |attr: &str| -> String {
+                    attr_local(&base_attrs, attr)
+                        .cloned()
+                        .unwrap_or_else(|| "0".to_string())
+                };
+                let inherit_font = inherit_attr("fontId");
+                let inherit_fill = inherit_attr("fillId");
+                let inherit_border = inherit_attr("borderId");
+                let inherit_numfmt = inherit_attr("numFmtId");
+                let inherit_xfid = inherit_attr("xfId");
                 // numFmts
                 if let Some(fmt) = number_format.filter(|f| *f != "General") {
                     let fmt_esc = escape_xml_attr(fmt);
@@ -3226,19 +4274,29 @@ impl<'a> XlsxPatchWriter<'a> {
                         num_fmt_id = Some(next_id as usize);
                     }
                 }
-                // fonts
-                if bold == Some(true) || italic == Some(true) || font_color.is_some() {
-                    let mut font_children = Vec::new();
-                    if bold == Some(true) {
-                        font_children.push(empty_elem("b", &prefix));
-                    }
-                    if italic == Some(true) {
-                        font_children.push(empty_elem("i", &prefix));
-                    }
-                    if let Some(fc) = font_color {
-                        font_children.push(XmlNode::Element {
-                            name: mk_tag("color", &prefix),
-                            attributes: BTreeMap::from([(TagName::local("rgb"), argb(fc))]),
+                // fonts — A10: clone the existing font entry (the cell's
+                // inherited fontId) and override only the supplied props on
+                // the clone; with no existing entry (malformed fontId), fall
+                // back to building from the supplied props alone.
+                if font_color.is_some() || bold.is_some() || italic.is_some() {
+                    let mut node = inherit_font
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|fid| {
+                            child_idx_static(children, "fonts").and_then(|fi| {
+                                if let XmlNode::Element {
+                                    children: fonts, ..
+                                } = &children[fi]
+                                {
+                                    fonts.get(fid).cloned()
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                        .unwrap_or_else(|| XmlNode::Element {
+                            name: mk_tag("font", &prefix),
+                            attributes: BTreeMap::new(),
                             namespaces: vec![],
                             children: vec![],
                             span: ByteSpan {
@@ -3246,17 +4304,32 @@ impl<'a> XlsxPatchWriter<'a> {
                                 length: 0,
                             },
                         });
+                    if let XmlNode::Element { children: fc, .. } = &mut node {
+                        if bold == Some(true) {
+                            override_font_child(fc, "b", empty_elem("b", &prefix));
+                        } else if bold == Some(false) {
+                            remove_font_child(fc, "b");
+                        }
+                        if italic == Some(true) {
+                            override_font_child(fc, "i", empty_elem("i", &prefix));
+                        } else if italic == Some(false) {
+                            remove_font_child(fc, "i");
+                        }
+                        if let Some(fcv) = font_color {
+                            let color = XmlNode::Element {
+                                name: mk_tag("color", &prefix),
+                                attributes: BTreeMap::from([(TagName::local("rgb"), argb(fcv))]),
+                                namespaces: vec![],
+                                children: vec![],
+                                span: ByteSpan {
+                                    offset: 0,
+                                    length: 0,
+                                },
+                            };
+                            override_font_child(fc, "color", color);
+                        }
                     }
-                    let node = XmlNode::Element {
-                        name: mk_tag("font", &prefix),
-                        attributes: BTreeMap::new(),
-                        namespaces: vec![],
-                        children: font_children,
-                        span: ByteSpan {
-                            offset: 0,
-                            length: 0,
-                        },
-                    };
+                    zero_node_spans(&mut node);
                     font_id = Some(append_child(children, "fonts", node));
                 }
                 // fills
@@ -3340,36 +4413,50 @@ impl<'a> XlsxPatchWriter<'a> {
                         }
                     }
                 }
-                // cellXfs entry
-                let mut xf_attrs = BTreeMap::new();
-                xf_attrs.insert(
-                    TagName::local("numFmtId"),
-                    num_fmt_id.unwrap_or(0).to_string(),
+                // cellXfs entry — A10 merge: start from the existing xf's
+                // attributes (xfId, apply*, pivotButton, quotePrefix, …),
+                // override the four class ids with new-or-inherited values,
+                // and mark apply*="1" only for the classes actually
+                // overridden (inherited classes keep the existing flag).
+                let mut xf_attrs = base_attrs;
+                set_attr(
+                    &mut xf_attrs,
+                    "numFmtId",
+                    num_fmt_id
+                        .map(|id| id.to_string())
+                        .unwrap_or(inherit_numfmt),
                 );
-                xf_attrs.insert(TagName::local("fontId"), font_id.unwrap_or(0).to_string());
-                xf_attrs.insert(TagName::local("fillId"), fill_id.unwrap_or(0).to_string());
-                xf_attrs.insert(
-                    TagName::local("borderId"),
-                    border_id.unwrap_or(0).to_string(),
+                set_attr(
+                    &mut xf_attrs,
+                    "fontId",
+                    font_id.map(|id| id.to_string()).unwrap_or(inherit_font),
                 );
-                xf_attrs.insert(TagName::local("xfId"), "0".to_string());
-                if num_fmt_id.is_some() {
-                    xf_attrs.insert(TagName::local("applyNumberFormat"), "1".to_string());
-                }
-                if font_id.is_some() {
-                    xf_attrs.insert(TagName::local("applyFont"), "1".to_string());
-                }
-                if fill_id.is_some() {
-                    xf_attrs.insert(TagName::local("applyFill"), "1".to_string());
-                }
-                if border_id.is_some() {
-                    xf_attrs.insert(TagName::local("applyBorder"), "1".to_string());
+                set_attr(
+                    &mut xf_attrs,
+                    "fillId",
+                    fill_id.map(|id| id.to_string()).unwrap_or(inherit_fill),
+                );
+                set_attr(
+                    &mut xf_attrs,
+                    "borderId",
+                    border_id.map(|id| id.to_string()).unwrap_or(inherit_border),
+                );
+                set_attr(&mut xf_attrs, "xfId", inherit_xfid);
+                for (flag, overridden) in [
+                    ("applyNumberFormat", num_fmt_id.is_some()),
+                    ("applyFont", font_id.is_some()),
+                    ("applyFill", fill_id.is_some()),
+                    ("applyBorder", border_id.is_some()),
+                ] {
+                    if overridden {
+                        set_attr(&mut xf_attrs, flag, "1".to_string());
+                    }
                 }
                 let xf = XmlNode::Element {
                     name: mk_tag("xf", &prefix),
                     attributes: xf_attrs,
                     namespaces: vec![],
-                    children: vec![],
+                    children: xf_children,
                     span: ByteSpan {
                         offset: 0,
                         length: 0,
@@ -4108,9 +5195,17 @@ impl<'a> XlsxPatchWriter<'a> {
     }
 
     /// SetWorkbookProtection: `<workbookProtection .../>` in xl/workbook.xml
-    /// at its schema position (W4). The password follows the
-    /// SetSheetProtection convention — the raw value in the `password`
-    /// attribute (no hashing in v1).
+    /// at its schema position (W4). Lock flags (`lockStructure`/`lockWindows`)
+    /// are spec attributes of CT_WorkbookProtection and are written as-is.
+    ///
+    /// A `password` operand is REFUSED (OOX-E-087, audit V6): CT_WorkbookProtection
+    /// has NO plaintext `password` attribute — the legacy raw-password attribute
+    /// exists only on CT_SheetProtection (the sheet-protection path keeps writing
+    /// it legally). Emitting `password=` on `<workbookProtection>` makes the whole
+    /// workbook unloadable in openpyxl, and a spec-conformant workbook password
+    /// requires the hash form (SHA-512 + salt + spin count), which is not
+    /// implemented. Refusing is the only honest option: never write non-spec XML,
+    /// never apply protection that implies an unstored password (INV-2).
     fn op_set_workbook_protection(
         &self,
         wb_parts: &mut BTreeMap<String, XmlDocument>,
@@ -4119,6 +5214,17 @@ impl<'a> XlsxPatchWriter<'a> {
         protect_windows: &Option<bool>,
     ) -> Result<String, Diagnostic> {
         let uri = "xl/workbook.xml";
+        if password.is_some() {
+            return Err(Diagnostic::new(
+                "OOX-E-087",
+                Severity::Error,
+                "set_workbook_protection: password supplied but workbook password \
+                 hashing is not implemented — refusing to write a non-spec `password` \
+                 attribute (CT_WorkbookProtection has none) or apply protection that \
+                 implies an unstored password"
+                    .to_string(),
+            ));
+        }
         let doc = wb_parts.get_mut(uri).ok_or_else(|| {
             Diagnostic::new(
                 "OOX-E-027",
@@ -4131,9 +5237,6 @@ impl<'a> XlsxPatchWriter<'a> {
         }
         let prefix = root_prefix(&doc.root);
         let mut attrs = BTreeMap::new();
-        if let Some(ref p) = password {
-            attrs.insert(TagName::local("password"), escape_xml_attr(p));
-        }
         if let Some(ps) = protect_structure {
             attrs.insert(
                 TagName::local("lockStructure"),
@@ -4404,6 +5507,302 @@ impl<'a> XlsxPatchWriter<'a> {
             &"applied".to_string(),
         )
         .to_string())
+    }
+
+    /// A2 (audit V1): SetCellValue on a shared-string (`t="s"`) cell — the
+    /// multi-part half of the route that `route_set_cell_value` defers
+    /// (the span-mutation pass cannot emit a second part).
+    ///
+    /// Approach (a), Excel-native: append a new `<si><t>…</t></si>` to
+    /// `xl/sharedStrings.xml` (bumping `uniqueCount`; `count` counts
+    /// `t="s"` cell REFERENCES and repointing one cell does not change it,
+    /// so it is left alone), then repoint the cell's `<v>` to the new index.
+    /// Always appends — no dedup against existing `<si>` text: a rich `<si>`
+    /// with equal concatenated text must not silently adopt the cell, and
+    /// always-append keeps the count/uniqueCount semantics trivially right.
+    /// The SST doc accumulates in `ctx.sst` across the batch so two ops never
+    /// claim the same index.
+    ///
+    /// Returns `Ok(None)` when the op's first targetable cell is NOT a
+    /// shared-string cell — the span-mutation pass owns those (the mirror of
+    /// `route_set_cell_value`'s part order keeps the two passes in lockstep).
+    /// Refuses with OOX-E-083 when the workbook is genuinely broken: the cell
+    /// says `t="s"` but `xl/sharedStrings.xml` is absent or unparseable
+    /// (the residual case A1's OOX-E-082 refusal covered; the code stays
+    /// registered — contracts are additive-only — but is no longer emitted).
+    fn op_set_cell_value_shared(
+        &self,
+        parts: &mut BTreeMap<String, XmlDocument>,
+        ctx: &mut StructuralCtx,
+        uri: &str,
+        cell: &ElementId,
+        value: &str,
+    ) -> Result<Option<String>, Diagnostic> {
+        // The SST must exist and parse — a `t="s"` cell without one is a
+        // broken workbook; refusing is the honest outcome (INV-2).  The doc
+        // is parsed once per batch (ctx.sst) so consecutive ops append at
+        // distinct indices.
+        let ss_part = self
+            .package
+            .parts
+            .iter()
+            .find(|p| p.uri == SST_PART_URI)
+            .ok_or_else(|| {
+                Diagnostic::new(
+                    "OOX-E-083",
+                    Severity::Error,
+                    format!(
+                        "set_cell_value: cell '{}' is a shared-string (t=\"s\") cell but the workbook has no {} part — refusing",
+                        cell.as_str(),
+                        SST_PART_URI
+                    ),
+                )
+            })?;
+        if ctx.sst.is_none() {
+            let parsed = parse_xml(&ss_part.data).map_err(|e| {
+                Diagnostic::new(
+                    "OOX-E-083",
+                    Severity::Error,
+                    format!(
+                        "set_cell_value: cell '{}' is a shared-string (t=\"s\") cell but {} failed to parse: {} — refusing",
+                        cell.as_str(),
+                        SST_PART_URI,
+                        e.first()
+                            .map(|d| d.message.as_str())
+                            .unwrap_or("parse error")
+                    ),
+                )
+            })?;
+            ctx.sst = Some(parsed);
+        }
+        let sst = ctx.sst.as_mut().expect("sst populated above");
+        if !matches!(sst.root, XmlNode::Element { .. }) {
+            return Err(Diagnostic::new(
+                "OOX-E-083",
+                Severity::Error,
+                format!(
+                    "set_cell_value: cell '{}' is a shared-string (t=\"s\") cell but {} root is not an element — refusing",
+                    cell.as_str(),
+                    SST_PART_URI
+                ),
+            ));
+        }
+        let sst_prefix = root_prefix(&sst.root);
+        let new_index = match &sst.root {
+            XmlNode::Element { children, .. } => {
+                children.iter().filter(|c| node_local(c) == "si").count()
+            }
+            _ => unreachable!("root element checked above"),
+        };
+        // <si><t>value</t></si> — escaped; xml:space="preserve" when the
+        // value carries leading/trailing whitespace (Excel's own encoding).
+        let mut t_attrs = BTreeMap::new();
+        if !value.is_empty()
+            && (value.starts_with(char::is_whitespace) || value.ends_with(char::is_whitespace))
+        {
+            set_attr(&mut t_attrs, "xml:space", "preserve".to_string());
+        }
+        let si = XmlNode::Element {
+            name: mk_tag("si", &sst_prefix),
+            attributes: BTreeMap::new(),
+            namespaces: vec![],
+            children: vec![XmlNode::Element {
+                name: mk_tag("t", &sst_prefix),
+                attributes: t_attrs,
+                namespaces: vec![],
+                children: vec![XmlNode::Text {
+                    text: escape_xml_text(value),
+                    span: ByteSpan {
+                        offset: 0,
+                        length: value.len(),
+                    },
+                }],
+                span: ByteSpan {
+                    offset: 0,
+                    length: 3,
+                },
+            }],
+            span: ByteSpan {
+                offset: 0,
+                length: 5,
+            },
+        };
+        if let XmlNode::Element {
+            children,
+            attributes,
+            ..
+        } = &mut sst.root
+        {
+            children.push(si);
+            // uniqueCount tracks the <si> count; `count` tracks t="s" cell
+            // references — unchanged by a repoint, so it is left alone.
+            if attributes.iter().any(|(k, _)| k.qname() == "uniqueCount") {
+                set_attr(attributes, "uniqueCount", (new_index + 1).to_string());
+            }
+        }
+        // Repoint the cell's <v> to the new index (t="s" stays).
+        let doc = parts
+            .get_mut(uri)
+            .ok_or_else(|| unsupported_sheet(uri, "worksheet part not found"))?;
+        if !set_shared_string_cell_v(&mut doc.root, cell, new_index) {
+            return Err(Diagnostic::new(
+                "OOX-E-083",
+                Severity::Error,
+                format!(
+                    "set_cell_value: shared-string cell '{}' vanished from {} between passes — refusing",
+                    cell.as_str(),
+                    uri
+                ),
+            ));
+        }
+        doc.mark_dirty();
+        Ok(Some(
+            ElementId::derive(
+                "xlsx_set_cell_value",
+                &[SST_PART_URI, uri, cell.as_str()],
+                &value.to_string(),
+            )
+            .to_string(),
+        ))
+    }
+
+    /// A2/A3: the structural SetCellValue handler — the exact mirror of
+    /// `route_set_cell_value`'s iteration.  It re-classifies the target cell
+    /// exactly as the routing pass did and applies the decision the routing
+    /// pass deferred (`SharedString` → SST append, `ConvertToInlineStr` →
+    /// inlineStr conversion).  When the first part carrying the cell yields
+    /// `ReplaceText`/`RefuseFormula` (or no cell matches — the route already
+    /// refused with OOX-E-081), the op belongs to the span-mutation pass or
+    /// the refusal path and this is a no-op.
+    fn op_set_cell_value_deferred(
+        &self,
+        parts: &mut BTreeMap<String, XmlDocument>,
+        ctx: &mut StructuralCtx,
+        cell: &ElementId,
+        value: &str,
+    ) -> Result<Option<String>, Diagnostic> {
+        // Classify under an immutable borrow; the owned result releases it
+        // before the mutable dispatch below.
+        let target: Option<(String, CellValueDecision)> = parts.iter().find_map(|(uri, doc)| {
+            classify_cell_value(&doc.root, cell, value).map(|decision| (uri.clone(), decision))
+        });
+        match target {
+            Some((uri, CellValueDecision::SharedString)) => {
+                self.op_set_cell_value_shared(parts, ctx, &uri, cell, value)
+            }
+            Some((uri, CellValueDecision::ConvertToInlineStr)) => {
+                self.op_convert_cell_to_inline_str(parts, &uri, cell, value)
+            }
+            // ReplaceText / RefuseFormula are owned by the span pass or the
+            // refusal path; None means no cell matched.
+            Some((_, _)) | None => Ok(None),
+        }
+    }
+
+    /// A3: convert a cell whose current type cannot hold `value` (numeric /
+    /// boolean / error / unknown-`t`) to `t="inlineStr"` with `<is><t>…</t></is>`.
+    /// This is the loadable alternative to splicing a literal into a typed
+    /// `<v>` (which would leave the cell unloadable — the audit-V1 corruption
+    /// class).  The cell's `r`/`s` attributes are preserved; any `<v>`/`<is>`
+    /// children are replaced.  inlineStr needs no sharedStrings part, so the
+    /// conversion works on every workbook (openpyxl-authored files carry none).
+    fn op_convert_cell_to_inline_str(
+        &self,
+        parts: &mut BTreeMap<String, XmlDocument>,
+        uri: &str,
+        cell: &ElementId,
+        value: &str,
+    ) -> Result<Option<String>, Diagnostic> {
+        let doc = parts
+            .get_mut(uri)
+            .ok_or_else(|| unsupported_sheet(uri, "worksheet part not found"))?;
+        if !matches!(doc.root, XmlNode::Element { .. }) {
+            return Err(unsupported_sheet(uri, "worksheet root is not an element"));
+        }
+        if !convert_cell_to_inline_str(&mut doc.root, cell, value) {
+            return Err(Diagnostic::new(
+                "OOX-E-081",
+                Severity::Error,
+                format!(
+                    "set_cell_value: cell '{}' vanished from {} between passes — refusing",
+                    cell.as_str(),
+                    uri
+                ),
+            ));
+        }
+        doc.mark_dirty();
+        Ok(Some(
+            ElementId::derive(
+                "xlsx_set_cell_value_inline",
+                &[uri, cell.as_str()],
+                &value.to_string(),
+            )
+            .to_string(),
+        ))
+    }
+
+    /// A5: the structural SetCellRich handler — the exact mirror of
+    /// `op_set_cell_value_deferred`.  It re-classifies the target cell exactly
+    /// as the routing pass did and applies the deferred `WriteInlineRich`
+    /// decision (the cell becomes `t="inlineStr"` with ONE rich `<is>`).
+    /// `RefuseFormula` / no-cell outcomes belong to the routing pass's refusal
+    /// path (it already refused the batch), so this is a no-op for them.
+    fn op_set_cell_rich_deferred(
+        &self,
+        parts: &mut BTreeMap<String, XmlDocument>,
+        cell: &ElementId,
+        runs: &[gp_core::ir::CellRun],
+    ) -> Result<Option<String>, Diagnostic> {
+        // Classify under an immutable borrow; the owned result releases it
+        // before the mutable dispatch below.
+        let target: Option<(String, CellRichDecision)> = parts.iter().find_map(|(uri, doc)| {
+            classify_cell_rich(&doc.root, cell).map(|decision| (uri.clone(), decision))
+        });
+        match target {
+            Some((uri, CellRichDecision::WriteInlineRich)) => {
+                self.op_convert_cell_to_inline_rich(parts, &uri, cell, runs)
+            }
+            // RefuseFormula / no cell: owned by the routing pass's refusal path.
+            Some((_, _)) | None => Ok(None),
+        }
+    }
+
+    /// A5: rewrite a cell as `t="inlineStr"` holding ONE rich `<is>` with the
+    /// op's runs.  The `r`/`s` attributes are preserved; any `<v>`/`<is>`
+    /// children are REPLACED — never appended to (the audit-V5 defect: the
+    /// pre-A5 route appended a second `<is>`, producing schema-invalid output
+    /// whose OLD value openpyxl still read).  inlineStr needs no
+    /// sharedStrings part, so the conversion works on every workbook —
+    /// including `t="s"` targets, whose SST entry is left orphaned (harmless:
+    /// SST entries need not be referenced).
+    fn op_convert_cell_to_inline_rich(
+        &self,
+        parts: &mut BTreeMap<String, XmlDocument>,
+        uri: &str,
+        cell: &ElementId,
+        runs: &[gp_core::ir::CellRun],
+    ) -> Result<Option<String>, Diagnostic> {
+        let doc = parts
+            .get_mut(uri)
+            .ok_or_else(|| unsupported_sheet(uri, "worksheet part not found"))?;
+        if !matches!(doc.root, XmlNode::Element { .. }) {
+            return Err(unsupported_sheet(uri, "worksheet root is not an element"));
+        }
+        if !convert_cell_to_inline_rich(&mut doc.root, cell, runs) {
+            return Err(Diagnostic::new(
+                "OOX-E-081",
+                Severity::Error,
+                format!(
+                    "set_cell_rich: cell '{}' vanished from {} between passes — refusing",
+                    cell.as_str(),
+                    uri
+                ),
+            ));
+        }
+        doc.mark_dirty();
+        Ok(Some(
+            ElementId::derive("xlsx_set_cell_rich", &[uri, cell.as_str()], &runs).to_string(),
+        ))
     }
 
     /// WriteFormula: store a formula on a cell WITHOUT evaluating it — strip
@@ -5496,6 +6895,12 @@ impl<'a> XlsxPatchWriter<'a> {
     /// SortRange: sort the rows within `range` by the key column (a 1-based
     /// offset within the range), moving whole cell records. Empties go last;
     /// ties keep relative order (stable).
+    ///
+    /// C6 (audit G14): the range is validated STRICTLY — the endpoints must
+    /// be in canonical order. An inverted range (`ZZ1:AA3`, `A5:A1`) refuses
+    /// OOX-E-056 with no mutation (the pre-C6 route used the ref-shift
+    /// engine's normalizing `parse_a1_range` and silently "sorted" the
+    /// normalized span). Single-cell and single-row ranges are valid no-ops.
     fn op_sort_range(
         &self,
         parts: &mut BTreeMap<String, XmlDocument>,
@@ -5504,13 +6909,25 @@ impl<'a> XlsxPatchWriter<'a> {
         sort_col: Option<usize>,
         descending: Option<bool>,
     ) -> Result<String, Diagnostic> {
-        let (c1, r1, c2, r2) = parse_a1_range(range).ok_or_else(|| {
+        let (c1, r1, c2, r2) = parse_a1_range_as_written(range).ok_or_else(|| {
             Diagnostic::new(
                 "OOX-E-056",
                 Severity::Error,
                 format!("SortRange: '{}' is not a valid A1 range", range),
             )
         })?;
+        // C6: inverted endpoints are an honest refusal, never a silent
+        // normalization (the docstring has promised OOX-E-056 since W4).
+        if c2 < c1 || r2 < r1 {
+            return Err(Diagnostic::new(
+                "OOX-E-056",
+                Severity::Error,
+                format!(
+                    "SortRange: range '{}' is inverted — the end cell precedes the start cell; endpoints must be in canonical order (single-cell ranges are fine)",
+                    range
+                ),
+            ));
+        }
         let sort_col = sort_col.unwrap_or(1);
         if sort_col < 1 {
             return Err(Diagnostic::new(
@@ -5883,6 +7300,75 @@ fn set_cell_style_attr(node: &mut XmlNode, cell_ref: &str, style_id: &str) -> bo
     false
 }
 
+/// A10 (audit V7): read `attr` (e.g. `s`) off the worksheet cell with
+/// r == cell_ref (recursively) — the merge counterpart of
+/// `set_cell_style_attr`, used to resolve a cell's current style BEFORE
+/// styles.xml is touched.  Returns None when the cell is absent or carries
+/// no such attribute (both mean "no inherited style to read").
+fn find_cell_attr(node: &XmlNode, cell_ref: &str, attr: &str) -> Option<String> {
+    if let XmlNode::Element {
+        name,
+        attributes,
+        children,
+        ..
+    } = node
+    {
+        if name.local_name == "c"
+            && attr_local(attributes, "r").map(|v| v.as_str()) == Some(cell_ref)
+        {
+            return attr_local(attributes, attr).cloned();
+        }
+        for child in children.iter() {
+            if let Some(v) = find_cell_attr(child, cell_ref, attr) {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// A10: set/override a child of a cloned `<font>` — replace an existing child
+/// with the same local name IN PLACE (keeping the source document's element
+/// order), or insert the new element at its CT_Font rank when absent.
+fn override_font_child(children: &mut Vec<XmlNode>, local: &str, node: XmlNode) {
+    if let Some(i) = child_idx_static(children, local) {
+        children[i] = node;
+    } else {
+        insert_ordered_children(children, CT_FONT_CHILD_ORDER, node, false);
+    }
+}
+
+/// A10: remove the first `<font>` child with the given local name (explicit
+/// `bold: false` / `italic: false` unsets on the cloned font).
+fn remove_font_child(children: &mut Vec<XmlNode>, local: &str) {
+    if let Some(i) = child_idx_static(children, local) {
+        children.remove(i);
+    }
+}
+
+/// A10: zero every ByteSpan in a cloned subtree — a clone appended elsewhere
+/// in the document must not carry stale source offsets (the dirty
+/// re-serialization ignores spans, but stale offsets are a trap for any
+/// later span-based pass).
+fn zero_node_spans(node: &mut XmlNode) {
+    match node {
+        XmlNode::Element { children, span, .. } => {
+            span.offset = 0;
+            span.length = 0;
+            for c in children.iter_mut() {
+                zero_node_spans(c);
+            }
+        }
+        XmlNode::Text { span, .. }
+        | XmlNode::ProcessingInstruction { span, .. }
+        | XmlNode::Comment { span, .. }
+        | XmlNode::CData { span, .. } => {
+            span.offset = 0;
+            span.length = 0;
+        }
+    }
+}
+
 fn finish_structural(
     local_diags: &mut Vec<Diagnostic>,
     result: Result<Option<String>, Diagnostic>,
@@ -5925,6 +7411,26 @@ fn next_rid(package: &OpcPackage, source_uri: &str, ctx: &StructuralCtx) -> Stri
 
 fn unsupported_sheet(uri: &str, why: &str) -> Diagnostic {
     Diagnostic::new("OOX-E-027", Severity::Error, format!("{}: {}", uri, why))
+}
+
+/// C6 (audit G15): convert a SetRowColDim index to its 1-based grid number.
+/// 0-based inputs map to `v + 1` (overflow refuses); 1-based inputs must be
+/// >= 1 (a 1-based 0 is not a grid cell).  Callers compare the result against
+/// the grid maxima (16384 cols / 1048576 rows) and subtract 1 for the
+/// internal 0-based index.
+fn to_grid_number(v: usize, one_based: bool) -> Result<u64, Diagnostic> {
+    if one_based {
+        if v < 1 {
+            return Err(Diagnostic::new(
+                "OOX-E-097",
+                Severity::Error,
+                "set_row_col_dim: index 0 is not a valid 1-based grid cell — 1-based indices start at 1 (the first row/column)".to_string(),
+            ));
+        }
+        Ok(v as u64)
+    } else {
+        Ok(v as u64 + 1) // usize→u64 is lossless on 64-bit; +1 cannot overflow u64 here
+    }
 }
 
 /// Next free number for a numbered part family (xl/worksheets/sheetN.xml,
@@ -6240,6 +7746,25 @@ fn shift_sqref(sqref: &str, shift: &Shift) -> (String, usize) {
     }
     let n = kept.len();
     (kept.join(" "), n)
+}
+
+/// C6 (audit G14): parse an A1 range WITHOUT normalizing the endpoints —
+/// `(col1, row1, col2, row2)` in the order WRITTEN; a single-token range
+/// ("A1") yields identical endpoints. `None` on any parse failure.
+///
+/// `op_sort_range` uses this to refuse INVERTED ranges (end cell before start
+/// cell on either axis) with OOX-E-056 instead of silently normalizing them.
+/// The ref-shift engine's [`parse_a1_range`] normalizes by design (shift
+/// semantics need the min corner) and stays untouched.
+fn parse_a1_range_as_written(range: &str) -> Option<(u32, u32, u32, u32)> {
+    let s = range.trim();
+    let mut it = s.splitn(2, ':');
+    let a = parse_a1_cell(it.next()?)?;
+    let b = match it.next() {
+        Some(rest) => parse_a1_cell(rest)?,
+        None => a,
+    };
+    Some((a.col, a.row, b.col, b.row))
 }
 
 /// A SortRange key: the cell's display text plus its numeric value (when the
@@ -6565,6 +8090,651 @@ fn build_table_xml(
     s.into_bytes()
 }
 
+/// A1 (INV-2): the Error diagnostic for a route whose element target matched
+/// nothing — the batch is refused instead of reporting a silent no-op.
+fn element_not_found_diag(elem: &ElementId) -> Diagnostic {
+    Diagnostic::new(
+        "OOX-E-081",
+        Severity::Error,
+        format!(
+            "Element '{}' not found in the target part — refusing a silent no-op",
+            elem.as_str()
+        ),
+    )
+}
+
+/// A3: the formula-cell refusal diagnostic (INV-2).  Setting a value on a cell
+/// carrying `<f>` would either silently contradict the formula (replacing the
+/// cached `<v>`) or corrupt a numeric cache with a string, so the route refuses.
+fn formula_cell_refusal_diag(cell: &ElementId) -> Diagnostic {
+    Diagnostic::new(
+        "OOX-E-084",
+        Severity::Error,
+        format!(
+            "set_cell_value: cell '{}' holds a formula — refusing; a value replacement would silently contradict the formula or corrupt its cached result",
+            cell.as_str()
+        ),
+    )
+}
+
+/// A5 (audit V5): the formula-cell refusal diagnostic for `set_cell_rich`
+/// (INV-2).  Mirrors [`formula_cell_refusal_diag`] (OOX-E-084): a rich write
+/// onto a `<f>`-bearing cell would silently contradict the formula or corrupt
+/// its cached result, so the route refuses instead.
+fn rich_formula_cell_refusal_diag(cell: &ElementId) -> Diagnostic {
+    Diagnostic::new(
+        "OOX-E-086",
+        Severity::Error,
+        format!(
+            "set_cell_rich: cell '{}' holds a formula — refusing; rich content would silently contradict the formula or corrupt its cached result",
+            cell.as_str()
+        ),
+    )
+}
+
+/// The seven ECMA-376 error literals a `t="e"` cell's `<v>` may hold.
+const ERROR_LITERALS: [&str; 7] = [
+    "#DIV/0!", "#N/A", "#NAME?", "#NULL!", "#NUM!", "#REF!", "#VALUE!",
+];
+
+/// A3: does `value` parse as a number Excel accepts in a `t="n"` `<v>`?
+///
+/// Deliberately strict and conservative: non-empty, no whitespace anywhere,
+/// and a finite `f64` parse.  Accepts "42", "3.14", "-3", "1e5", ".5",
+/// "1.5e-3"; rejects " 12 " (whitespace), "0x10" (hex), "1,000" (comma),
+/// "inf"/"NaN" (non-finite) and "" (empty).  The conservative direction is
+/// safe: a value misread as a string converts to inlineStr (always loadable),
+/// whereas a string misread as a number would emit unloadable XML.
+fn parses_as_xlsx_number(value: &str) -> bool {
+    !value.is_empty()
+        && !value.chars().any(char::is_whitespace)
+        && value.parse::<f64>().map_or(false, |f| f.is_finite())
+}
+
+/// A3: a `t="b"` cell's `<v>` holds exactly "0" or "1".
+fn is_bool_value(value: &str) -> bool {
+    value == "0" || value == "1"
+}
+
+/// A3: is `value` one of the ECMA-376 error literals (a valid `t="e"` `<v>`)?
+fn is_error_literal(value: &str) -> bool {
+    ERROR_LITERALS.contains(&value)
+}
+
+/// A3: classify the `set_cell_value` decision for cell `cell_id` in worksheet
+/// `root`.  `None` when no element carries this reference or the cell is empty
+/// (no `<v>`/`<is>`/`<f>`) — the caller then refuses with OOX-E-081 (creating
+/// cell content where none exists is out of scope).
+fn classify_cell_value(
+    root: &XmlNode,
+    cell_id: &ElementId,
+    value: &str,
+) -> Option<CellValueDecision> {
+    find_cell_decision(root, cell_id, value)
+}
+
+/// Depth-first search for the first element whose `r` attribute is `cell_id`
+/// (worksheet cell refs are letter+digit, so they never collide with a row's
+/// numeric `r`), then decide.  Mirrors the pre-A3 `find_cell_value_node`
+/// matching so the ReplaceText spans stay byte-identical.
+fn find_cell_decision(
+    node: &XmlNode,
+    cell_id: &ElementId,
+    value: &str,
+) -> Option<CellValueDecision> {
+    if let XmlNode::Element {
+        attributes,
+        children,
+        ..
+    } = node
+    {
+        if attributes
+            .get(&TagName::local("r"))
+            .is_some_and(|r| r == cell_id.as_str())
+        {
+            return cell_decision(attributes, children, value);
+        }
+        for child in children {
+            if let Some(decision) = find_cell_decision(child, cell_id, value) {
+                return Some(decision);
+            }
+        }
+    }
+    None
+}
+
+/// A3: the decision for a located `<c>` element given its attributes, children
+/// and the incoming value.  See [`CellValueDecision`] for the kinds; the
+/// invariant is that a value is only spliced into a cell whose type accepts it,
+/// otherwise the cell converts to a string type or the op refuses.
+fn cell_decision(
+    attributes: &BTreeMap<TagName, String>,
+    children: &[XmlNode],
+    value: &str,
+) -> Option<CellValueDecision> {
+    let cell_type = attributes.get(&TagName::local("t")).map(|v| v.as_str());
+    let mut has_formula = false;
+    let mut value_span: Option<ByteSpan> = None;
+    let mut inline_span: Option<ByteSpan> = None;
+    let mut inline_has_runs = false;
+    for child in children {
+        let local = node_local(child);
+        if local == "f" {
+            has_formula = true;
+        } else if local == "v" && value_span.is_none() {
+            if let XmlNode::Element {
+                children: inner, ..
+            } = child
+            {
+                value_span = first_text_child_span(inner);
+            }
+        } else if local == "is" {
+            if let XmlNode::Element {
+                children: inner, ..
+            } = child
+            {
+                if inline_span.is_none() {
+                    inline_span = find_first_text_span_in(inner);
+                }
+                // G1 (X1): a rich `<is>` carries `<r>` runs — track it so the
+                // value-typed route rewrites the WHOLE `<is>` instead of
+                // splicing only the first run's text.
+                if !inline_has_runs && inner.iter().any(|c| node_local(c) == "r") {
+                    inline_has_runs = true;
+                }
+            }
+        }
+    }
+    // A formula cell is never touched — honest refusal (INV-2).
+    if has_formula {
+        return Some(CellValueDecision::RefuseFormula);
+    }
+    let has_content = value_span.is_some() || inline_span.is_some();
+    match cell_type {
+        // A2: shared strings — the structural SST append + repoint.
+        Some("s") => Some(CellValueDecision::SharedString),
+        // inlineStr already holds a string — splice the `<is><t>` text.
+        // G1 (X1): a RICH inlineStr (`<is><r>…`) must NOT take the first-text
+        // splice — that replaced only the first run's `<t>` and left the
+        // remaining formatting runs in place, so the read-back value was the
+        // concatenation of the new text and the stale runs.  A value-typed op
+        // replaces the whole `<is>` content with one plain run instead (the
+        // A3 `ConvertToInlineStr` structural route does exactly that).
+        Some("inlineStr") if inline_has_runs && inline_span.is_some() => {
+            Some(CellValueDecision::ConvertToInlineStr)
+        }
+        Some("inlineStr") => inline_span.map(CellValueDecision::ReplaceText),
+        // boolean: only "0"/"1" are a valid `<v>`; anything else converts.
+        Some("b") => {
+            if is_bool_value(value) {
+                value_span.map(CellValueDecision::ReplaceText)
+            } else if has_content {
+                Some(CellValueDecision::ConvertToInlineStr)
+            } else {
+                None
+            }
+        }
+        // error: only the ECMA-376 literals are a valid `<v>`; else convert.
+        Some("e") => {
+            if is_error_literal(value) {
+                value_span.map(CellValueDecision::ReplaceText)
+            } else if has_content {
+                Some(CellValueDecision::ConvertToInlineStr)
+            } else {
+                None
+            }
+        }
+        // t="str" holds a string result — any value splices into `<v>`.
+        Some("str") => {
+            if let Some(span) = value_span {
+                Some(CellValueDecision::ReplaceText(span))
+            } else if has_content {
+                Some(CellValueDecision::ConvertToInlineStr)
+            } else {
+                None
+            }
+        }
+        // numeric (untyped default, t="n", or t="d" date serial): a value that
+        // parses as a number stays numeric; anything else converts (A3 core).
+        Some("n") | None | Some("d") => {
+            if let Some(span) = value_span {
+                if parses_as_xlsx_number(value) {
+                    Some(CellValueDecision::ReplaceText(span))
+                } else {
+                    Some(CellValueDecision::ConvertToInlineStr)
+                }
+            } else if has_content {
+                Some(CellValueDecision::ConvertToInlineStr)
+            } else {
+                None
+            }
+        }
+        // Unknown `t` — conservatively convert to a known-good string type.
+        Some(_) => {
+            if has_content {
+                Some(CellValueDecision::ConvertToInlineStr)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// The span of the first `<v>` text child — the exact span the pre-A3 route
+/// spliced, so ReplaceText output stays byte-identical for valid cases.
+fn first_text_child_span(children: &[XmlNode]) -> Option<ByteSpan> {
+    for child in children {
+        if let XmlNode::Text { span, .. } = child {
+            return Some(span.clone());
+        }
+    }
+    None
+}
+
+/// A3: rewrite cell `cell` as `t="inlineStr"` holding `value` in
+/// `<is><t>…</t></is>`.  The `r`/`s` attributes are preserved; any `<v>`/`<is>`
+/// children are replaced.  Returns false when no cell carries this reference
+/// (the caller then refuses — INV-2).
+fn convert_cell_to_inline_str(root: &mut XmlNode, cell: &ElementId, value: &str) -> bool {
+    if let XmlNode::Element {
+        name,
+        attributes,
+        children,
+        ..
+    } = root
+    {
+        if attributes
+            .get(&TagName::local("r"))
+            .is_some_and(|r| r == cell.as_str())
+        {
+            set_attr(attributes, "t", "inlineStr".to_string());
+            children.retain(|c| {
+                let local = node_local(c);
+                local != "v" && local != "is"
+            });
+            let mut t_attrs = BTreeMap::new();
+            if !value.is_empty()
+                && (value.starts_with(char::is_whitespace) || value.ends_with(char::is_whitespace))
+            {
+                set_attr(&mut t_attrs, "xml:space", "preserve".to_string());
+            }
+            children.push(XmlNode::Element {
+                name: mk_tag("is", &name.prefix),
+                attributes: BTreeMap::new(),
+                namespaces: vec![],
+                children: vec![XmlNode::Element {
+                    name: mk_tag("t", &name.prefix),
+                    attributes: t_attrs,
+                    namespaces: vec![],
+                    children: vec![XmlNode::Text {
+                        text: escape_xml_text(value),
+                        span: ByteSpan {
+                            offset: 0,
+                            length: value.len(),
+                        },
+                    }],
+                    span: ByteSpan {
+                        offset: 0,
+                        length: 3,
+                    },
+                }],
+                span: ByteSpan {
+                    offset: 0,
+                    length: 5,
+                },
+            });
+            return true;
+        }
+        for child in children {
+            if convert_cell_to_inline_str(child, cell, value) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// A5: classify the `set_cell_rich` decision for cell `cell_id` in worksheet
+/// `root`.  `None` when no element carries this reference or the cell is empty
+/// (no `<v>`/`<is>`/`<f>`) — the caller then refuses with OOX-E-081 (creating
+/// cell content where none exists is out of scope, mirroring
+/// [`classify_cell_value`]).
+fn classify_cell_rich(root: &XmlNode, cell_id: &ElementId) -> Option<CellRichDecision> {
+    find_cell_rich_decision(root, cell_id)
+}
+
+/// Depth-first search for the first element whose `r` attribute is `cell_id`
+/// (mirrors [`find_cell_decision`]'s matching — worksheet cell refs are
+/// letter+digit, so they never collide with a row's numeric `r`).
+fn find_cell_rich_decision(node: &XmlNode, cell_id: &ElementId) -> Option<CellRichDecision> {
+    if let XmlNode::Element {
+        attributes,
+        children,
+        ..
+    } = node
+    {
+        if attributes
+            .get(&TagName::local("r"))
+            .is_some_and(|r| r == cell_id.as_str())
+        {
+            return cell_rich_decision(children);
+        }
+        for child in children {
+            if let Some(decision) = find_cell_rich_decision(child, cell_id) {
+                return Some(decision);
+            }
+        }
+    }
+    None
+}
+
+/// A5: the decision for a located `<c>` element.  A formula cell is refused
+/// (INV-2); an empty cell yields `None` (the caller refuses); any cell
+/// carrying content converges on [`CellRichDecision::WriteInlineRich`] — the
+/// cell becomes `t="inlineStr"` with one rich `<is>` regardless of its current
+/// type (see the [`CellRichDecision`] doc for why `t="s"` converts instead of
+/// appending to the SST).
+fn cell_rich_decision(children: &[XmlNode]) -> Option<CellRichDecision> {
+    let mut has_formula = false;
+    let mut has_content = false;
+    for child in children {
+        let local = node_local(child);
+        if local == "f" {
+            has_formula = true;
+        } else if local == "v" || local == "is" {
+            has_content = true;
+        }
+    }
+    if has_formula {
+        return Some(CellRichDecision::RefuseFormula);
+    }
+    if !has_content {
+        return None;
+    }
+    Some(CellRichDecision::WriteInlineRich)
+}
+
+/// A5: rewrite cell `cell` as `t="inlineStr"` holding ONE `<is>` with rich
+/// `<r>` runs built from `runs`.  The `r`/`s` attributes are preserved; any
+/// `<v>`/`<is>` children are REPLACED (the audit-V5 fix: the pre-A5 route
+/// APPENDED a second `<is>` beside the old content — schema-invalid, and
+/// openpyxl read the OLD value).  Returns false when no cell carries this
+/// reference (the caller then refuses — INV-2).
+fn convert_cell_to_inline_rich(
+    root: &mut XmlNode,
+    cell: &ElementId,
+    runs: &[gp_core::ir::CellRun],
+) -> bool {
+    if let XmlNode::Element {
+        name,
+        attributes,
+        children,
+        ..
+    } = root
+    {
+        if attributes
+            .get(&TagName::local("r"))
+            .is_some_and(|r| r == cell.as_str())
+        {
+            set_attr(attributes, "t", "inlineStr".to_string());
+            children.retain(|c| {
+                let local = node_local(c);
+                local != "v" && local != "is"
+            });
+            children.push(rich_is_element(&name.prefix, runs));
+            return true;
+        }
+        for child in children {
+            if convert_cell_to_inline_rich(child, cell, runs) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// A5: build the cell's single `<is>` element holding the op's runs as `<r>`
+/// children (CT_R: optional `<rPr>` then `<t>`).  Elements carry the host
+/// cell's namespace prefix.
+fn rich_is_element(prefix: &Option<String>, runs: &[gp_core::ir::CellRun]) -> XmlNode {
+    let children: Vec<XmlNode> = runs
+        .iter()
+        .map(|run| rich_run_element(prefix, run))
+        .collect();
+    XmlNode::Element {
+        name: mk_tag("is", prefix),
+        attributes: BTreeMap::new(),
+        namespaces: vec![],
+        children,
+        span: ByteSpan {
+            offset: 0,
+            length: 0,
+        },
+    }
+}
+
+/// A5: one `<r>` run — optional `<rPr>` (only when the run carries formatting)
+/// followed by `<t>` with the escaped run text.  `xml:space="preserve"` is set
+/// on any `<t>` whose text has leading/trailing whitespace (XML would otherwise
+/// strip it).
+fn rich_run_element(prefix: &Option<String>, run: &gp_core::ir::CellRun) -> XmlNode {
+    let mut children: Vec<XmlNode> = Vec::new();
+    if let Some(rpr) = rich_run_rpr(prefix, run) {
+        children.push(rpr);
+    }
+    let mut t_attrs: BTreeMap<TagName, String> = BTreeMap::new();
+    if !run.text.is_empty()
+        && (run.text.starts_with(char::is_whitespace) || run.text.ends_with(char::is_whitespace))
+    {
+        set_attr(&mut t_attrs, "xml:space", "preserve".to_string());
+    }
+    children.push(XmlNode::Element {
+        name: mk_tag("t", prefix),
+        attributes: t_attrs,
+        namespaces: vec![],
+        children: vec![XmlNode::Text {
+            text: escape_xml_text(&run.text),
+            span: ByteSpan {
+                offset: 0,
+                length: run.text.len(),
+            },
+        }],
+        span: ByteSpan {
+            offset: 0,
+            length: 0,
+        },
+    });
+    XmlNode::Element {
+        name: mk_tag("r", prefix),
+        attributes: BTreeMap::new(),
+        namespaces: vec![],
+        children,
+        span: ByteSpan {
+            offset: 0,
+            length: 0,
+        },
+    }
+}
+
+/// A5: the `<rPr>` for a run, or `None` when the run carries no formatting.
+/// Run-schema → rPr mapping (the [`gp_core::ir::CellRun`] schema is the
+/// contract): `bold` → `<b/>` / `<b val="0"/>`, `strikethrough` →
+/// `<strike/>` / `<strike val="0"/>`, `size` → `<sz val="…"/>`, `color`
+/// (6-digit RGB) → `<color rgb="00RRGGBB"/>` (openpyxl's ARGB convention).
+/// Element order follows CT_Font (b, strike, sz, color).  Italic and font name
+/// are NOT part of the run schema and are never emitted.
+fn rich_run_rpr(prefix: &Option<String>, run: &gp_core::ir::CellRun) -> Option<XmlNode> {
+    let mut rp_children: Vec<XmlNode> = Vec::new();
+    if let Some(bold) = run.bold {
+        rp_children.push(bool_prop_element(prefix, "b", bold));
+    }
+    if let Some(strike) = run.strikethrough {
+        rp_children.push(bool_prop_element(prefix, "strike", strike));
+    }
+    if let Some(size) = run.size {
+        let mut attrs: BTreeMap<TagName, String> = BTreeMap::new();
+        set_attr(&mut attrs, "val", format_xlsx_points(size));
+        rp_children.push(XmlNode::Element {
+            name: mk_tag("sz", prefix),
+            attributes: attrs,
+            namespaces: vec![],
+            children: vec![],
+            span: ByteSpan {
+                offset: 0,
+                length: 0,
+            },
+        });
+    }
+    if let Some(color) = run.color.as_deref() {
+        let mut attrs: BTreeMap<TagName, String> = BTreeMap::new();
+        set_attr(&mut attrs, "rgb", normalize_xlsx_color(color));
+        rp_children.push(XmlNode::Element {
+            name: mk_tag("color", prefix),
+            attributes: attrs,
+            namespaces: vec![],
+            children: vec![],
+            span: ByteSpan {
+                offset: 0,
+                length: 0,
+            },
+        });
+    }
+    if rp_children.is_empty() {
+        return None;
+    }
+    Some(XmlNode::Element {
+        name: mk_tag("rPr", prefix),
+        attributes: BTreeMap::new(),
+        namespaces: vec![],
+        children: rp_children,
+        span: ByteSpan {
+            offset: 0,
+            length: 0,
+        },
+    })
+}
+
+/// A5: a CT_BooleanProperty element — `<b/>` when true, `<b val="0"/>` when
+/// explicitly false (openpyxl reads both back; the `val="0"` form preserves
+/// the op's explicit-false intent instead of silently dropping it).
+fn bool_prop_element(prefix: &Option<String>, local: &str, value: bool) -> XmlNode {
+    let mut attrs: BTreeMap<TagName, String> = BTreeMap::new();
+    if !value {
+        set_attr(&mut attrs, "val", "0".to_string());
+    }
+    XmlNode::Element {
+        name: mk_tag(local, prefix),
+        attributes: attrs,
+        namespaces: vec![],
+        children: vec![],
+        span: ByteSpan {
+            offset: 0,
+            length: 0,
+        },
+    }
+}
+
+/// A5: format a point size for `<sz val>` — integral values print without a
+/// decimal (11.0 → "11"), fractional values use Rust's shortest round-trip
+/// representation (12.5 → "12.5").
+fn format_xlsx_points(size: f64) -> String {
+    if size.is_finite() && size.fract() == 0.0 {
+        format!("{}", size as i64)
+    } else {
+        format!("{}", size)
+    }
+}
+
+/// A5: normalize a CellRun color to the `<color rgb>` attribute value.  The
+/// run schema documents 6-digit RGB; openpyxl's own writer prefixes "00" (its
+/// ARGB convention) and its reader returns the 8-digit form, so a 6-digit
+/// input becomes "00"+rgb.  An already-8-digit hex value passes through; any
+/// other string is emitted verbatim (the schema does not constrain the value
+/// beyond being a string).
+fn normalize_xlsx_color(color: &str) -> String {
+    let all_hex = color.chars().all(|c| c.is_ascii_hexdigit());
+    if color.len() == 8 && all_hex {
+        color.to_string()
+    } else if color.len() == 6 && all_hex {
+        format!("00{color}")
+    } else {
+        color.to_string()
+    }
+}
+
+/// A2 (audit V1): repoint a shared-string cell's `<v>` text to `index`
+/// (the cell keeps `t="s"` — the `<v>` is an SST index, never literal
+/// text).  A `<v>` absent from the cell is inserted at the CT_Cell schema
+/// position (after any `<f>`, else first).  Returns false when no cell with
+/// this reference carries `t="s"` — callers treat that as an internal
+/// inconsistency between the two passes and refuse (INV-2).
+fn set_shared_string_cell_v(root: &mut XmlNode, cell: &ElementId, index: usize) -> bool {
+    if let XmlNode::Element {
+        name,
+        attributes,
+        children,
+        ..
+    } = root
+    {
+        if attributes
+            .get(&TagName::local("r"))
+            .is_some_and(|r| r == cell.as_str())
+            && attributes
+                .get(&TagName::local("t"))
+                .is_some_and(|t| t == "s")
+        {
+            let text = index.to_string();
+            match children.iter().position(|c| node_local(c) == "v") {
+                Some(i) => {
+                    if let XmlNode::Element { children: vc, .. } = &mut children[i] {
+                        vc.clear();
+                        vc.push(XmlNode::Text {
+                            text,
+                            span: ByteSpan {
+                                offset: 0,
+                                length: 1,
+                            },
+                        });
+                    }
+                }
+                None => {
+                    let pos = children
+                        .iter()
+                        .position(|c| node_local(c) == "f")
+                        .map(|i| i + 1)
+                        .unwrap_or(0);
+                    children.insert(
+                        pos,
+                        XmlNode::Element {
+                            name: mk_tag("v", &name.prefix),
+                            attributes: BTreeMap::new(),
+                            namespaces: vec![],
+                            children: vec![XmlNode::Text {
+                                text,
+                                span: ByteSpan {
+                                    offset: 0,
+                                    length: 1,
+                                },
+                            }],
+                            span: ByteSpan {
+                                offset: 0,
+                                length: 3,
+                            },
+                        },
+                    );
+                }
+            }
+            return true;
+        }
+        for child in children {
+            if set_shared_string_cell_v(child, cell, index) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 // ===========================================================================
 // Tests
 // ===========================================================================
@@ -6573,6 +8743,18 @@ fn build_table_xml(
 mod tests {
     use super::super::xlsx::test_fixtures;
     use super::*;
+
+    /// Decoded text of one part of a patched output package (A2 tests).
+    fn a2_part_str(pkg: &super::super::opc::OpcPackage, uri: &str) -> String {
+        String::from_utf8_lossy(
+            &pkg.parts
+                .iter()
+                .find(|p| p.uri == uri)
+                .unwrap_or_else(|| panic!("{uri} present in output"))
+                .data,
+        )
+        .into_owned()
+    }
 
     /// test_xlsx_writer_creates.
     #[test]
@@ -6591,5 +8773,1079 @@ mod tests {
         let writer = XlsxPatchWriter::new(&package, Vec::new());
         let result = writer.write();
         assert!(result.is_ok());
+    }
+
+    /// A2 (audit V1, supersedes A1's refusal test): `set_cell_value` on a
+    /// `t="s"` (shared-string) cell now WORKS — a new `<si>` is appended to
+    /// `xl/sharedStrings.xml` (uniqueCount bumped, `count` untouched: it
+    /// counts cell references, and a repoint changes none) and the cell's
+    /// `<v>` is repointed to the new index.  A1 refused this case (OOX-E-082)
+    /// because the pre-A1 route corrupted the workbook; A2 fixes the route,
+    /// so the honest outcome is a correct multi-part mutation.
+    #[test]
+    fn test_a2_shared_string_cell_updated() {
+        let pkg = test_fixtures::create_xlsx_with_formulas_and_merges();
+        let package = super::super::opc::parse_opc(&pkg).expect("should parse xlsx");
+        let op = PatchOp::SetCellValue {
+            cell: ElementId::from_str("A1"),
+            value: "world".to_string(),
+        };
+        let writer = XlsxPatchWriter::new(&package, vec![op]);
+        let pr = writer
+            .write()
+            .expect("t=\"s\" cell must be updated, not refused");
+        assert!(
+            !pr.diagnostics.iter().any(|d| d.severity == Severity::Error),
+            "unexpected diagnostics: {:?}",
+            pr.diagnostics
+        );
+        // Both parts are in the commit's changed set.
+        assert!(
+            pr.modified_parts
+                .iter()
+                .any(|u| u == "xl/worksheets/sheet1.xml"),
+            "sheet part must be reported changed: {:?}",
+            pr.modified_parts
+        );
+        assert!(
+            pr.modified_parts
+                .iter()
+                .any(|u| u == "xl/sharedStrings.xml"),
+            "sharedStrings part must be reported changed: {:?}",
+            pr.modified_parts
+        );
+        let out = super::super::opc::parse_opc(&pr.output).expect("output parses");
+        let sst = a2_part_str(&out, "xl/sharedStrings.xml");
+        // The new string is appended; the table grew 4 → 5 entries.
+        assert!(
+            sst.contains("<si><t>world</t></si>"),
+            "new <si> missing: {sst}"
+        );
+        assert!(sst.contains(r#"uniqueCount="5""#), "uniqueCount: {sst}");
+        // `count` counts t="s" cell references — a repoint changes none.
+        assert!(sst.contains(r#"count="4""#), "count must stay 4: {sst}");
+        assert_eq!(sst.matches("<si>").count(), 5, "si count: {sst}");
+        // The cell is repointed to the new index and keeps t="s".
+        let sheet = a2_part_str(&out, "xl/worksheets/sheet1.xml");
+        assert!(
+            sheet.contains(r#"<c r="A1" t="s"><v>4</v></c>"#),
+            "A1 must point at index 4: {sheet}"
+        );
+        // Untouched cells keep their indices (B1 still si 1 = "Header2").
+        assert!(
+            sheet.contains(r#"<c r="B1" t="s"><v>1</v></c>"#),
+            "B1 must be untouched: {sheet}"
+        );
+        // The numeric path is untouched.
+        assert!(
+            sheet.contains(r#"<c r="A2" t="n"><v>10</v></c>"#),
+            "numeric cell must be untouched: {sheet}"
+        );
+    }
+
+    /// A2: two `t="s"` cells in ONE batch get distinct SST indices (the doc
+    /// accumulates in the structural context; both ops never claim index N).
+    #[test]
+    fn test_a2_shared_string_batch_two_cells() {
+        let pkg = test_fixtures::create_xlsx_with_formulas_and_merges();
+        let package = super::super::opc::parse_opc(&pkg).expect("should parse xlsx");
+        let ops = vec![
+            PatchOp::SetCellValue {
+                cell: ElementId::from_str("A1"),
+                value: "first".to_string(),
+            },
+            PatchOp::SetCellValue {
+                cell: ElementId::from_str("B1"),
+                value: "second".to_string(),
+            },
+        ];
+        let writer = XlsxPatchWriter::new(&package, ops);
+        let pr = writer.write().expect("batch must apply");
+        let out = super::super::opc::parse_opc(&pr.output).expect("output parses");
+        let sst = a2_part_str(&out, "xl/sharedStrings.xml");
+        assert!(sst.contains("<si><t>first</t></si>"), "sst: {sst}");
+        assert!(sst.contains("<si><t>second</t></si>"), "sst: {sst}");
+        assert_eq!(sst.matches("<si>").count(), 6, "sst: {sst}");
+        assert!(sst.contains(r#"uniqueCount="6""#), "sst: {sst}");
+        let sheet = a2_part_str(&out, "xl/worksheets/sheet1.xml");
+        // A1 → index 4 ("first"), B1 → index 5 ("second"): distinct.
+        assert!(
+            sheet.contains(r#"<c r="A1" t="s"><v>4</v></c>"#),
+            "A1: {sheet}"
+        );
+        assert!(
+            sheet.contains(r#"<c r="B1" t="s"><v>5</v></c>"#),
+            "B1: {sheet}"
+        );
+    }
+
+    /// A2: a value with leading/trailing whitespace lands in an `<si>` whose
+    /// `<t>` carries `xml:space="preserve"` (Excel's own encoding).
+    #[test]
+    fn test_a2_shared_string_whitespace_preserved() {
+        let pkg = test_fixtures::create_xlsx_with_formulas_and_merges();
+        let package = super::super::opc::parse_opc(&pkg).expect("should parse xlsx");
+        let op = PatchOp::SetCellValue {
+            cell: ElementId::from_str("A1"),
+            value: " padded ".to_string(),
+        };
+        let writer = XlsxPatchWriter::new(&package, vec![op]);
+        let pr = writer.write().expect("must apply");
+        let out = super::super::opc::parse_opc(&pr.output).expect("output parses");
+        let sst = a2_part_str(&out, "xl/sharedStrings.xml");
+        assert!(
+            sst.contains(r#"<t xml:space="preserve"> padded </t>"#),
+            "whitespace value must keep xml:space=preserve: {sst}"
+        );
+    }
+
+    /// A2: the appended text is XML-escaped (& < >).
+    #[test]
+    fn test_a2_shared_string_escaping() {
+        let pkg = test_fixtures::create_xlsx_with_formulas_and_merges();
+        let package = super::super::opc::parse_opc(&pkg).expect("should parse xlsx");
+        let op = PatchOp::SetCellValue {
+            cell: ElementId::from_str("A1"),
+            value: "a & b <c>".to_string(),
+        };
+        let writer = XlsxPatchWriter::new(&package, vec![op]);
+        let pr = writer.write().expect("must apply");
+        let out = super::super::opc::parse_opc(&pr.output).expect("output parses");
+        let sst = a2_part_str(&out, "xl/sharedStrings.xml");
+        assert!(
+            sst.contains("<si><t>a &amp; b &lt;c&gt;</t></si>"),
+            "text must be escaped: {sst}"
+        );
+    }
+
+    /// A2 residual refusal: a `t="s"` cell in a workbook with NO
+    /// `xl/sharedStrings.xml` is a broken workbook — honest OOX-E-083
+    /// refusal (INV-2), never a silent corruption.
+    #[test]
+    fn test_a2_shared_string_missing_sst_refused() {
+        // Hand-built package: sheet1 has a t="s" cell, no SST part exists.
+        let cursor = std::io::Cursor::new(Vec::new());
+        let mut writer = zip::ZipWriter::new(cursor);
+        use std::io::Write;
+        writer
+            .start_file("[Content_Types].xml", test_fixtures::opts())
+            .unwrap();
+        writer
+            .write_all(
+                b"<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
+                  <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+                  <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+                  <Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>\
+                  <Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>\
+                  </Types>",
+            )
+            .unwrap();
+        writer
+            .start_file("_rels/.rels", test_fixtures::opts())
+            .unwrap();
+        writer
+            .write_all(
+                b"<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+                  <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>\
+                  </Relationships>",
+            )
+            .unwrap();
+        writer
+            .start_file("xl/workbook.xml", test_fixtures::opts())
+            .unwrap();
+        writer
+            .write_all(
+                b"<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+                  <sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets>\
+                  </workbook>",
+            )
+            .unwrap();
+        writer
+            .start_file("xl/_rels/workbook.xml.rels", test_fixtures::opts())
+            .unwrap();
+        writer
+            .write_all(
+                b"<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+                  <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>\
+                  </Relationships>",
+            )
+            .unwrap();
+        writer
+            .start_file("xl/worksheets/sheet1.xml", test_fixtures::opts())
+            .unwrap();
+        writer
+            .write_all(
+                b"<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+                  <sheetData><row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c></row></sheetData>\
+                  </worksheet>",
+            )
+            .unwrap();
+        let pkg = writer.finish().unwrap().into_inner();
+        let package = super::super::opc::parse_opc(&pkg).expect("should parse xlsx");
+        let op = PatchOp::SetCellValue {
+            cell: ElementId::from_str("A1"),
+            value: "world".to_string(),
+        };
+        let writer = XlsxPatchWriter::new(&package, vec![op]);
+        match writer.write() {
+            Ok(pr) => panic!(
+                "t=\"s\" cell without an SST part must be refused with OOX-E-083, got Ok: {:?}",
+                pr.diagnostics
+            ),
+            Err(diags) => assert!(
+                diags
+                    .iter()
+                    .any(|d| d.code == "OOX-E-083" && d.severity == Severity::Error),
+                "expected OOX-E-083 Error refusal, got: {:?}",
+                diags
+                    .iter()
+                    .map(|d| (&d.code, &d.message))
+                    .collect::<Vec<_>>()
+            ),
+        }
+    }
+
+    /// A2: the numeric/inlineStr span-mutation path is undisturbed — a
+    /// numeric cell edit produces NO sharedStrings mutation.
+    #[test]
+    fn test_a2_numeric_cell_path_untouched() {
+        let pkg = test_fixtures::create_xlsx_with_formulas_and_merges();
+        let package = super::super::opc::parse_opc(&pkg).expect("should parse xlsx");
+        let op = PatchOp::SetCellValue {
+            cell: ElementId::from_str("A2"),
+            value: "99".to_string(),
+        };
+        let writer = XlsxPatchWriter::new(&package, vec![op]);
+        let pr = writer.write().expect("numeric cell edit must apply");
+        assert!(
+            !pr.modified_parts
+                .iter()
+                .any(|u| u == "xl/sharedStrings.xml"),
+            "numeric edit must not touch the SST: {:?}",
+            pr.modified_parts
+        );
+        let out = super::super::opc::parse_opc(&pr.output).expect("output parses");
+        let sheet = a2_part_str(&out, "xl/worksheets/sheet1.xml");
+        assert!(sheet.contains("<v>99</v>"), "sheet: {sheet}");
+    }
+
+    /// A3: a minimal hand-built workbook carrying one cell of each type the
+    /// type matrix needs — A1 numeric (untyped), B1 inlineStr, C1 boolean,
+    /// D1 error, E1 formula-string (t="str", no `<f>`), F1 formula (cached
+    /// `<v>`), G1 empty.  No sharedStrings part (the `t="s"` path is covered
+    /// by the A2 tests against `create_xlsx_with_formulas_and_merges`).
+    fn type_matrix_package() -> super::super::opc::OpcPackage {
+        single_sheet_package(
+            b"<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+              <sheetData><row r=\"1\">\
+              <c r=\"A1\"><v>42</v></c>\
+              <c r=\"B1\" t=\"inlineStr\"><is><t>text</t></is></c>\
+              <c r=\"C1\" t=\"b\"><v>1</v></c>\
+              <c r=\"D1\" t=\"e\"><v>#DIV/0!</v></c>\
+              <c r=\"E1\" t=\"str\"><v>result</v></c>\
+              <c r=\"F1\"><f>SUM(A2:A3)</f><v>7</v></c>\
+              <c r=\"G1\"/>\
+              </row></sheetData>\
+              </worksheet>",
+        )
+    }
+
+    /// G1 (X1) fixture: a minimal single-worksheet package around the given
+    /// sheet1.xml bytes (Content_Types, package rels, workbook + rels).
+    fn single_sheet_package(sheet_xml: &[u8]) -> super::super::opc::OpcPackage {
+        let cursor = std::io::Cursor::new(Vec::new());
+        let mut writer = zip::ZipWriter::new(cursor);
+        use std::io::Write;
+        writer
+            .start_file("[Content_Types].xml", test_fixtures::opts())
+            .unwrap();
+        writer
+            .write_all(
+                b"<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
+                  <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+                  <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+                  <Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>\
+                  <Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>\
+                  </Types>",
+            )
+            .unwrap();
+        writer
+            .start_file("_rels/.rels", test_fixtures::opts())
+            .unwrap();
+        writer
+            .write_all(
+                b"<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+                  <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>\
+                  </Relationships>",
+            )
+            .unwrap();
+        writer
+            .start_file("xl/workbook.xml", test_fixtures::opts())
+            .unwrap();
+        writer
+            .write_all(
+                b"<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+                  <sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets>\
+                  </workbook>",
+            )
+            .unwrap();
+        writer
+            .start_file("xl/_rels/workbook.xml.rels", test_fixtures::opts())
+            .unwrap();
+        writer
+            .write_all(
+                b"<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+                  <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>\
+                  </Relationships>",
+            )
+            .unwrap();
+        writer
+            .start_file("xl/worksheets/sheet1.xml", test_fixtures::opts())
+            .unwrap();
+        writer.write_all(sheet_xml).unwrap();
+        let pkg = writer.finish().unwrap().into_inner();
+        super::super::opc::parse_opc(&pkg).expect("single-sheet package parses")
+    }
+
+    /// G1 (X1) fixture: A1 is a RICH inlineStr cell — `t="inlineStr"` with an
+    /// `<is>` carrying multiple `<r>` runs (the shape openpyxl writes for a
+    /// `CellRichText` value), with a style attr to prove preservation.  B1 is
+    /// a plain inlineStr (the ReplaceText path must stay undisturbed), C1 is
+    /// a formula cell (refusal must stay), D1 is an inlineStr with NO `<is>`
+    /// (honest refusal — content creation is out of scope).
+    fn rich_inlinestr_package() -> super::super::opc::OpcPackage {
+        single_sheet_package(
+            b"<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+              <sheetData><row r=\"1\">\
+              <c r=\"A1\" t=\"inlineStr\" s=\"7\"><is><r><rPr><b/></rPr><t>VIA-ID-A1</t></r><r><rPr><i/></rPr><t xml:space=\"preserve\"> red plain</t></r></is></c>\
+              <c r=\"B1\" t=\"inlineStr\"><is><t>text</t></is></c>\
+              <c r=\"C1\"><f>SUM(A2:A3)</f><v>7</v></c>\
+              <c r=\"D1\" t=\"inlineStr\"/>\
+              </row></sheetData>\
+              </worksheet>",
+        )
+    }
+
+    /// Apply a single `set_cell_value` to the type-matrix workbook and return
+    /// the re-parsed output package (panics with the diagnostics on refusal —
+    /// callers that expect refusal use the `…_refused` tests instead).
+    fn a3_apply(
+        package: &super::super::opc::OpcPackage,
+        cell: &str,
+        value: &str,
+    ) -> super::super::opc::OpcPackage {
+        let op = PatchOp::SetCellValue {
+            cell: ElementId::from_str(cell),
+            value: value.to_string(),
+        };
+        let pr = XlsxPatchWriter::new(package, vec![op])
+            .write()
+            .unwrap_or_else(|d| {
+                panic!(
+                    "set_cell_value({cell}, {value:?}) must apply, got: {:?}",
+                    d.iter().map(|x| &x.code).collect::<Vec<_>>()
+                )
+            });
+        super::super::opc::parse_opc(&pr.output).expect("output parses")
+    }
+
+    /// A3 core fix: a string value onto a numeric (untyped) cell converts it to
+    /// `t="inlineStr"` — never `<v>literal</v>` on a `t="n"` cell (the audit-V1
+    /// corruption class: openpyxl/Excel read an untyped `<v>` as a number).
+    #[test]
+    fn test_a3_numeric_cell_string_value_converts() {
+        let package = type_matrix_package();
+        let out = a3_apply(&package, "A1", "a & b <c>");
+        let sheet = a2_part_str(&out, "xl/worksheets/sheet1.xml");
+        assert!(
+            sheet.contains(r#"<c r="A1" t="inlineStr"><is><t>a &amp; b &lt;c&gt;</t></is></c>"#),
+            "A1 must become a loadable, escaped inlineStr: {sheet}"
+        );
+        assert!(!sheet.contains("<v>42</v>"), "stale numeric <v>: {sheet}");
+    }
+
+    /// A3: a numeric-looking value on a numeric cell keeps the numeric path
+    /// (ReplaceText `<v>`, no type change, no inlineStr).
+    #[test]
+    fn test_a3_numeric_cell_numeric_value_stays() {
+        let package = type_matrix_package();
+        let out = a3_apply(&package, "A1", "99");
+        let sheet = a2_part_str(&out, "xl/worksheets/sheet1.xml");
+        assert!(
+            sheet.contains(r#"<c r="A1"><v>99</v></c>"#),
+            "numeric value must stay numeric: {sheet}"
+        );
+        assert!(
+            !sheet.contains(r#"<c r="A1" t="inlineStr""#),
+            "must not convert: {sheet}"
+        );
+    }
+
+    /// A3: inlineStr cells splice their `<is><t>` text in place (no conversion).
+    #[test]
+    fn test_a3_inlinestr_cell_string_replaces() {
+        let package = type_matrix_package();
+        let out = a3_apply(&package, "B1", "new");
+        let sheet = a2_part_str(&out, "xl/worksheets/sheet1.xml");
+        assert!(
+            sheet.contains(r#"<c r="B1" t="inlineStr"><is><t>new</t></is></c>"#),
+            "inlineStr must splice in place: {sheet}"
+        );
+    }
+
+    /// G1 (X1): `set_cell_value` on a RICH inlineStr cell (`<is>` with `<r>`
+    /// runs) must replace the WHOLE `<is>` content with one plain run — never
+    /// splice only the first run's text and leave the stale formatting runs
+    /// behind (the read-back value would be the concatenation of the new text
+    /// and the leftover runs).
+    #[test]
+    fn test_g1_rich_inlinestr_whole_is_replaced() {
+        let package = rich_inlinestr_package();
+        let out = a3_apply(&package, "A1", "requested");
+        let sheet = a2_part_str(&out, "xl/worksheets/sheet1.xml");
+        assert!(
+            sheet.contains("<is><t>requested</t></is>"),
+            "whole <is> must become one plain run: {sheet}"
+        );
+        assert!(!sheet.contains("<r>"), "stale rich runs survived: {sheet}");
+        assert!(
+            !sheet.contains("red plain"),
+            "stale run text survived: {sheet}"
+        );
+        assert!(
+            sheet.contains(r#"t="inlineStr""#),
+            "cell must stay inlineStr: {sheet}"
+        );
+        assert!(
+            sheet.contains(r#"s="7""#),
+            "style attr must be preserved: {sheet}"
+        );
+        // Untouched cells survive.
+        assert!(sheet.contains(r#"<c r="B1" t="inlineStr"><is><t>text</t></is></c>"#));
+    }
+
+    /// G1 (X1): the plain-inlineStr splice path is undisturbed by the rich-run
+    /// detection (byte-identical in-place ReplaceText, no conversion churn).
+    #[test]
+    fn test_g1_plain_inlinestr_still_splices() {
+        let package = rich_inlinestr_package();
+        let out = a3_apply(&package, "B1", "new");
+        let sheet = a2_part_str(&out, "xl/worksheets/sheet1.xml");
+        assert!(
+            sheet.contains(r#"<c r="B1" t="inlineStr"><is><t>new</t></is></c>"#),
+            "plain inlineStr must still splice in place: {sheet}"
+        );
+    }
+
+    /// G1 (X1) edges: a formula cell is still refused (OOX-E-084) and an
+    /// inlineStr cell with NO `<is>` content is still an honest refusal
+    /// (OOX-E-081 — content creation is out of scope).
+    #[test]
+    fn test_g1_rich_inlinestr_edges_refuse_honestly() {
+        let package = rich_inlinestr_package();
+        for (cell, code) in [("C1", "OOX-E-084"), ("D1", "OOX-E-081")] {
+            let op = PatchOp::SetCellValue {
+                cell: ElementId::from_str(cell),
+                value: "x".to_string(),
+            };
+            let result = XlsxPatchWriter::new(&package, vec![op]).write();
+            match result {
+                Ok(pr) => panic!(
+                    "set_cell_value({cell}) must be refused with {code}, got Ok: {:?}",
+                    pr.diagnostics
+                ),
+                Err(diags) => assert!(
+                    diags
+                        .iter()
+                        .any(|d| d.code == code && d.severity == Severity::Error),
+                    "expected {code} for {cell}, got: {:?}",
+                    diags.iter().map(|d| &d.code).collect::<Vec<_>>()
+                ),
+            }
+        }
+    }
+
+    /// A3: a boolean cell keeps `t="b"` for a valid 0/1 value.
+    #[test]
+    fn test_a3_bool_cell_valid_value_stays() {
+        let package = type_matrix_package();
+        let out = a3_apply(&package, "C1", "0");
+        let sheet = a2_part_str(&out, "xl/worksheets/sheet1.xml");
+        assert!(
+            sheet.contains(r#"<c r="C1" t="b"><v>0</v></c>"#),
+            "boolean 0 must stay t=\"b\": {sheet}"
+        );
+    }
+
+    /// A3: a non-boolean value on a boolean cell converts to inlineStr.
+    #[test]
+    fn test_a3_bool_cell_string_value_converts() {
+        let package = type_matrix_package();
+        let out = a3_apply(&package, "C1", "yes");
+        let sheet = a2_part_str(&out, "xl/worksheets/sheet1.xml");
+        assert!(
+            sheet.contains(r#"<c r="C1" t="inlineStr"><is><t>yes</t></is></c>"#),
+            "boolean cell with a string must convert: {sheet}"
+        );
+    }
+
+    /// A3: an error cell keeps `t="e"` for a valid ECMA-376 error literal.
+    #[test]
+    fn test_a3_error_cell_literal_stays() {
+        let package = type_matrix_package();
+        let out = a3_apply(&package, "D1", "#N/A");
+        let sheet = a2_part_str(&out, "xl/worksheets/sheet1.xml");
+        assert!(
+            sheet.contains(r#"<c r="D1" t="e"><v>#N/A</v></c>"#),
+            "error literal must stay t=\"e\": {sheet}"
+        );
+    }
+
+    /// A3: a non-error value on an error cell converts to inlineStr.
+    #[test]
+    fn test_a3_error_cell_string_value_converts() {
+        let package = type_matrix_package();
+        let out = a3_apply(&package, "D1", "oops");
+        let sheet = a2_part_str(&out, "xl/worksheets/sheet1.xml");
+        assert!(
+            sheet.contains(r#"<c r="D1" t="inlineStr"><is><t>oops</t></is></c>"#),
+            "error cell with a string must convert: {sheet}"
+        );
+    }
+
+    /// A3: a t="str" cell (string result, no formula) splices any value into
+    /// its `<v>` — the type already accepts strings.
+    #[test]
+    fn test_a3_str_cell_string_replaces() {
+        let package = type_matrix_package();
+        let out = a3_apply(&package, "E1", "new");
+        let sheet = a2_part_str(&out, "xl/worksheets/sheet1.xml");
+        assert!(
+            sheet.contains(r#"<c r="E1" t="str"><v>new</v></c>"#),
+            "t=\"str\" must splice in place: {sheet}"
+        );
+    }
+
+    /// A3: a formula cell is refused (OOX-E-084) — replacing its cached `<v>`
+    /// would silently contradict the formula (INV-2), never a silent corruption.
+    #[test]
+    fn test_a3_formula_cell_refused() {
+        let package = type_matrix_package();
+        let op = PatchOp::SetCellValue {
+            cell: ElementId::from_str("F1"),
+            value: "x".to_string(),
+        };
+        match XlsxPatchWriter::new(&package, vec![op]).write() {
+            Ok(pr) => panic!(
+                "formula cell must be refused with OOX-E-084, got Ok: {:?}",
+                pr.diagnostics
+            ),
+            Err(diags) => assert!(
+                diags
+                    .iter()
+                    .any(|d| d.code == "OOX-E-084" && d.severity == Severity::Error),
+                "expected OOX-E-084 Error refusal, got: {:?}",
+                diags
+                    .iter()
+                    .map(|d| (&d.code, &d.message))
+                    .collect::<Vec<_>>()
+            ),
+        }
+    }
+
+    /// A3: an empty `<c/>` is refused (OOX-E-081) — cell creation is out of
+    /// scope; the A1 honest-refusal behavior is preserved.
+    #[test]
+    fn test_a3_empty_cell_refused() {
+        let package = type_matrix_package();
+        let op = PatchOp::SetCellValue {
+            cell: ElementId::from_str("G1"),
+            value: "x".to_string(),
+        };
+        match XlsxPatchWriter::new(&package, vec![op]).write() {
+            Ok(pr) => panic!(
+                "empty cell must be refused with OOX-E-081, got Ok: {:?}",
+                pr.diagnostics
+            ),
+            Err(diags) => assert!(
+                diags
+                    .iter()
+                    .any(|d| d.code == "OOX-E-081" && d.severity == Severity::Error),
+                "expected OOX-E-081 Error refusal, got: {:?}",
+                diags
+                    .iter()
+                    .map(|d| (&d.code, &d.message))
+                    .collect::<Vec<_>>()
+            ),
+        }
+    }
+
+    /// A3: a converted cell's value is XML-escaped and keeps
+    /// `xml:space="preserve"` when it carries leading/trailing whitespace.
+    #[test]
+    fn test_a3_conversion_escaping_and_whitespace() {
+        let package = type_matrix_package();
+        let out = a3_apply(&package, "A1", " pad & <x> ");
+        let sheet = a2_part_str(&out, "xl/worksheets/sheet1.xml");
+        assert!(
+            sheet.contains(r#"<t xml:space="preserve"> pad &amp; &lt;x&gt; </t>"#),
+            "converted value must be escaped + whitespace-preserved: {sheet}"
+        );
+    }
+
+    /// A3: `parses_as_xlsx_number` is strict — the decided answers for the
+    /// ambiguous forms the task calls out ("1e5", "0x10", " 12 ").
+    #[test]
+    fn test_a3_number_parse_strictness() {
+        assert!(parses_as_xlsx_number("42"));
+        assert!(parses_as_xlsx_number("3.14"));
+        assert!(parses_as_xlsx_number("-3"));
+        assert!(parses_as_xlsx_number("1e5")); // scientific notation: valid <v>
+        assert!(parses_as_xlsx_number(".5"));
+        assert!(!parses_as_xlsx_number("0x10")); // hex: not an Excel <v> number
+        assert!(!parses_as_xlsx_number(" 12 ")); // whitespace: not a bare <v> number
+        assert!(!parses_as_xlsx_number("12 "));
+        assert!(!parses_as_xlsx_number("1,000"));
+        assert!(!parses_as_xlsx_number("inf"));
+        assert!(!parses_as_xlsx_number("NaN"));
+        assert!(!parses_as_xlsx_number(""));
+        assert!(!parses_as_xlsx_number("a & b"));
+    }
+
+    // =========================================================================
+    // A11 (OD3-B): inspect-emitted id addressing — native ref FIRST, then the
+    // mirrored id index; a genuinely unknown id refuses with OOX-E-081 (A1
+    // doctrine).  The V15 defect: `inspect` emits content-hash cell ids but
+    // the write routes matched only the native `r` attribute, so an
+    // inspect-emitted id silently no-oped (pre-A1) / refused (post-A1).
+    // =========================================================================
+
+    /// The index key for a fixture cell must equal the id ir_convert's
+    /// `build_cell_node` computes — i.e. EXACTLY what `inspect` emits.  The
+    /// expected id is recomputed here INDEPENDENTLY of the index walk (the
+    /// same `ElementId::derive("sheet_cell", &[&tag], &cell_struct)` call the
+    /// converter makes, over the reader's SheetCell struct) — this is the
+    /// derivation the lead flagged: the reader's own `SheetCell.id` field
+    /// hashes a DIFFERENT string and would never match.
+    #[test]
+    fn test_a11_index_keys_match_ir_convert_derivation() {
+        let pkg = test_fixtures::create_xlsx_simple();
+        let package = super::super::opc::parse_opc(&pkg).expect("should parse xlsx");
+        let index = CellIdIndex::build(&package);
+        assert!(!index.map.is_empty(), "index must not be empty");
+
+        // Independent recomputation of the cell:0,0 id (mirrors
+        // ir_convert::build_cell_node exactly).
+        let result = super::super::xlsx::read_xlsx(&package).expect("read_xlsx");
+        let ss: gp_core::ir::Spreadsheet =
+            serde_json::from_slice(&result.ir).expect("IR deserializes");
+        let cell = &ss.sheets[0].rows[0].cells[0];
+        assert_eq!((cell.row, cell.col), (0, 0));
+        let expected_id = ElementId::derive(
+            "sheet_cell",
+            &[&format!("cell:{},{}", cell.row, cell.col)],
+            cell,
+        );
+
+        let entry = index
+            .map
+            .get(expected_id.as_str())
+            .unwrap_or_else(|| panic!("index must hold the ir_convert-derived id {expected_id:?}"));
+        assert_eq!(entry.0, "Sheet1");
+        assert_eq!(entry.1, "A1");
+        // The reader's own SheetCell.id field does NOT match (the subtlety):
+        assert_ne!(cell.id.as_str(), expected_id.as_str());
+    }
+
+    /// V15 acceptance: `set_cell_value` with an inspect-emitted id edits the
+    /// CORRECT cell (the one the id points at), through the same routes a
+    /// native ref uses.
+    #[test]
+    fn test_a11_id_addressed_set_cell_value() {
+        let pkg = test_fixtures::create_xlsx_simple();
+        let package = super::super::opc::parse_opc(&pkg).expect("should parse xlsx");
+        let index = CellIdIndex::build(&package);
+        let (id, (sheet, native)) = index
+            .map
+            .iter()
+            .find(|(_, (_, n))| n == "A1")
+            .expect("A1 must be indexed");
+        assert_eq!(sheet, "Sheet1");
+
+        let op = PatchOp::SetCellValue {
+            cell: ElementId::from_str(id),
+            value: "7".to_string(),
+        };
+        let pr = XlsxPatchWriter::new(&package, vec![op])
+            .write()
+            .expect("id-addressed set_cell_value must apply");
+        assert!(
+            !pr.diagnostics.iter().any(|d| d.severity == Severity::Error),
+            "unexpected diagnostics: {:?}",
+            pr.diagnostics
+        );
+        let out = super::super::opc::parse_opc(&pr.output).expect("output parses");
+        let sheet_xml = a2_part_str(&out, "xl/worksheets/sheet1.xml");
+        assert!(
+            sheet_xml.contains(r#"<c r="A1" t="n"><v>7</v></c>"#),
+            "A1 must hold the new value: {sheet_xml}"
+        );
+        // Untouched cells survive.
+        assert!(
+            sheet_xml.contains(r#"<c r="A2" t="n"><v>100</v></c>"#),
+            "A2 must be untouched: {sheet_xml}"
+        );
+    }
+
+    /// Regression: the native-ref scheme is UNDISTURBED (OD3-B keeps "A1"
+    /// canonical).
+    #[test]
+    fn test_a11_native_ref_regression() {
+        let pkg = test_fixtures::create_xlsx_simple();
+        let package = super::super::opc::parse_opc(&pkg).expect("should parse xlsx");
+        let op = PatchOp::SetCellValue {
+            cell: ElementId::from_str("A1"),
+            value: "8".to_string(),
+        };
+        let pr = XlsxPatchWriter::new(&package, vec![op])
+            .write()
+            .expect("native-ref set_cell_value must apply");
+        let out = super::super::opc::parse_opc(&pr.output).expect("output parses");
+        let sheet_xml = a2_part_str(&out, "xl/worksheets/sheet1.xml");
+        assert!(
+            sheet_xml.contains(r#"<c r="A1" t="n"><v>8</v></c>"#),
+            "A1 must hold the new value: {sheet_xml}"
+        );
+    }
+
+    /// A11 pairs with A1: a GENUINELY unknown id still refuses honestly
+    /// (OOX-E-081) — no sidecar, no silent no-op.
+    #[test]
+    fn test_a11_unknown_id_refused() {
+        let pkg = test_fixtures::create_xlsx_simple();
+        let package = super::super::opc::parse_opc(&pkg).expect("should parse xlsx");
+        let op = PatchOp::SetCellValue {
+            cell: ElementId::from_str("id-deadbeef"),
+            value: "x".to_string(),
+        };
+        let result = XlsxPatchWriter::new(&package, vec![op]).write();
+        let diags: Vec<Diagnostic> = match result {
+            Ok(pr) => panic!(
+                "unknown id must be refused, got Ok: {:?}",
+                pr.changed_element_ids
+            ),
+            Err(d) => d,
+        };
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.code == "OOX-E-081" && d.severity == Severity::Error),
+            "expected OOX-E-081 Error refusal, got: {:?}",
+            diags.iter().map(|d| &d.code).collect::<Vec<_>>()
+        );
+    }
+
+    /// A minimal single-sheet package WITH a styles.xml (for the
+    /// id-addressed set_cell_style test).
+    fn a11_styled_package() -> super::super::opc::OpcPackage {
+        let cursor = std::io::Cursor::new(Vec::new());
+        let mut writer = zip::ZipWriter::new(cursor);
+        use std::io::Write;
+        writer
+            .start_file("[Content_Types].xml", test_fixtures::opts())
+            .unwrap();
+        writer
+            .write_all(
+                b"<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
+                  <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+                  <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+                  <Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>\
+                  <Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>\
+                  <Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>\
+                  </Types>",
+            )
+            .unwrap();
+        writer
+            .start_file("_rels/.rels", test_fixtures::opts())
+            .unwrap();
+        writer
+            .write_all(
+                b"<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+                  <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>\
+                  </Relationships>",
+            )
+            .unwrap();
+        writer
+            .start_file("xl/workbook.xml", test_fixtures::opts())
+            .unwrap();
+        writer
+            .write_all(
+                b"<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+                  <sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets>\
+                  </workbook>",
+            )
+            .unwrap();
+        writer
+            .start_file("xl/_rels/workbook.xml.rels", test_fixtures::opts())
+            .unwrap();
+        writer
+            .write_all(
+                b"<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+                  <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>\
+                  <Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>\
+                  </Relationships>",
+            )
+            .unwrap();
+        writer
+            .start_file("xl/styles.xml", test_fixtures::opts())
+            .unwrap();
+        writer
+            .write_all(
+                b"<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+                  <fonts count=\"1\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts>\
+                  <fills count=\"2\"><fill><patternFill/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills>\
+                  <borders count=\"1\"><border/></borders>\
+                  <cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>\
+                  <cellXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/></cellXfs>\
+                  </styleSheet>",
+            )
+            .unwrap();
+        writer
+            .start_file("xl/worksheets/sheet1.xml", test_fixtures::opts())
+            .unwrap();
+        writer
+            .write_all(
+                b"<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+                  <sheetData><row r=\"1\"><c r=\"A1\" t=\"n\"><v>42</v></c></row></sheetData>\
+                  </worksheet>",
+            )
+            .unwrap();
+        let pkg = writer.finish().unwrap().into_inner();
+        super::super::opc::parse_opc(&pkg).expect("styled package parses")
+    }
+
+    /// The id scheme reaches the shared resolution: set_cell_style with an
+    /// inspect-emitted id applies the style to the RIGHT cell.
+    #[test]
+    fn test_a11_id_addressed_set_cell_style() {
+        let package = a11_styled_package();
+        let index = CellIdIndex::build(&package);
+        let id = index
+            .map
+            .iter()
+            .find(|(_, (_, n))| n == "A1")
+            .map(|(i, _)| i.clone())
+            .expect("A1 must be indexed");
+
+        let op = PatchOp::SetCellStyle {
+            cell_ref: id,
+            font_color: None,
+            fill_color: None,
+            bold: Some(true),
+            italic: None,
+            number_format: None,
+            border: None,
+        };
+        let pr = XlsxPatchWriter::new(&package, vec![op])
+            .write()
+            .expect("id-addressed set_cell_style must apply");
+        let out = super::super::opc::parse_opc(&pr.output).expect("output parses");
+        let sheet_xml = a2_part_str(&out, "xl/worksheets/sheet1.xml");
+        // The cell gained an s= pointing at the new bold xf (index 1).
+        assert!(
+            sheet_xml.contains(r#"<c r="A1" s="1""#),
+            "A1 must carry the new style: {sheet_xml}"
+        );
+        let styles = a2_part_str(&out, "xl/styles.xml");
+        assert!(
+            styles.contains("<b/>"),
+            "bold must be in the new font: {styles}"
+        );
+    }
+
+    /// A two-sheet package: Sheet1 A1=1 (numeric), Data B2=2 (numeric).
+    fn a11_two_sheet_package() -> super::super::opc::OpcPackage {
+        let cursor = std::io::Cursor::new(Vec::new());
+        let mut writer = zip::ZipWriter::new(cursor);
+        use std::io::Write;
+        writer
+            .start_file("[Content_Types].xml", test_fixtures::opts())
+            .unwrap();
+        writer
+            .write_all(
+                b"<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
+                  <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+                  <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+                  <Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>\
+                  <Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>\
+                  <Override PartName=\"/xl/worksheets/sheet2.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>\
+                  <Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>\
+                  </Types>",
+            )
+            .unwrap();
+        writer
+            .start_file("_rels/.rels", test_fixtures::opts())
+            .unwrap();
+        writer
+            .write_all(
+                b"<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+                  <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>\
+                  </Relationships>",
+            )
+            .unwrap();
+        writer
+            .start_file("xl/workbook.xml", test_fixtures::opts())
+            .unwrap();
+        writer
+            .write_all(
+                b"<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+                  <sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/><sheet name=\"Data\" sheetId=\"2\" r:id=\"rId2\"/></sheets>\
+                  </workbook>",
+            )
+            .unwrap();
+        writer
+            .start_file("xl/_rels/workbook.xml.rels", test_fixtures::opts())
+            .unwrap();
+        writer
+            .write_all(
+                b"<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+                  <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>\
+                  <Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet2.xml\"/>\
+                  <Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>\
+                  </Relationships>",
+            )
+            .unwrap();
+        writer
+            .start_file("xl/styles.xml", test_fixtures::opts())
+            .unwrap();
+        writer
+            .write_all(
+                b"<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+                  <fonts count=\"1\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts>\
+                  <fills count=\"2\"><fill><patternFill/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills>\
+                  <borders count=\"1\"><border/></borders>\
+                  <cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>\
+                  <cellXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/></cellXfs>\
+                  </styleSheet>",
+            )
+            .unwrap();
+        writer
+            .start_file("xl/worksheets/sheet1.xml", test_fixtures::opts())
+            .unwrap();
+        writer
+            .write_all(
+                b"<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+                  <sheetData><row r=\"1\"><c r=\"A1\" t=\"n\"><v>1</v></c></row></sheetData>\
+                  </worksheet>",
+            )
+            .unwrap();
+        writer
+            .start_file("xl/worksheets/sheet2.xml", test_fixtures::opts())
+            .unwrap();
+        writer
+            .write_all(
+                b"<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+                  <sheetData><row r=\"2\"><c r=\"B2\" t=\"n\"><v>2</v></c></row></sheetData>\
+                  </worksheet>",
+            )
+            .unwrap();
+        let pkg = writer.finish().unwrap().into_inner();
+        super::super::opc::parse_opc(&pkg).expect("two-sheet package parses")
+    }
+
+    /// The index carries the cell's OWN sheet: an id pointing at a
+    /// non-first-sheet cell must edit THAT cell (the set_cell_value route
+    /// scans all parts; the first-sheet-only routes must target the id's
+    /// sheet, never silently the first sheet's same ref).
+    #[test]
+    fn test_a11_id_targets_own_sheet() {
+        let package = a11_two_sheet_package();
+        let index = CellIdIndex::build(&package);
+        let (id, (sheet, native)) = index
+            .map
+            .iter()
+            .find(|(_, (_, n))| n == "B2")
+            .expect("B2 must be indexed");
+        assert_eq!(sheet, "Data");
+
+        // set_cell_value via the Data!B2 id → Data sheet, B2 cell.
+        let op = PatchOp::SetCellValue {
+            cell: ElementId::from_str(id),
+            value: "20".to_string(),
+        };
+        let pr = XlsxPatchWriter::new(&package, vec![op])
+            .write()
+            .expect("id-addressed set_cell_value must apply");
+        let out = super::super::opc::parse_opc(&pr.output).expect("output parses");
+        let sheet2 = a2_part_str(&out, "xl/worksheets/sheet2.xml");
+        assert!(
+            sheet2.contains(r#"<c r="B2" t="n"><v>20</v></c>"#),
+            "Data!B2 must hold the new value: {sheet2}"
+        );
+        let sheet1 = a2_part_str(&out, "xl/worksheets/sheet1.xml");
+        assert!(
+            sheet1.contains(r#"<c r="A1" t="n"><v>1</v></c>"#),
+            "Sheet1 must be untouched: {sheet1}"
+        );
+
+        // set_cell_style via the same id → the op targets the Data sheet
+        // (the id's sheet), NOT the first sheet: the s= lands on Data!B2,
+        // and Sheet1 (which has no B2) stays byte-untouched.
+        let op2 = PatchOp::SetCellStyle {
+            cell_ref: id.clone(),
+            font_color: None,
+            fill_color: None,
+            bold: Some(true),
+            italic: None,
+            number_format: None,
+            border: None,
+        };
+        let pr2 = XlsxPatchWriter::new(&package, vec![op2])
+            .write()
+            .expect("id-addressed set_cell_style must apply");
+        let out2 = super::super::opc::parse_opc(&pr2.output).expect("output parses");
+        let sheet2 = a2_part_str(&out2, "xl/worksheets/sheet2.xml");
+        assert!(
+            sheet2.contains(r#"<c r="B2" s="1""#),
+            "Data!B2 must carry the new style: {sheet2}"
+        );
+        let sheet1 = a2_part_str(&out2, "xl/worksheets/sheet1.xml");
+        assert!(
+            !sheet1.contains("s=\"1\""),
+            "Sheet1 must be untouched: {sheet1}"
+        );
+    }
+
+    /// Perf guard: the index is built ONLY for batches carrying id-shaped
+    /// cell addresses — a ref-only batch pays no workbook re-parse.
+    #[test]
+    fn test_a11_index_lazy_for_ref_only_batches() {
+        let pkg = test_fixtures::create_xlsx_simple();
+        let package = super::super::opc::parse_opc(&pkg).expect("should parse xlsx");
+        let ref_ops = vec![PatchOp::SetCellValue {
+            cell: ElementId::from_str("A1"),
+            value: "7".to_string(),
+        }];
+        let index = CellIdIndex::maybe_for_ops(&package, &ref_ops);
+        assert!(
+            index.map.is_empty(),
+            "ref-only batch must not build the index"
+        );
+
+        let id = CellIdIndex::build(&package)
+            .map
+            .keys()
+            .next()
+            .cloned()
+            .expect("index non-empty");
+        let id_ops = vec![PatchOp::SetCellValue {
+            cell: ElementId::from_str(&id),
+            value: "7".to_string(),
+        }];
+        let index = CellIdIndex::maybe_for_ops(&package, &id_ops);
+        assert!(
+            !index.map.is_empty(),
+            "id-addressed batch must build the index"
+        );
     }
 }

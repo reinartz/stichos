@@ -509,6 +509,11 @@ fn add_manifest_entry(content: &str, path: &str) -> String {
 fn resolve_media_type(path: &str) -> &str {
     if path == "mimetype" {
         "application/vnd.oasis.opendocument.text"
+    } else if path == "meta.xml" {
+        // ODF 1.2 §3.3: the metadata part carries its own media type
+        // (the B1/C2 core-props create path Adds it; pandoc/LibreOffice
+        // write the same).
+        "application/vnd.oasis.opendocument.meta+xml"
     } else if path.ends_with(".xml") {
         "text/xml"
     } else if path.ends_with(".png") {

@@ -87,15 +87,17 @@ fn create_document_engine(
 ) -> Result<CreationResult, Vec<Diagnostic>> {
     match (source, target) {
         (CreateSource::Markdown { .. } | CreateSource::Html { .. }, CreateTarget::Docx) => {
-            create_via_pandoc(source, "docx", reference_doc, store)
+            // C2: properties ride along — pandoc's empty docProps elements
+            // are surgically filled (and refusals are honest, never silent).
+            create_via_pandoc(source, "docx", reference_doc, properties, store)
         }
         (CreateSource::Markdown { .. } | CreateSource::Html { .. }, CreateTarget::Odt) => {
-            create_via_pandoc(source, "odt", reference_doc, store)
+            create_via_pandoc(source, "odt", reference_doc, properties, store)
         }
         (CreateSource::Html { .. }, CreateTarget::Pdf) => create_via_chromium(source, store),
         (CreateSource::Markdown { .. }, CreateTarget::Pdf) => {
             // Pandoc→pdf (needs LaTeX) with fallback: chromium(html→pdf) → LibreOffice(→odt→pdf)
-            create_via_pandoc(source, "pdf", reference_doc, store)
+            create_via_pandoc(source, "pdf", reference_doc, properties, store)
         }
         (CreateSource::Typst { .. }, CreateTarget::Pdf) => {
             create_via_typst(source, reference_doc, store)
@@ -114,6 +116,12 @@ fn create_document_engine(
         }
         (CreateSource::Presentation { .. }, CreateTarget::Pptx) => {
             create_via_pptx(source, reference_doc, properties, store)
+        }
+        // A3 (workplan 2026-12-30): the W2 table import routes into the
+        // native pptx writer — the csv/markdown-table grid becomes a real
+        // slide table (one slide per sheet; header row first, firstRow flag).
+        (CreateSource::Csv { .. } | CreateSource::MarkdownTable { .. }, CreateTarget::Pptx) => {
+            create_via_pptx_table(source, reference_doc, properties, store)
         }
         (CreateSource::Presentation { .. }, CreateTarget::Odp) => {
             create_via_odp(source, properties, store)
@@ -135,6 +143,7 @@ fn create_via_pandoc(
     source: &CreateSource,
     target_format: &str,
     reference_doc: Option<&[u8]>,
+    properties: Option<&Properties>,
     store: Option<&mut ContentStore>,
 ) -> Result<CreationResult, Vec<Diagnostic>> {
     let source_format = source.format_name();
@@ -191,6 +200,39 @@ fn create_via_pandoc(
     // Normal path: pandoc→pdf directly (with LaTeX) or pandoc→non-pdf
     let bytes = PandocEngine::convert_to(content, source_format, target_format, reference_doc)?;
 
+    // C2 (audit V14/C14): apply requested document properties to pandoc's
+    // docx output.  Pandoc emits EMPTY `<dc:title>`/`<dc:creator>` elements
+    // and silently dropped `create --creator/--title/...` — the surgery
+    // merges the requested terms into docProps/core.xml (and
+    // --company/--manager into docProps/app.xml) and REFUSES (OOX-E-090)
+    // rather than dropping metadata again.  Non-docx pandoc targets have no
+    // OPC document-properties surface: an honest ENG-W-012 warning rides the
+    // result instead of a silent drop (odt meta.xml is a separate tranche).
+    let mut extra_diags: Vec<Diagnostic> = Vec::new();
+    let mut bytes = bytes;
+    if let Some(props) = properties {
+        let wants_core =
+            adapters_ooxml::core_props::CorePropsPatch::from_properties(props).has_core_fields();
+        let wants_app = props.company.is_some() || props.manager.is_some();
+        if target_format == "docx" {
+            if wants_core || wants_app {
+                bytes = adapters_ooxml::core_props::patch_created_docx(&bytes, props)?;
+            }
+        } else if wants_core || wants_app {
+            extra_diags.push(Diagnostic::new(
+                "ENG-W-012",
+                Severity::Warning,
+                format!(
+                    "create: requested document properties were NOT applied — \
+                     the pandoc→{} route has no document-properties write \
+                     surface (odt meta.xml is out of scope; pdf has no OPC \
+                     core properties)",
+                    target_format
+                ),
+            ));
+        }
+    }
+
     // Store in content-addressed store (skip when dry_run)
     let mime_type = match target_format {
         "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -239,7 +281,7 @@ fn create_via_pandoc(
 
     Ok(CreationResult {
         response,
-        diagnostics: vec![],
+        diagnostics: extra_diags,
     })
 }
 
@@ -501,6 +543,17 @@ fn create_via_pptx(
         )]
     })?;
 
+    create_pptx_from_presentation(presentation, source, template, properties, store)
+}
+
+/// Shared pptx creation tail: write the package, carry template parts, store.
+fn create_pptx_from_presentation(
+    presentation: gp_core::ir::Presentation,
+    source: &CreateSource,
+    template: Option<&[u8]>,
+    properties: Option<&Properties>,
+    store: Option<&mut ContentStore>,
+) -> Result<CreationResult, Vec<Diagnostic>> {
     // Create pptx from IR
     let mut bytes =
         adapters_ooxml::create_pptx::create_minimal_pptx_with_properties(&presentation, properties)
@@ -550,6 +603,200 @@ fn create_via_pptx(
         response,
         diagnostics: vec![],
     })
+}
+
+// ===========================================================================
+// A3 (workplan 2026-12-30): CSV/markdown-table → pptx slide table
+// ===========================================================================
+
+/// Create a pptx from a csv/markdown-table source (the A3 mapping).
+///
+/// The W2 table import parses the source into a `Spreadsheet` IR; each sheet
+/// becomes ONE slide carrying the sheet's grid as a real DrawingML table
+/// (`a:tbl` inside a `p:graphicFrame` — python-pptx reads
+/// `GraphicFrame.table` with the row/col counts and cell texts).  Semantics,
+/// chosen consistent with the xlsx/ods routes:
+///
+/// - **Header row first**: the import marks row 0 as the header
+///   (`style_name: "header"`; xlsx keeps it as data row 0 + freeze pane), so
+///   the table's first row IS the header row and the table carries
+///   `firstRow="1"` (`bandRow="1"`).  Nothing is dropped or re-ordered.
+/// - **One slide per sheet**: markdown-table sources with several pipe
+///   tables produce several slides — nothing the import parsed is silently
+///   dropped.  Sheet names are not carried (stichos slides carry no name
+///   surface); slide N holds table N.
+/// - **Delimiter sniffing**: `table_import::parse_csv` picks comma vs tab
+///   from the first line (tabs and no commas → tab) — one sniff shared by
+///   the xlsx/ods/pptx routes.
+/// - **Empty input refuses** (ENG-E-021, "CSV input is empty") — the
+///   csv/tsv→pptx path can never silently produce a 0-row deck.  The same
+///   holds for a source whose fields are ALL empty: the import drops empty
+///   values, so such a sheet carries no cells and no slide, and a source
+///   with no cell data at all refuses ENG-E-021 ("contains no cell data") —
+///   never the legacy placeholder grid, never a 0-row deck.  (A row with
+///   SOME empty fields keeps its position as a row of empty cells — the
+///   row's shape is data.)
+/// - Ragged rows are padded with empty cells (a:tbl is rectangular; a CSV's
+///   ragged width is data).
+/// - The `spreadsheet` JSON IR stays xlsx/ods-only (no pptx mapping — the
+///   combination validation refuses it).
+fn create_via_pptx_table(
+    source: &CreateSource,
+    template: Option<&[u8]>,
+    properties: Option<&Properties>,
+    store: Option<&mut ContentStore>,
+) -> Result<CreationResult, Vec<Diagnostic>> {
+    let spreadsheet = spreadsheet_from_source(source)?;
+    let presentation = presentation_from_spreadsheet(&spreadsheet);
+    if presentation.slides.is_empty() {
+        // A source whose fields are ALL empty parses to sheets with no cells
+        // (the import drops empty values — the xlsx/ods surfaces behave the
+        // same).  Such input carries no content: refuse rather than emit the
+        // legacy 3×2 placeholder grid.  The csv/tsv→pptx path never silently
+        // produces a 0-row deck.
+        return Err(vec![Diagnostic::new(
+            "ENG-E-021",
+            Severity::Error,
+            format!(
+                "{} input contains no cell data (every field empty)",
+                source.format_name()
+            ),
+        )]);
+    }
+    create_pptx_from_presentation(presentation, source, template, properties, store)
+}
+
+/// Reassemble a sheet's cells into a rectangular row-major text grid.
+///
+/// The import stores cells positionally (explicit `row`/`col`, empty values
+/// skipped), so the grid is rebuilt from the coordinates and padded to a
+/// rectangle — a:tbl rows must be rectangular and an empty CSV field is data.
+fn spreadsheet_sheet_grid(sheet: &gp_core::ir::Sheet) -> Vec<Vec<String>> {
+    let mut grid: Vec<Vec<String>> = Vec::new();
+    for row in &sheet.rows {
+        for cell in &row.cells {
+            let r = cell.row;
+            let c = cell.col;
+            if grid.len() <= r {
+                grid.resize(r + 1, Vec::new());
+            }
+            let line = &mut grid[r];
+            if line.len() <= c {
+                line.resize(c + 1, String::new());
+            }
+            line[c] = cell.value.clone().unwrap_or_default();
+        }
+    }
+    let width = grid.iter().map(Vec::len).max().unwrap_or(0);
+    for line in grid.iter_mut() {
+        line.resize(width, String::new());
+    }
+    grid
+}
+
+/// Build a Presentation IR from a table-import Spreadsheet IR (see
+/// [`create_via_pptx_table`] for the semantics).
+///
+/// All IR fields are set explicitly — `..Default::default()` would call
+/// `ElementId::default()` (a random, warn-noisy id) for fields that are then
+/// discarded, and the reader builds its SlideElements the same explicit way.
+fn presentation_from_spreadsheet(
+    spreadsheet: &gp_core::ir::Spreadsheet,
+) -> gp_core::ir::Presentation {
+    use gp_core::ir::{PptxTable, Slide, SlideElement, SlideElementKind};
+
+    // Slide canvas is the created deck's default 10in × 7.5in (= 720 × 540
+    // pt, the sldSz create_pptx emits).  The table sits at a fixed 54 pt
+    // margin; its height follows the row count (24 pt per row, capped).
+    let (slide_w, slide_h) = (720.0_f64, 540.0_f64);
+    let margin = 54.0_f64;
+    let table_w = slide_w - 2.0 * margin;
+    let row_h_pt = 24.0_f64;
+
+    let slides: Vec<Slide> = spreadsheet
+        .sheets
+        .iter()
+        .map(|sheet| (sheet, spreadsheet_sheet_grid(sheet)))
+        .filter(|(_, grid)| !grid.is_empty())
+        .map(|(sheet, grid)| {
+            let h = ((grid.len().max(1) as f64) * row_h_pt).min(slide_h - 2.0 * margin);
+            // The reader's flat projection for a:tbl cells is tab-joined
+            // rows joined by newlines — mirror it so the created deck
+            // inspects like a reader-parsed one.
+            let flat_text = grid
+                .iter()
+                .map(|row| row.join("\t"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let element = SlideElement {
+                id: gp_core::ir::ElementId::derive(
+                    "slidetable",
+                    &["table", &sheet.name],
+                    &sheet.name,
+                ),
+                kind: SlideElementKind::Table,
+                text: Some(flat_text),
+                bold: None,
+                italic: None,
+                font_name: None,
+                font_size_pt: None,
+                alignment: None,
+                x_pt: Some(margin),
+                y_pt: Some(margin),
+                width_pt: Some(table_w),
+                height_pt: Some(h),
+                data: None,
+                mime_type: None,
+                preset: None,
+                fill_color: None,
+                line_color: None,
+                parent_id: None,
+                paragraphs: Vec::new(),
+                placeholder_idx: None,
+                placeholder_type: None,
+                shape_name: None,
+                table: Some(PptxTable {
+                    col_widths_pt: Vec::new(),
+                    style_id: None,
+                    first_row: Some(true),
+                    band_row: Some(true),
+                    rows: grid,
+                    cell_paragraphs: Vec::new(),
+                }),
+                rotation: None,
+                crop_left: None,
+                crop_right: None,
+                crop_top: None,
+                crop_bottom: None,
+                geometry_source: None,
+            };
+            Slide {
+                id: gp_core::ir::ElementId::derive("slide", &["slide:import"], &sheet.name),
+                elements: vec![element],
+                notes: None,
+                layout_ref: None,
+                layout_name: None,
+            }
+        })
+        .collect();
+
+    gp_core::ir::Presentation {
+        ir_version: gp_core::ir::IR_VERSION.to_string(),
+        ir_version_migration: None,
+        slides,
+        // build_parts synthesizes the default master/layout/theme when the
+        // IR lists none — the same shape the `presentation` IR JSON route
+        // accepts with empty layouts/masters.
+        layouts: Vec::new(),
+        masters: Vec::new(),
+        charts: Vec::new(),
+        orphan_charts: Vec::new(),
+        width_pt: None,
+        height_pt: None,
+        theme_fonts: Vec::new(),
+        accent_colors: Vec::new(),
+        core_props: None,
+    }
 }
 
 // ===========================================================================
@@ -679,6 +926,13 @@ fn create_via_odp(
 
 /// Replace generated theme (and, for pptx, master/layout) parts with the
 /// template's byte-identical parts (W2.2).
+///
+/// For pptx the carry-over is a full relationship-closure merge
+/// (V2/A3): the template master, every layout it references, the theme and
+/// all transitively referenced parts (fonts, media, table styles) are carried
+/// over with their `.rels` parts intact, and the generated presentation/slide
+/// relationships are rewired onto them.  Anything the merge cannot honour is
+/// refused honestly with ENG-E-034 — never a half-wired package.
 fn apply_template_parts(
     output: &[u8],
     template: &[u8],
@@ -686,13 +940,12 @@ fn apply_template_parts(
 ) -> Result<Vec<u8>, Vec<Diagnostic>> {
     use std::io::{Cursor, Read, Write};
 
+    if kind == "pptx" {
+        return crate::template_carryover::apply_pptx_template_carryover(output, template);
+    }
+
     let preserve: &[&str] = match kind {
         "xlsx" => &["xl/theme/theme1.xml"],
-        "pptx" => &[
-            "ppt/theme/theme1.xml",
-            "ppt/slideMasters/slideMaster1.xml",
-            "ppt/slideLayouts/slideLayout1.xml",
-        ],
         _ => &[],
     };
 
@@ -899,6 +1152,12 @@ const VALID_COMBINATIONS: &[(&str, &str)] = &[
     ("markdown-table", "ods"),
     ("spreadsheet", "ods"),
     ("presentation", "odp"),
+    // A3 (workplan 2026-12-30): the table import now routes into the native
+    // pptx writer — one slide per sheet, the sheet grid as a real DrawingML
+    // table (python-pptx GraphicFrame.table).  Empty/whitespace input refuses
+    // ENG-E-021; the path can never silently produce a 0-row deck.
+    ("csv", "pptx"),
+    ("markdown-table", "pptx"),
 ];
 
 /// Validate source_type and target_format, returning diagnostics for bad input.
@@ -934,7 +1193,7 @@ fn validate_args(source_type: &str, target_format: &str) -> Result<(), Vec<Diagn
             "CLI-E-001",
             Severity::Error,
             format!(
-                "unsupported combination: {} → {}; valid: markdown/html→docx|odt|pdf, typ→pdf, spreadsheet→xlsx|ods, presentation→pptx|odp, csv/markdown-table→xlsx|ods",
+                "unsupported combination: {} → {}; valid: markdown/html→docx|odt|pdf, typ→pdf, spreadsheet→xlsx|ods, presentation→pptx|odp, csv/markdown-table→xlsx|ods|pptx",
                 source_type, target_format
             ),
         ));
@@ -1102,6 +1361,18 @@ pub fn create_document_with_properties(
     match result {
         Ok(creation) => {
             let response = creation.response;
+
+            // A3 create self-gate (audit V2): never report `status=created`
+            // for bytes that fail native validation — or, for pptx, the
+            // python-pptx load probe when it is available.  A gate failure is
+            // a hard error (the CLI reports `status=error`, exit 1).
+            let probe_mode = crate::create_gate::ProbeMode::from_env();
+            let gate = crate::create_gate::gate_created_document(
+                &response.format,
+                &response.bytes,
+                probe_mode,
+            )?;
+
             let mut json = serde_json::json!({
                 "status": "created",
                 "document_id": response.document_id,
@@ -1121,6 +1392,16 @@ pub fn create_document_with_properties(
                     Some(store_root.to_string_lossy().to_string())
                 },
             });
+            // Surface the gate's soft diagnostics (e.g. ENG-I-001 when the
+            // python-pptx probe was skipped) plus any engine-side warnings
+            // (e.g. ENG-W-012 — C2: requested properties not applied on a
+            // pandoc route without a document-properties surface).
+            // stamp_envelope preserves an existing `diagnostics` array.
+            if !gate.soft.is_empty() || !creation.diagnostics.is_empty() {
+                let mut all_diags = gate.soft;
+                all_diags.extend(creation.diagnostics);
+                json["diagnostics"] = serde_json::json!(all_diags);
+            }
             // When dry_run, include base64-encoded preview bytes
             if dry_run {
                 let preview = base64_encode(&response.bytes);
@@ -1191,6 +1472,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let store = ContentStore::open_at(&root).unwrap();
         (store, root)
+    }
+
+    /// Read one ZIP part of created bytes as UTF-8 (the OPC package stores
+    /// parts uncompressed, but read through the archive for honesty).
+    fn test_zip_entry_str(bytes: &[u8], name: &str) -> String {
+        let cursor = std::io::Cursor::new(bytes);
+        let mut archive = zip::ZipArchive::new(cursor).expect("created bytes must be a valid ZIP");
+        let mut entry = archive.by_name(name).expect(name);
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut buf).expect("entry read");
+        String::from_utf8(buf).expect("part must be valid UTF-8")
+    }
+
+    /// Count `ppt/slides/slideN.xml` parts in created pptx bytes.
+    fn count_slides(bytes: &[u8]) -> usize {
+        let cursor = std::io::Cursor::new(bytes);
+        let archive = zip::ZipArchive::new(cursor).expect("created bytes must be a valid ZIP");
+        archive
+            .file_names()
+            .filter(|n| n.starts_with("ppt/slides/slide") && n.ends_with(".xml"))
+            .count()
     }
 
     // ------------------------------------------------------------------
@@ -1969,6 +2271,189 @@ mod tests {
         assert_eq!(response.format, "pptx");
         assert_eq!(response.rendered_by.engine_id, "ooxml-pptx");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ------------------------------------------------------------------
+    // A3 (workplan 2026-12-30): CSV/markdown-table → pptx slide table.
+    // The mapping routes the W2 table import into the native pptx writer:
+    // one slide per sheet, the sheet's grid as a real DrawingML table
+    // (a:tbl in a p:graphicFrame — python-pptx GraphicFrame.table).
+    // Never a silent empty deck: an empty source refuses ENG-E-021.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn test_create_csv_to_pptx_slide_table() {
+        let (mut store, root) = temp_store();
+        let source = CreateSource::Csv {
+            content: b"name,score\nalice,42\nbob,17\n".to_vec(),
+        };
+        let target = CreateTarget::Pptx;
+        let result = create_document_engine(&source, &target, None, None, Some(&mut store));
+        assert!(
+            result.is_ok(),
+            "csv→pptx should create a deck: {:?}",
+            result
+                .err()
+                .map(|d| d.iter().map(|x| x.message.clone()).collect::<Vec<_>>())
+        );
+        let creation = result.unwrap();
+        let response = creation.response;
+        assert_eq!(response.format, "pptx");
+        assert_eq!(response.rendered_by.engine_id, "ooxml-pptx");
+        assert!(response.bytes.len() > 2 && &response.bytes[0..2] == b"PK");
+
+        let slide_xml = test_zip_entry_str(&response.bytes, "ppt/slides/slide1.xml");
+        // The table is a real graphicFrame a:tbl carrying the parsed grid —
+        // header row first (firstRow flag), data rows after.
+        assert!(slide_xml.contains("<p:graphicFrame>"), "{slide_xml}");
+        assert!(slide_xml.contains("<a:tbl>"), "{slide_xml}");
+        assert_eq!(
+            slide_xml.matches("<a:tr h=").count(),
+            3,
+            "header + 2 data rows: {slide_xml}"
+        );
+        assert_eq!(slide_xml.matches("<a:gridCol ").count(), 2, "{slide_xml}");
+        for cell in ["name", "score", "alice", "42", "bob", "17"] {
+            assert!(
+                slide_xml.contains(&format!("<a:t>{cell}</a:t>")),
+                "cell text {cell:?} missing: {slide_xml}"
+            );
+        }
+        // The legacy placeholder grid must not leak into a data-carrying table.
+        assert!(!slide_xml.contains("Row 1 Col 1"), "{slide_xml}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_create_tsv_to_pptx_sniffs_tab_delimiter() {
+        // The `csv` source type sniffs the delimiter from the first line:
+        // tabs and no commas → tab-delimited (the xlsx/ods routes share the
+        // sniff, see table_import).  A tab-only file must not collapse to a
+        // single column with embedded tabs.
+        let (mut store, root) = temp_store();
+        let source = CreateSource::Csv {
+            content: b"name\tscore\nalice\t42\nbob\t17\n".to_vec(),
+        };
+        let result =
+            create_document_engine(&source, &CreateTarget::Pptx, None, None, Some(&mut store));
+        assert!(
+            result.is_ok(),
+            "tsv→pptx should create a deck: {:?}",
+            result
+        );
+        let slide_xml =
+            test_zip_entry_str(&result.unwrap().response.bytes, "ppt/slides/slide1.xml");
+        assert_eq!(
+            slide_xml.matches("<a:gridCol ").count(),
+            2,
+            "tab delimiter must split columns: {slide_xml}"
+        );
+        assert!(slide_xml.contains("<a:t>alice</a:t>"), "{slide_xml}");
+        assert!(slide_xml.contains("<a:t>42</a:t>"), "{slide_xml}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_create_markdown_table_to_pptx_one_slide_per_table() {
+        // parse_markdown_table yields one sheet per pipe table; nothing the
+        // import parsed may be silently dropped, so each sheet becomes a
+        // slide with its own table.
+        let (mut store, root) = temp_store();
+        let md = b"| a | b |\n|---|---|\n| 1 | 2 |\n\n| c | d |\n| - | - |\n| 3 | 4 |\n";
+        let source = CreateSource::MarkdownTable {
+            content: md.to_vec(),
+        };
+        let result =
+            create_document_engine(&source, &CreateTarget::Pptx, None, None, Some(&mut store));
+        assert!(
+            result.is_ok(),
+            "markdown-table→pptx should create: {:?}",
+            result
+        );
+        let bytes = result.unwrap().response.bytes;
+        assert_eq!(count_slides(&bytes), 2, "two pipe tables → two slides");
+        let s1 = test_zip_entry_str(&bytes, "ppt/slides/slide1.xml");
+        let s2 = test_zip_entry_str(&bytes, "ppt/slides/slide2.xml");
+        assert!(
+            s1.contains("<a:t>a</a:t>") && s1.contains("<a:t>1</a:t>"),
+            "{s1}"
+        );
+        assert!(
+            s2.contains("<a:t>c</a:t>") && s2.contains("<a:t>3</a:t>"),
+            "{s2}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_create_header_only_csv_to_pptx_one_row() {
+        // A header-only CSV is one row of data (the header row) — created,
+        // never a silent empty deck.
+        let (mut store, root) = temp_store();
+        let source = CreateSource::Csv {
+            content: b"name,score\n".to_vec(),
+        };
+        let result =
+            create_document_engine(&source, &CreateTarget::Pptx, None, None, Some(&mut store));
+        assert!(
+            result.is_ok(),
+            "header-only csv→pptx should create: {:?}",
+            result
+        );
+        let slide_xml =
+            test_zip_entry_str(&result.unwrap().response.bytes, "ppt/slides/slide1.xml");
+        assert_eq!(slide_xml.matches("<a:tr h=").count(), 1, "{slide_xml}");
+        assert!(slide_xml.contains("<a:t>name</a:t>"), "{slide_xml}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_create_empty_csv_to_pptx_refuses_honestly() {
+        // The acceptance bar (workplan A3): the CSV/TSV→pptx path never
+        // silently produces a 0-row deck — an empty source refuses.
+        let diags =
+            create_document(b"", "csv", "pptx", None, false, None, "agent", false).unwrap_err();
+        assert!(
+            diags.iter().any(|d| d.code == "ENG-E-021"),
+            "empty CSV must refuse ENG-E-021: {diags:?}"
+        );
+        let diags = create_document(b"   \n\n", "csv", "pptx", None, false, None, "agent", false)
+            .unwrap_err();
+        assert!(
+            diags.iter().any(|d| d.code == "ENG-E-021"),
+            "whitespace-only CSV must refuse ENG-E-021: {diags:?}"
+        );
+        // A source whose fields are ALL empty parses to sheets with no cells
+        // (the import drops empty values) — it must refuse with a diagnostic
+        // rather than emit the legacy 3×2 placeholder grid.  A csv with only
+        // empty fields is refused by the import itself ("CSV input is
+        // empty"); the markdown-table route reaches the no-cell-data guard.
+        let diags = create_document(
+            b"|  |  |\n|---|---|\n|  |  |\n",
+            "markdown-table",
+            "pptx",
+            None,
+            false,
+            None,
+            "agent",
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.code == "ENG-E-021" && d.message.contains("no cell data")),
+            "all-fields-empty CSV must refuse ENG-E-021: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn test_validate_args_csv_pptx_combinations() {
+        assert!(validate_args("csv", "pptx").is_ok());
+        assert!(validate_args("markdown-table", "pptx").is_ok());
+        // The spreadsheet JSON IR stays xlsx/ods-only (no pptx mapping).
+        let diags = validate_args("spreadsheet", "pptx").unwrap_err();
+        assert!(diags[0].message.contains("unsupported combination"));
     }
 
     #[test]

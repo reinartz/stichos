@@ -121,6 +121,23 @@ pub fn read_docx_full(package: &OpcPackage) -> Result<ReadResult, Vec<Diagnostic
     let comments: Vec<Comment> = comments_map.into_values().collect();
     document.comments = comments;
 
+    // 10b. Read footnotes from word/footnotes.xml (B3, workplan 2026-12-30 —
+    // the F1 comments mirror; the reverify-workplan D4 gap).  The part is
+    // document-scoped, so the reader attaches its entries to the document's
+    // FIRST body section; the docx surface aggregates every section, so the
+    // placement is invisible to surface consumers.
+    let footnotes = read_footnotes(package);
+    if !footnotes.is_empty() {
+        diags.push(Diagnostic::new(
+            "OOX-R113",
+            Severity::Info,
+            format!("footnotes.xml: {} footnote entries found", footnotes.len()),
+        ));
+        if let Some(first) = document.sections.first_mut() {
+            first.footnotes = footnotes;
+        }
+    }
+
     // 11. Parse fields and tracked changes from document XML (P1-12)
     let (parsed_fields, parsed_tracked_changes) =
         extract_fields_and_tracked_changes(&xml_doc, &mut diags);
@@ -239,6 +256,55 @@ pub fn read_comments(package: &OpcPackage) -> BTreeMap<String, Comment> {
     }
 
     comments_map
+}
+
+/// B3 (workplan 2026-12-30): read footnotes from `word/footnotes.xml` — the
+/// read-side mirror of [`read_comments`] (F1).  Every `w:footnote` entry is
+/// surfaced, INCLUDING the two Word machinery rows (`w:type="separator"` /
+/// `"continuationSeparator"`, carried in `note_type`) — the part's actual
+/// content, honestly filterable by type.  The numeric `w:id` rides
+/// `reference_id` (the write side feeds the same field to
+/// `<w:footnote w:id>`), and body text rides `content` (paragraphs only,
+/// same shape as a comment body).
+pub fn read_footnotes(package: &OpcPackage) -> Vec<Footnote> {
+    let mut footnotes: Vec<Footnote> = Vec::new();
+    if let Ok(footnotes_part) = find_part(package, "word/footnotes.xml") {
+        if let Ok(xml_doc) = parse_xml(&footnotes_part.data) {
+            if let XmlNode::Element { children, .. } = &xml_doc.root {
+                for child in children {
+                    if let XmlNode::Element {
+                        attributes,
+                        children: footnote_children,
+                        ..
+                    } = child
+                    {
+                        if is_word_elem(child_name(child), "footnote") {
+                            let note_id = get_attr_value(attributes, "id").unwrap_or_default();
+                            let note_type = get_attr_value(attributes, "type");
+                            // Comment bodies and footnote bodies share the
+                            // paragraph-only shape — reuse the parser.
+                            let content = parse_comment_content(
+                                footnote_children,
+                                package,
+                                "word/footnotes.xml",
+                            );
+                            footnotes.push(Footnote {
+                                id: ElementId::derive(
+                                    "footnote",
+                                    &["footnote", &note_id],
+                                    &note_id,
+                                ),
+                                content,
+                                reference_id: Some(note_id),
+                                note_type,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    footnotes
 }
 
 /// Parse the content of a comment element into SectionItems.
@@ -1411,7 +1477,10 @@ fn elem_key(node: &XmlNode) -> String {
 }
 
 /// Read `docProps/core.xml` to extract core document properties.
-fn read_doc_core_props(pkg: &OpcPackage) -> Option<Properties> {
+///
+/// `pub(crate)` so the pptx reader can reuse it: `docProps/core.xml` follows the
+/// OPC core-properties schema regardless of the document type.
+pub(crate) fn read_doc_core_props(pkg: &OpcPackage) -> Option<Properties> {
     let core_part = find_part(pkg, "docProps/core.xml").ok()?;
     let xml_doc = parse_xml(&core_part.data).ok()?;
 
@@ -1427,22 +1496,28 @@ fn read_doc_core_props(pkg: &OpcPackage) -> Option<Properties> {
             }
 
             match key.as_str() {
-                "dc:creator" => props.creator = Some(val),
-                "dc:title" => props.title = Some(val),
-                "dc:subject" => props.subject = Some(val),
-                "dc:description" => props.description = Some(val),
-                "dc:keywords" => props.keywords = Some(val),
-                "cp:lastModifiedBy" => props.last_modified_by = Some(val),
-                "cp:revision" => {
+                // C2: prefix-lenient arms — the ECMA-376 core-properties
+                // schema puts keywords/category under the `cp:` prefix
+                // (`cp:keywords` / `cp:category`), which this reader used to
+                // miss (`dc:keywords` / bare `category`); tools also emit the
+                // default namespace (no prefix) sometimes.  Both forms are
+                // accepted now; nothing that parsed before changes.
+                "dc:creator" | "creator" => props.creator = Some(val),
+                "dc:title" | "title" => props.title = Some(val),
+                "dc:subject" | "subject" => props.subject = Some(val),
+                "dc:description" | "description" => props.description = Some(val),
+                "dc:keywords" | "cp:keywords" | "keywords" => props.keywords = Some(val),
+                "cp:lastModifiedBy" | "lastModifiedBy" => props.last_modified_by = Some(val),
+                "cp:revision" | "revision" => {
                     if let Ok(r) = val.parse::<i32>() {
                         props.revision = Some(r);
                     }
                 }
-                "dcterms:created" => props.created = Some(val),
-                "dcterms:modified" => props.modified = Some(val),
-                "cp:lastPrinted" => props.last_printed = Some(val),
-                "dc:language" => props.language = Some(val),
-                "category" => props.category = Some(val),
+                "dcterms:created" | "created" => props.created = Some(val),
+                "dcterms:modified" | "modified" => props.modified = Some(val),
+                "cp:lastPrinted" | "lastPrinted" => props.last_printed = Some(val),
+                "dc:language" | "language" => props.language = Some(val),
+                "cp:category" | "category" => props.category = Some(val),
                 "comments" => props.comments = Some(val),
                 _ => {}
             }
@@ -1569,7 +1644,9 @@ impl SectionProps {
                 return None;
             }
             let count = cols.len() as u32;
-            let space = cols[0].space_pt / 20.0; // EMU to points
+            // space_pt / width_pt hold raw twips (ECMA-376 §17.6.4 @w:space /
+            // @w:w): twips → points is ÷20.
+            let space = cols[0].space_pt / 20.0;
             let widths: Vec<f64> = cols.iter().map(|c| c.width_pt / 20.0).collect();
             Some(SectionColumns {
                 count: Some(count),
@@ -1598,10 +1675,7 @@ fn parse_section_properties(node: &XmlNode, diags: &mut Vec<Diagnostic>) -> Sect
         for child in children {
             match child {
                 XmlNode::Element {
-                    name,
-                    attributes,
-                    children: gc,
-                    ..
+                    name, attributes, ..
                 } => {
                     if is_word_elem(name, "pgSz") {
                         // pgSz attributes are on the element itself, not children
@@ -1618,16 +1692,24 @@ fn parse_section_properties(node: &XmlNode, diags: &mut Vec<Diagnostic>) -> Sect
                         }
                         if let (Some(w), Some(h)) = (width, height) {
                             if let (Ok(wp), Ok(ht)) = (w.parse::<f64>(), h.parse::<f64>()) {
+                                // ECMA-376 §17.6.10: w:pgSz/@w and @h are in
+                                // twentieths of a point (twips), like w:pgMar.
+                                // (B1: this arm previously applied the EMU→pt
+                                // conversion, yielding ~1/635 of the true page
+                                // size on real documents — latent unit defect,
+                                // same class as audit A8.)
                                 props.page_size = Some(PageSize {
-                                    width_pt: wp / 914400.0 * 72.0,
-                                    height_pt: ht / 914400.0 * 72.0,
+                                    width_pt: wp / 20.0,
+                                    height_pt: ht / 20.0,
                                 });
                             }
                         }
                     } else if is_word_elem(name, "pgMar") {
                         props.margins = parse_page_margins_from_attrs(attributes);
                     } else if is_word_elem(name, "cols") {
-                        props.columns = parse_columns(gc, diags);
+                        // Pass the `w:cols` element ITSELF (not its children):
+                        // its layout lives in its own @w:num / @w:space attrs.
+                        props.columns = parse_columns(child, diags);
                     }
                 }
                 _ => {}
@@ -1665,58 +1747,70 @@ fn parse_page_margins_from_attrs(attributes: &BTreeMap<TagName, String>) -> Opti
     })
 }
 
-/// Parse w:cols element for column layout.
-fn parse_columns(children: &[XmlNode], _diags: &mut Vec<Diagnostic>) -> Option<Vec<ColumnDef>> {
-    let mut cols: Vec<ColumnDef> = Vec::new();
-    let mut count: usize = 1;
-    let mut space: String = "240".to_string();
+/// Parse a `w:cols` element for column layout.
+///
+/// ECMA-376 §17.6.4: `@w:num` is the column count (default 1), `@w:space`
+/// the inter-column spacing in TWIPS, and each `w:col` child carries the
+/// column width in `@w:w` (twips). The `width_pt` / `space_pt` fields hold
+/// the raw twip values; `SectionProps::section_info` converts to points.
+///
+/// (Pre-fix this walked the CHILDREN of `w:cols` looking for a nested
+/// `w:cols` element — which never exists — so it always fell through to the
+/// 1-column / 240-twip defaults and `@w:space` / `@w:num` were never read
+/// at all: the B1 audit §9.5 "columns.space_between ignores @w:space".)
+fn parse_columns(node: &XmlNode, _diags: &mut Vec<Diagnostic>) -> Option<Vec<ColumnDef>> {
+    let XmlNode::Element {
+        attributes,
+        children,
+        ..
+    } = node
+    else {
+        return None;
+    };
 
+    let mut count: usize = 1;
+    if let Some(val) = get_attr_value(attributes, "num") {
+        if let Ok(c) = val.parse::<usize>() {
+            count = c;
+        }
+    }
+    // Conventional default when @w:space is absent: 240 twips (12 pt),
+    // the pre-fix implicit default — kept so attribute-less `<w:cols/>`
+    // surfaces do not churn.
+    let mut space: f64 = 240.0;
+    if let Some(val) = get_attr_value(attributes, "space") {
+        if let Ok(s) = val.parse::<f64>() {
+            space = s;
+        }
+    }
+
+    let mut cols: Vec<ColumnDef> = Vec::new();
     for child in children {
         if let XmlNode::Element {
             name,
-            attributes,
-            children: gc,
+            attributes: col_attrs,
             ..
         } = child
         {
-            if is_word_elem(name, "cols") {
-                if let Some(val) = get_attr_value(attributes, "count") {
-                    if let Ok(c) = val.parse::<usize>() {
-                        count = c;
-                    }
-                }
-                if let Some(val) = get_attr_value(attributes, "space") {
-                    space = val;
-                }
-                for gc_child in gc {
-                    if let XmlNode::Element {
-                        name: gc_name,
-                        attributes: gc_attrs,
-                        ..
-                    } = gc_child
-                    {
-                        if is_word_elem(gc_name, "col") {
-                            if let Some(val) = get_attr_value(gc_attrs, "w") {
-                                if let Ok(w) = val.parse::<f64>() {
-                                    cols.push(ColumnDef {
-                                        width_pt: w,
-                                        space_pt: space.parse().unwrap_or(240.0),
-                                    });
-                                }
-                            }
-                        }
+            if is_word_elem(name, "col") {
+                if let Some(val) = get_attr_value(col_attrs, "w") {
+                    if let Ok(w) = val.parse::<f64>() {
+                        cols.push(ColumnDef {
+                            width_pt: w,
+                            space_pt: space,
+                        });
                     }
                 }
             }
         }
     }
 
-    // If no individual col elements, generate defaults
+    // If no individual col elements, generate `num` unnamed columns
     if cols.is_empty() && count > 0 {
         for _ in 0..count {
             cols.push(ColumnDef {
                 width_pt: 0.0,
-                space_pt: space.parse().unwrap_or(240.0),
+                space_pt: space,
             });
         }
     }
@@ -2008,10 +2102,18 @@ fn build_document_full(
     _num_def_map: &NumDefMap,
 ) -> Result<(Document, Vec<Diagnostic>), Vec<Diagnostic>> {
     let mut diags: Vec<Diagnostic> = Vec::new();
+    // Per-section accumulator for the section still OPEN at the cursor. A
+    // paragraph-level `w:pPr/w:sectPr` break closes it (that paragraph is the
+    // LAST paragraph of the section it terminates — ECMA-376 §17.2) and a
+    // fresh one starts; the trailing body-level (or sibling-of-body)
+    // `w:sectPr` closes the final section.
     let mut body_items: Vec<SectionItem> = Vec::new();
     let mut headers: Vec<Header> = Vec::new();
     let mut footers: Vec<Footer> = Vec::new();
     let mut section_props = SectionProps::default();
+    // Sections closed by paragraph-level breaks, in document order.
+    let mut closed_sections: Vec<Section> = Vec::new();
+    let mut section_ordinal: usize = 0;
 
     match &xml_doc.root {
         XmlNode::Element { children, .. } => {
@@ -2024,6 +2126,67 @@ fn build_document_full(
                 {
                     if is_word_elem(name, "body") {
                         for item in body_children {
+                            // B1 (OD2-C): real documents carry the final
+                            // `w:sectPr` as the LAST CHILD of `w:body`
+                            // (ECMA-376 §17.2), not as a sibling of it. Parse
+                            // it here so section properties (page size /
+                            // margins / columns) and the header/footer
+                            // references are extracted from real files; the
+                            // sibling-of-body arm below stays for the
+                            // synthetic fixture shape.
+                            if let XmlNode::Element { name: iname, .. } = item {
+                                if is_word_elem(iname, "sectPr") {
+                                    section_props = parse_section_properties(item, &mut diags);
+                                    parse_sect_pr_full(
+                                        item,
+                                        &mut headers,
+                                        &mut footers,
+                                        pkg,
+                                        "word/document.xml",
+                                        &mut diags,
+                                    );
+                                    continue;
+                                }
+                                // Section break (ECMA-376 §17.2): a `w:sectPr`
+                                // inside a paragraph's `w:pPr` terminates the
+                                // section AT that paragraph. The paragraph
+                                // itself stays in the section it closes.
+                                if is_word_elem(iname, "p") {
+                                    if let Some(sectpr) = find_ppr_sectpr(item) {
+                                        parse_body_item_full(
+                                            item,
+                                            &mut body_items,
+                                            style_map,
+                                            pkg,
+                                            "word/document.xml",
+                                            &mut diags,
+                                        );
+                                        section_props =
+                                            parse_section_properties(sectpr, &mut diags);
+                                        parse_sect_pr_full(
+                                            sectpr,
+                                            &mut headers,
+                                            &mut footers,
+                                            pkg,
+                                            "word/document.xml",
+                                            &mut diags,
+                                        );
+                                        closed_sections.push(build_section_full(
+                                            &body_items,
+                                            &headers,
+                                            &footers,
+                                            &section_props,
+                                            section_ordinal,
+                                        ));
+                                        section_ordinal += 1;
+                                        body_items = Vec::new();
+                                        headers = Vec::new();
+                                        footers = Vec::new();
+                                        section_props = SectionProps::default();
+                                        continue;
+                                    }
+                                }
+                            }
                             parse_body_item_full(
                                 item,
                                 &mut body_items,
@@ -2034,6 +2197,8 @@ fn build_document_full(
                             );
                         }
                     } else if is_word_elem(name, "sectPr") {
+                        // Sibling-of-body shape (synthetic fixtures): applies
+                        // to the final (still-open) section.
                         section_props = parse_section_properties(child, &mut diags);
                         parse_sect_pr_full(
                             child,
@@ -2078,12 +2243,23 @@ fn build_document_full(
         apply_styles_to_document(&mut tmp_doc, style_map);
     }
 
-    let section = build_section_full(&body_items, &headers, &footers, &section_props);
+    // The final section: closed by the trailing body-level (or
+    // sibling-of-body) `w:sectPr`, or left open with default props when the
+    // document carries none. Single-section documents take exactly this path
+    // (ordinal 0, unchanged id derivation) — no id churn for them.
+    let mut sections = closed_sections;
+    sections.push(build_section_full(
+        &body_items,
+        &headers,
+        &footers,
+        &section_props,
+        section_ordinal,
+    ));
     let (fields, tracked_changes) = extract_fields_and_tracked_changes(xml_doc, &mut diags);
     let document = Document {
         ir_version: IR_VERSION.to_string(),
         ir_version_migration: None,
-        sections: vec![section],
+        sections,
         fields,
         grouped_fields: vec![],
         comments: vec![],
@@ -2099,14 +2275,22 @@ fn build_document_full(
 }
 
 /// Build a Section with full section properties.
+///
+/// `ordinal` is the 0-based document-order index of the section; it anchors
+/// the element id (`section:N`) so sibling sections with identical content
+/// still get distinct ids. Ordinal 0 reproduces the historical
+/// `["section:0"]` derivation byte-for-byte — single-section documents see
+/// no id churn.
 fn build_section_full(
     items: &[SectionItem],
     headers: &[Header],
     footers: &[Footer],
     section_props: &SectionProps,
+    ordinal: usize,
 ) -> Section {
     let content_json = serde_json::to_string(items).unwrap_or_default();
-    let id = ElementId::content_anchored("section", &["section:0"], &content_json);
+    let path_seg = format!("section:{ordinal}");
+    let id = ElementId::content_anchored("section", &[path_seg.as_str()], &content_json);
 
     // Build SectionInfo from parsed section properties
     let info = section_props.section_info();
@@ -2121,6 +2305,35 @@ fn build_section_full(
         endnotes: vec![],
         info: Some(info),
     }
+}
+
+/// Find a `w:sectPr` nested in a paragraph's `w:pPr` — a section break
+/// (ECMA-376 §17.2). Returns the `w:sectPr` node, or `None` when the
+/// paragraph carries no break. Only a DIRECT `w:pPr` child counts (the
+/// schema position); `w:sectPr` anywhere else in the paragraph is not a break.
+fn find_ppr_sectpr(p_node: &XmlNode) -> Option<&XmlNode> {
+    let XmlNode::Element { children, .. } = p_node else {
+        return None;
+    };
+    for child in children {
+        if let XmlNode::Element {
+            name,
+            children: ppr_children,
+            ..
+        } = child
+        {
+            if is_word_elem(name, "pPr") {
+                for gc in ppr_children {
+                    if let XmlNode::Element { name: gname, .. } = gc {
+                        if is_word_elem(gname, "sectPr") {
+                            return Some(gc);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Parse a child of <w:body> into a SectionItem with full style support.
@@ -3087,6 +3300,9 @@ struct RunProps {
     font_size_pt: Option<f64>,
     underline: bool,
     strikethrough: bool,
+    /// `w:color/@w:val` verbatim (e.g. `"FF0000"`, `"auto"`) — same
+    /// convention as the styles.xml `parse_run_props` color arm.
+    color: Option<String>,
 }
 
 /// Parse a <w:r> element into a Run (with rStyle support and inline w:drawing).
@@ -3103,6 +3319,7 @@ fn parse_run(
     let mut font_size_pt: Option<f64> = None;
     let mut underline: Option<bool> = None;
     let mut strikethrough: Option<bool> = None;
+    let mut color: Option<String> = None;
     let mut r_style: Option<String> = None;
     let mut has_props = false;
     let mut drawings: Vec<Drawing> = Vec::new();
@@ -3148,6 +3365,9 @@ fn parse_run(
                             }
                             if props.strikethrough {
                                 strikethrough = Some(props.strikethrough);
+                            }
+                            if props.color.is_some() {
+                                color = props.color;
                             }
                         }
                     } else if is_word_elem(name, "t") || is_word_elem(name, "delText") {
@@ -3196,6 +3416,7 @@ fn parse_run(
                 underline,
                 strikethrough,
                 style_name: r_style.clone(),
+                color: color.clone(),
                 drawings: Vec::new(),
             },
         ),
@@ -3207,6 +3428,7 @@ fn parse_run(
         underline,
         strikethrough,
         style_name: r_style,
+        color,
         drawings,
     })
 }
@@ -3230,6 +3452,7 @@ fn parse_run_properties(children: &[XmlNode]) -> Option<RunProps> {
     let mut font_size_pt: Option<f64> = None;
     let mut underline = false;
     let mut strikethrough = false;
+    let mut color: Option<String> = None;
 
     for child in children {
         match child {
@@ -3240,6 +3463,12 @@ fn parse_run_properties(children: &[XmlNode]) -> Option<RunProps> {
                     bold = true;
                 } else if is_word_elem(name, "i") {
                     italic = true;
+                } else if is_word_elem(name, "color") {
+                    // B1 (OD2-C): run color — keep the val verbatim (matches
+                    // the styles.xml parse_run_props convention).
+                    if let Some(val) = get_attr_value(attributes, "val") {
+                        color = Some(val);
+                    }
                 } else if is_word_elem(name, "u") {
                     if let Some(val) = get_attr_value(attributes, "val") {
                         underline = val != "none";
@@ -3283,6 +3512,7 @@ fn parse_run_properties(children: &[XmlNode]) -> Option<RunProps> {
         font_size_pt,
         underline,
         strikethrough,
+        color,
     })
 }
 
@@ -3385,25 +3615,11 @@ fn parse_hyperlink(
                                             &(),
                                         ),
                                         text: t.clone(),
-                                        bold: None,
-                                        italic: None,
-                                        font_name: None,
-                                        font_size_pt: None,
-                                        underline: None,
-                                        strikethrough: None,
-                                        style_name: None,
-                                        drawings: vec![],
+                                        ..Default::default()
                                     },
                                 ),
                                 text: t.clone(),
-                                bold: None,
-                                italic: None,
-                                font_name: None,
-                                font_size_pt: None,
-                                underline: None,
-                                strikethrough: None,
-                                style_name: None,
-                                drawings: vec![],
+                                ..Default::default()
                             });
                         }
                     }
@@ -3977,7 +4193,7 @@ pub mod fixtures {
              <w:p><w:r><w:t>Content</w:t></w:r></w:p>\
              </w:body>\
              <w:sectPr>\
-             <w:pgSz w:w=\"12240000\" w:h=\"15840000\"/>\
+             <w:pgSz w:w=\"12240\" w:h=\"15840\"/>\
              <w:pgMar w:top=\"1440\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\" w:header=\"720\" w:footer=\"720\" w:gutter=\"0\"/>\
              <w:headerReference w:type=\"default\" r:id=\"rIdH1\"/>\
              <w:footerReference w:type=\"default\" r:id=\"rIdF1\"/>\
@@ -4125,7 +4341,7 @@ mod tests {
         assert_eq!(tbl.rows[1].cells.len(), 1, "Row 1 should have 1 cell");
     }
 
-    /// test_parse_run_properties — verify bold, italic, font_name, font_size_pt.
+    /// test_parse_run_properties — verify bold, italic, font_name, font_size_pt, color.
     #[test]
     fn test_parse_run_properties() {
         let doc_xml = b"<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">\
@@ -4137,6 +4353,7 @@ mod tests {
                                   <w:i/>\
                                   <w:rFonts ascii=\"Calibri\"/>\
                                   <w:sz val=\"36\"/>\
+                                  <w:color w:val=\"FF0000\"/>\
                                 </w:rPr>\
                                 <w:t>Formatted</w:t>\
                               </w:r>\
@@ -4165,6 +4382,12 @@ mod tests {
                 run.font_size_pt,
                 Some(18.0),
                 "Font size should be 18pt (36 half-points)"
+            );
+            // B1 (OD2-C): run color — val kept verbatim.
+            assert_eq!(
+                run.color,
+                Some("FF0000".to_string()),
+                "Run color should be the verbatim w:color val"
             );
         } else {
             panic!("Expected paragraph");
@@ -4610,6 +4833,356 @@ mod tests {
         assert_eq!(doc.sections.len(), 1);
         assert_eq!(doc.sections[0].headers.len(), 1);
         assert_eq!(doc.sections[0].footers.len(), 1);
+        // B1: pgSz is twips — the fixture's 12240x15840 is US Letter,
+        // i.e. 612x792 pt (the pre-B1 EMU conversion produced ~0.96x1.25).
+        let info = doc.sections[0]
+            .info
+            .as_ref()
+            .expect("sectPr must produce section info");
+        assert_eq!(info.page_width, Some(612.0));
+        assert_eq!(info.page_height, Some(792.0));
+        assert_eq!(info.margins.as_ref().and_then(|m| m.top), Some(72.0));
+    }
+
+    /// B1 (OD2-C) guard: real documents carry the final `w:sectPr` as the
+    /// LAST CHILD of `w:body` (ECMA-376 §17.2), not as a sibling of it. The
+    /// reader must parse section properties + header/footer references from
+    /// that body-level position. Pre-B1 the reader only handled the
+    /// sibling-of-body fixture shape (`build_docx_with_sectpr`), so real files
+    /// surfaced no page geometry / headers / footers at all.
+    #[test]
+    fn test_body_level_sectpr_parsed() {
+        // document.xml with the sectPr INSIDE w:body (the real-document shape).
+        let doc_xml = format!(
+            "<w:document xmlns:w=\"{}\">\
+             <w:body>\
+             <w:p><w:r><w:t>Body content</w:t></w:r></w:p>\
+             <w:sectPr>\
+             <w:headerReference w:type=\"default\" r:id=\"rIdH1\"/>\
+             <w:footerReference w:type=\"default\" r:id=\"rIdF1\"/>\
+             <w:pgSz w:w=\"12240\" w:h=\"15840\"/>\
+             <w:pgMar w:top=\"1440\" w:right=\"1800\" w:bottom=\"1440\" w:left=\"1800\" w:header=\"720\" w:footer=\"720\" w:gutter=\"0\"/>\
+             </w:sectPr>\
+             </w:body>\
+             </w:document>",
+            fixtures::NS_WORD
+        );
+        let header_xml = fixtures::build_header_xml(true);
+        let footer_xml = fixtures::build_footer_xml(true);
+
+        // Build the package with proper rels (header + footer parts).
+        let cursor = std::io::Cursor::new(Vec::new());
+        let mut writer = zip::ZipWriter::new(cursor);
+        let opts: zip::write::FileOptions<'static, ()> = zip::write::FileOptions::default();
+        writer.start_file("[Content_Types].xml", opts).unwrap();
+        writer.write_all(b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/></Types>").unwrap();
+        writer.start_file("_rels/.rels", opts).unwrap();
+        writer.write_all(b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/></Relationships>").unwrap();
+        writer.start_file("word/document.xml", opts).unwrap();
+        writer.write_all(doc_xml.as_bytes()).unwrap();
+        writer.start_file("word/header1.xml", opts).unwrap();
+        writer.write_all(&header_xml).unwrap();
+        writer.start_file("word/footer1.xml", opts).unwrap();
+        writer.write_all(&footer_xml).unwrap();
+        writer
+            .start_file("word/_rels/document.xml.rels", opts)
+            .unwrap();
+        let rels_xml = b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+                         <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+                         <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/>\
+                         <Relationship Id=\"rIdH1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/header\" Target=\"word/header1.xml\"/>\
+                         <Relationship Id=\"rIdF1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer\" Target=\"word/footer1.xml\"/>\
+                         </Relationships>";
+        writer.write_all(rels_xml).unwrap();
+        let pkg2 = writer.finish().unwrap().into_inner();
+
+        let pkg3 = parse_opc(&pkg2).expect("should parse");
+        let result = read_docx_full(&pkg3).expect("should parse full");
+        let doc: Document = serde_json::from_slice(&result.ir).expect("should deserialize");
+
+        let section = &doc.sections[0];
+        // Section info from the body-level sectPr (twips → points).
+        let info = section
+            .info
+            .as_ref()
+            .expect("body-level sectPr must produce section info");
+        assert_eq!(info.page_width, Some(612.0), "12240 twips = 612 pt");
+        assert_eq!(info.page_height, Some(792.0), "15840 twips = 792 pt");
+        assert_eq!(
+            info.margins.as_ref().and_then(|m| m.top),
+            Some(72.0),
+            "1440 twips = 72 pt"
+        );
+        assert_eq!(
+            info.margins.as_ref().and_then(|m| m.left),
+            Some(90.0),
+            "1800 twips = 90 pt"
+        );
+        // Headers / footers referenced from the body-level sectPr.
+        assert_eq!(
+            section.headers.len(),
+            1,
+            "body-level sectPr headerReference must load the header"
+        );
+        assert_eq!(
+            section.footers.len(),
+            1,
+            "body-level sectPr footerReference must load the footer"
+        );
+    }
+
+    /// Build a 3-section docx package: two paragraph-level `w:pPr/w:sectPr`
+    /// breaks (ECMA-376 §17.2 — the break paragraph is the LAST paragraph of
+    /// the section it terminates) plus the trailing body-level `w:sectPr`.
+    /// Per-section props differ so the split is observable:
+    /// - s0: US Letter portrait 12240×15840 twips (612×792 pt), 1440 margins,
+    ///   header + footer references (rIdH1 / rIdF1);
+    /// - s1: landscape 15840×12240 (792×612 pt), 720 margins, 2 columns with
+    ///   `w:space="720"` (36 pt);
+    /// - s2: 8460×11906 (423×595.3 pt), 1000 margins, no refs.
+    fn build_multisection_package() -> Vec<u8> {
+        let doc_xml = format!(
+            "<w:document xmlns:w=\"{}\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\
+             <w:body>\
+             <w:p><w:r><w:t>s0-para-a</w:t></w:r></w:p>\
+             <w:p>\
+             <w:pPr><w:sectPr>\
+             <w:pgSz w:w=\"12240\" w:h=\"15840\"/>\
+             <w:pgMar w:top=\"1440\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\" w:header=\"720\" w:footer=\"720\" w:gutter=\"0\"/>\
+             <w:headerReference w:type=\"default\" r:id=\"rIdH1\"/>\
+             <w:footerReference w:type=\"default\" r:id=\"rIdF1\"/>\
+             </w:sectPr></w:pPr>\
+             <w:r><w:t>s0-para-b</w:t></w:r></w:p>\
+             <w:p><w:r><w:t>s1-para-a</w:t></w:r></w:p>\
+             <w:p>\
+             <w:pPr><w:sectPr>\
+             <w:pgSz w:w=\"15840\" w:h=\"12240\" w:orient=\"landscape\"/>\
+             <w:pgMar w:top=\"720\" w:right=\"720\" w:bottom=\"720\" w:left=\"720\" w:header=\"360\" w:footer=\"360\" w:gutter=\"0\"/>\
+             <w:cols w:num=\"2\" w:space=\"720\"/>\
+             </w:sectPr></w:pPr>\
+             <w:r><w:t>s1-para-b</w:t></w:r></w:p>\
+             <w:p><w:r><w:t>s2-para-a</w:t></w:r></w:p>\
+             <w:sectPr>\
+             <w:pgSz w:w=\"8460\" w:h=\"11906\"/>\
+             <w:pgMar w:top=\"1000\" w:right=\"1000\" w:bottom=\"1000\" w:left=\"1000\" w:header=\"500\" w:footer=\"500\" w:gutter=\"0\"/>\
+             </w:sectPr>\
+             </w:body>\
+             </w:document>",
+            fixtures::NS_WORD
+        );
+        let header_xml = fixtures::build_header_xml(true);
+        let footer_xml = fixtures::build_footer_xml(true);
+
+        let cursor = std::io::Cursor::new(Vec::new());
+        let mut writer = zip::ZipWriter::new(cursor);
+        let opts: zip::write::FileOptions<'static, ()> = zip::write::FileOptions::default();
+        writer.start_file("[Content_Types].xml", opts).unwrap();
+        writer.write_all(b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/></Types>").unwrap();
+        writer.start_file("_rels/.rels", opts).unwrap();
+        writer.write_all(b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/></Relationships>").unwrap();
+        writer.start_file("word/document.xml", opts).unwrap();
+        writer.write_all(doc_xml.as_bytes()).unwrap();
+        writer.start_file("word/header1.xml", opts).unwrap();
+        writer.write_all(&header_xml).unwrap();
+        writer.start_file("word/footer1.xml", opts).unwrap();
+        writer.write_all(&footer_xml).unwrap();
+        writer
+            .start_file("word/_rels/document.xml.rels", opts)
+            .unwrap();
+        let rels_xml = b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+                         <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+                         <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/>\
+                         <Relationship Id=\"rIdH1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/header\" Target=\"word/header1.xml\"/>\
+                         <Relationship Id=\"rIdF1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer\" Target=\"word/footer1.xml\"/>\
+                         </Relationships>";
+        writer.write_all(rels_xml).unwrap();
+        writer.finish().unwrap().into_inner()
+    }
+
+    /// Paragraph-level `w:pPr/w:sectPr` breaks split the document into one
+    /// IR `Section` per section (B1 remainder / audit §9.5), each carrying
+    /// its OWN parsed section info and header/footer references; the break
+    /// paragraph stays in the section it terminates.
+    #[test]
+    fn test_paragraph_breaks_split_sections() {
+        let pkg_bytes = build_multisection_package();
+        let pkg = parse_opc(&pkg_bytes).expect("should parse");
+        let result = read_docx_full(&pkg).expect("should parse full");
+        let doc: Document = serde_json::from_slice(&result.ir).expect("should deserialize");
+
+        assert_eq!(
+            doc.sections.len(),
+            3,
+            "two paragraph-level breaks + trailing body sectPr = 3 sections"
+        );
+
+        // -- section 0: portrait Letter, 1440 margins, header/footer refs --
+        let s0 = &doc.sections[0];
+        let i0 = s0.info.as_ref().expect("s0 info");
+        assert_eq!(i0.page_width, Some(612.0));
+        assert_eq!(i0.page_height, Some(792.0));
+        assert_eq!(i0.margins.as_ref().and_then(|m| m.top), Some(72.0));
+        assert_eq!(i0.orientation, None, "no w:orient → no orientation");
+        // the break paragraph ("s0-para-b") is the LAST paragraph of s0
+        let texts0: Vec<String> = s0
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                SectionItem::Paragraph(p) => {
+                    Some(p.runs.iter().map(|r| r.text.as_str()).collect::<String>())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            texts0,
+            vec!["s0-para-a".to_string(), "s0-para-b".to_string()]
+        );
+        assert_eq!(s0.headers.len(), 1, "s0 headerReference → header");
+        assert_eq!(s0.footers.len(), 1, "s0 footerReference → footer");
+
+        // -- section 1: landscape, 720 margins, 2 cols @ 720 twips space --
+        let s1 = &doc.sections[1];
+        let i1 = s1.info.as_ref().expect("s1 info");
+        assert_eq!(i1.page_width, Some(792.0));
+        assert_eq!(i1.page_height, Some(612.0));
+        assert_eq!(i1.orientation.as_deref(), Some("landscape"));
+        assert_eq!(i1.margins.as_ref().and_then(|m| m.left), Some(36.0));
+        let cols = i1.columns.as_ref().expect("s1 columns");
+        assert_eq!(cols.count, Some(2));
+        assert_eq!(cols.space_between, Some(36.0), "720 twips = 36 pt");
+        assert!(s1.headers.is_empty(), "s1 carries no header refs");
+        assert!(s1.footers.is_empty(), "s1 carries no footer refs");
+        let texts1: Vec<String> = s1
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                SectionItem::Paragraph(p) => {
+                    Some(p.runs.iter().map(|r| r.text.as_str()).collect::<String>())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            texts1,
+            vec!["s1-para-a".to_string(), "s1-para-b".to_string()]
+        );
+
+        // -- section 2: closed by the trailing body-level sectPr --
+        let s2 = &doc.sections[2];
+        let i2 = s2.info.as_ref().expect("s2 info");
+        assert_eq!(i2.page_width, Some(423.0), "8460 twips = 423 pt");
+        assert_eq!(i2.page_height, Some(595.3), "11906 twips = 595.3 pt");
+        assert_eq!(i2.margins.as_ref().and_then(|m| m.top), Some(50.0));
+        let texts2: Vec<String> = s2
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                SectionItem::Paragraph(p) => {
+                    Some(p.runs.iter().map(|r| r.text.as_str()).collect::<String>())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts2, vec!["s2-para-a".to_string()]);
+        assert!(s2.headers.is_empty() && s2.footers.is_empty());
+
+        // Unique, stable ids: ordinal-anchored ("section:N") + content.
+        assert_ne!(s0.id, s1.id);
+        assert_ne!(s1.id, s2.id);
+        assert_ne!(s0.id, s2.id);
+        let id0_stable = s0.id.clone();
+        let doc2: Document =
+            serde_json::from_slice(&read_docx_full(&pkg).expect("reread").ir).unwrap();
+        assert_eq!(doc2.sections[0].id, id0_stable, "read-stable ids");
+    }
+
+    /// Single-section guard: a document WITHOUT paragraph-level breaks still
+    /// produces exactly one section, and its id follows the historical
+    /// `["section:0"]` content-anchored derivation byte-for-byte (no id
+    /// churn — goldens and patch-op targets depend on it).
+    #[test]
+    fn test_single_section_id_recipe_unchanged() {
+        let doc_xml = format!(
+            "<w:document xmlns:w=\"{}\">\
+             <w:body>\
+             <w:p><w:r><w:t>Only content</w:t></w:r></w:p>\
+             <w:sectPr><w:pgSz w:w=\"12240\" w:h=\"15840\"/></w:sectPr>\
+             </w:body></w:document>",
+            fixtures::NS_WORD
+        );
+        let pkg_bytes =
+            fixtures::build_docx_with_parts(vec![("word/document.xml", doc_xml.as_bytes())]);
+        let pkg = parse_opc(&pkg_bytes).expect("should parse");
+        let doc: Document =
+            serde_json::from_slice(&read_docx_full(&pkg).expect("full").ir).unwrap();
+
+        assert_eq!(doc.sections.len(), 1, "no breaks → exactly one section");
+        let section = &doc.sections[0];
+        // The historical recipe: content_anchored("section", ["section:0"],
+        // items-json). Pin it so a future refactor cannot silently re-key.
+        let expected = ElementId::content_anchored(
+            "section",
+            &["section:0"],
+            &serde_json::to_string(&section.items).unwrap_or_default(),
+        );
+        assert_eq!(section.id, expected, "single-section id recipe unchanged");
+    }
+
+    /// `w:cols` attribute parsing (audit §9.5 B1: space_between ignored
+    /// @w:space). `@w:num` = column count, `@w:space` = inter-column spacing
+    /// in TWIPS (÷20 → pt); explicit `w:col` children carry `@w:w` widths;
+    /// an attribute-less `<w:cols/>` keeps the conventional 1-col / 240-twip
+    /// (12 pt) default so existing surfaces do not churn.
+    #[test]
+    fn test_cols_space_num_and_widths() {
+        let read_cols = |cols_xml: &str| -> Option<gp_core::ir::SectionColumns> {
+            let doc_xml = format!(
+                "<w:document xmlns:w=\"{}\">\
+                 <w:body><w:p><w:r><w:t>x</w:t></w:r></w:p>\
+                 <w:sectPr>{cols_xml}</w:sectPr></w:body></w:document>",
+                fixtures::NS_WORD
+            );
+            let pkg_bytes =
+                fixtures::build_docx_with_parts(vec![("word/document.xml", doc_xml.as_bytes())]);
+            let pkg = parse_opc(&pkg_bytes).expect("should parse");
+            let doc: Document =
+                serde_json::from_slice(&read_docx_full(&pkg).expect("full").ir).unwrap();
+            doc.sections[0]
+                .info
+                .as_ref()
+                .and_then(|i| i.columns.clone())
+        };
+
+        // num=2, space=720 twips → 2 cols, 36 pt between
+        let c = read_cols("<w:cols w:num=\"2\" w:space=\"720\"/>").expect("cols");
+        assert_eq!(c.count, Some(2));
+        assert_eq!(c.space_between, Some(36.0), "720 twips = 36 pt");
+
+        // num=3, space=480 → 3 cols, 24 pt between
+        let c = read_cols("<w:cols w:num=\"3\" w:space=\"480\"/>").expect("cols");
+        assert_eq!(c.count, Some(3));
+        assert_eq!(c.space_between, Some(24.0), "480 twips = 24 pt");
+
+        // explicit w:col children → widths in pt (twips ÷ 20)
+        let c = read_cols(
+            "<w:cols w:num=\"2\" w:space=\"720\">\
+             <w:col w:w=\"4320\"/><w:col w:w=\"4320\"/></w:cols>",
+        )
+        .expect("cols");
+        assert_eq!(c.count, Some(2));
+        assert_eq!(c.space_between, Some(36.0));
+        assert_eq!(
+            c.unequal_widths,
+            Some(vec![216.0, 216.0]),
+            "4320 twips = 216 pt"
+        );
+        assert_eq!(c.equal_width, Some(true));
+
+        // attribute-less <w:cols/> → conventional default (no churn)
+        let c = read_cols("<w:cols/>").expect("cols");
+        assert_eq!(c.count, Some(1));
+        assert_eq!(c.space_between, Some(12.0), "240-twip default = 12 pt");
     }
 
     /// test_parse_header_reference — header reference → header part loaded.

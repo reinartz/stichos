@@ -11,6 +11,8 @@
 //! See also: `docs/contracts/C15-formula-evaluation.md`
 
 mod evaluator;
+#[cfg(test)]
+mod fixture_parity;
 mod parity;
 pub mod parser;
 mod refuse;

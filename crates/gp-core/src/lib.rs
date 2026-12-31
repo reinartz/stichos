@@ -21,6 +21,7 @@ pub mod ir_convert;
 pub mod journal;
 pub mod macro_check;
 pub mod patch;
+pub mod patch_payload;
 pub mod policy;
 pub mod script;
 pub mod selfupdate;

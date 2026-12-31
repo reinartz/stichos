@@ -60,7 +60,7 @@ pub const TOOLS: &[ToolSpec] = &[
                 name: "detail",
                 param_type: ParamType::String,
                 required: false,
-                description: "Detail level: summary, full, or feature",
+                description: "Detail level: summary, full, feature (alias of full), or legacy ids/detailed. full/feature add the paginated content surface.",
             },
             ParamDef {
                 name: "features",
@@ -68,11 +68,29 @@ pub const TOOLS: &[ToolSpec] = &[
                 required: false,
                 description: "Feature blocks to include (styles, media, annots, ids, coords, bboxes)",
             },
+            ParamDef {
+                name: "max_elements",
+                param_type: ParamType::Number,
+                required: false,
+                description: "Element cap for the detail=full content surface; an element is one paragraph OR one table row OR one spreadsheet sheet row, so the cap bounds output on large tables/sheets (0 = unlimited; default 200). A table or sheet straddling the window reports rows_total/rows_emitted/rows_offset.",
+            },
+            ParamDef {
+                name: "offset",
+                param_type: ParamType::Number,
+                required: false,
+                description: "Elements to skip before emitting; an element is one paragraph OR one table row OR one spreadsheet sheet row (pagination cursor for detail=full).",
+            },
+            ParamDef {
+                name: "export",
+                param_type: ParamType::String,
+                required: false,
+                description: "Export the full content surface to a file (.json/.csv/.tsv); stdout then carries summary + export metadata only.",
+            },
         ],
         idempotent: true,
         deprecated: false,
         deprecation_notice: None,
-        schema_version: "1.6.0",
+        schema_version: "1.9.0",
     },
     ToolSpec {
         name: "render_document",
@@ -211,17 +229,28 @@ pub const TOOLS: &[ToolSpec] = &[
                 required: true,
                 description: "Path to the document file",
             },
+            // Wave E2 (defect H2): the handler accepts BOTH encodings — an op
+            // object ({"op": ...}) or a JSON-encoded op string — and hard-
+            // refuses any other entry type.  `param_type` stays StringArray:
+            // that is the declared HISTORICAL wire type (C7 v1.1.0), and
+            // accepting objects is additive leniency on the same array shape
+            // — no new ParamType variant is warranted (C7 additive-only).
             ParamDef {
                 name: "ops",
                 param_type: ParamType::StringArray,
                 required: true,
-                description: "JSON patch operations array (PatchOp variants)",
+                description: "Patch operations array: each entry is either an op object ({\"op\": ...}) or a JSON-encoded op string; entries of any other type are refused with a named-index error (never silently dropped)",
             },
+            // Wave E2 / defect H6 (doc-only fix): the handler's preview default
+            // is TRUE — owner decision D27 (project_concept.md §16: "dry_run
+            // defaults to true with a ≤20-op preview on apply_patch/edit_*",
+            // shipped as C7 additive v1.6); the previous "(default false)"
+            // text contradicted both the handler and D27 and was wrong.
             ParamDef {
                 name: "dry_run",
                 param_type: ParamType::Boolean,
                 required: false,
-                description: "If true, only compute preview (IR diff), no writes (default false)",
+                description: "If true, only compute preview (IR diff), no writes (default true — preview; pass dry_run:false to commit)",
             },
             ParamDef {
                 name: "format",
@@ -239,7 +268,7 @@ pub const TOOLS: &[ToolSpec] = &[
                 name: "direct",
                 param_type: ParamType::Boolean,
                 required: false,
-                description: "Apply directly without tracked-revisions (default false for docx)",
+                description: "Apply edits as committed changes; governs the executor's revision context (tracked-revision markup comes only from the track_insert/track_delete ops)",
             },
             ParamDef {
                 name: "author",
@@ -251,7 +280,11 @@ pub const TOOLS: &[ToolSpec] = &[
         idempotent: false,
         deprecated: false,
         deprecation_notice: None,
-        schema_version: "1.6.0",
+        // Wave E2 (2026-12-27): 1.6.0 → 1.6.1 — additive patch bump: the ops
+        // argument accepts BOTH encodings (op objects and JSON-encoded op
+        // strings; other entry types hard-refused).  Broader accepted input,
+        // same response shape; surface version stays 1.9.0 (max across tools).
+        schema_version: "1.6.1",
     },
     ToolSpec {
         name: "edit_text",
@@ -297,7 +330,7 @@ pub const TOOLS: &[ToolSpec] = &[
                 name: "direct",
                 param_type: ParamType::Boolean,
                 required: false,
-                description: "Apply directly without tracked-revisions (default false for docx)",
+                description: "Apply edits as committed changes; governs the executor's revision context (tracked-revision markup comes only from the track_insert/track_delete ops)",
             },
             ParamDef {
                 name: "author",
@@ -355,7 +388,7 @@ pub const TOOLS: &[ToolSpec] = &[
                 name: "direct",
                 param_type: ParamType::Boolean,
                 required: false,
-                description: "Apply directly without tracked-revisions (default false for docx)",
+                description: "Apply edits as committed changes; governs the executor's revision context (tracked-revision markup comes only from the track_insert/track_delete ops)",
             },
             ParamDef {
                 name: "author",
@@ -413,7 +446,7 @@ pub const TOOLS: &[ToolSpec] = &[
                 name: "direct",
                 param_type: ParamType::Boolean,
                 required: false,
-                description: "Apply directly without tracked-revisions (default false for docx)",
+                description: "Apply edits as committed changes; governs the executor's revision context (tracked-revision markup comes only from the track_insert/track_delete ops)",
             },
             ParamDef {
                 name: "author",
@@ -520,19 +553,19 @@ pub const TOOLS: &[ToolSpec] = &[
     // P3-23: create_document tool (C7 v1.2 additive)
     ToolSpec {
         name: "create_document",
-        description: "Create a new document from source content (markdown, html, typst) and return the result with provenance and fidelity budget. Response includes store_root path (null for dry_run) for blob retrieval when not dry_run.",
+        description: "Create a new document from source content (markdown, html, typst, spreadsheet/presentation IR JSON, csv, markdown-table) and return the result with provenance and fidelity budget. Response includes store_root path (null for dry_run) for blob retrieval when not dry_run.",
         params: &[
             ParamDef {
                 name: "source_type",
                 param_type: ParamType::String,
                 required: true,
-                description: "Source format: markdown, html, or typ",
+                description: "Source format: markdown, html, typ, spreadsheet, presentation, csv, or markdown-table",
             },
             ParamDef {
                 name: "format",
                 param_type: ParamType::String,
                 required: true,
-                description: "Target format: docx, odt, or pdf",
+                description: "Target format: docx, odt, pdf, xlsx, pptx, ods, or odp",
             },
             ParamDef {
                 name: "content",
@@ -568,7 +601,7 @@ pub const TOOLS: &[ToolSpec] = &[
                 name: "direct",
                 param_type: ParamType::Boolean,
                 required: false,
-                description: "Apply directly without tracked-revisions (default false)",
+                description: "Create-as-revisions mode only (--target): apply directly instead of emitting the revised variant with track-revisions enabled; no effect on other create paths",
             },
         ],
         idempotent: false,
@@ -615,7 +648,7 @@ pub const TOOLS: &[ToolSpec] = &[
                 name: "direct",
                 param_type: ParamType::Boolean,
                 required: false,
-                description: "Apply committed docx edits without tracked revisions (default: tracked)",
+                description: "Apply edits as committed changes; governs the executor's revision context (committed batches are never wrapped in revision markup — tracked-revision markup comes only from the track_insert/track_delete ops)",
             },
             ParamDef {
                 name: "author",
@@ -1050,13 +1083,14 @@ pub fn verify_c7_compliance() -> Result<Vec<&'static str>, String> {
                     errors.push(format!("tool '{}' (1.0.0) is not idempotent", tool.name));
                 }
             }
-            "1.1.0" | "1.2.0" | "1.2.1" | "1.3.0" | "1.4.0" | "1.5.0" | "1.6.0" | "1.7.0"
-            | "1.8.0" => {
-                // v1.1…v1.8 additive: non-idempotent tools allowed
+            "1.1.0" | "1.2.0" | "1.2.1" | "1.3.0" | "1.4.0" | "1.5.0" | "1.6.0" | "1.6.1"
+            | "1.7.0" | "1.8.0" | "1.9.0" => {
+                // v1.1…v1.9 additive: non-idempotent tools allowed
+                // (1.6.1 = Wave E2 apply_patch ops-encoding patch bump).
             }
             ver => {
                 errors.push(format!(
-                    "tool '{}' has unexpected version '{}', expected '1.0.0', '1.1.0', '1.2.0', '1.2.1', '1.3.0', '1.4.0', '1.5.0', '1.6.0', '1.7.0', or '1.8.0'",
+                    "tool '{}' has unexpected version '{}', expected '1.0.0', '1.1.0', '1.2.0', '1.2.1', '1.3.0', '1.4.0', '1.5.0', '1.6.0', '1.6.1', '1.7.0', '1.8.0', or '1.9.0'",
                     tool.name, ver
                 ));
             }
@@ -1125,9 +1159,15 @@ mod tests {
     fn test_all_tools_schema_version() {
         for tool in TOOLS {
             let expected = match tool.name {
-                "inspect_document" | "render_document" | "inspect_region" | "diff_documents"
-                | "apply_patch" | "edit_text" | "edit_cell" | "edit_structure"
-                | "annotate_pages" | "journal" => "1.6.0",
+                // B1 (OD2-C): inspect_document gained max_elements/offset/export
+                // params + the detail=full content surface (additive → 1.9.0).
+                "inspect_document" => "1.9.0",
+                // Wave E2 (defect H2): apply_patch 1.6.0 → 1.6.1 — additive
+                // patch bump: the ops argument accepts both encodings (op
+                // objects and JSON-encoded op strings).
+                "apply_patch" => "1.6.1",
+                "render_document" | "inspect_region" | "diff_documents" | "edit_text"
+                | "edit_cell" | "edit_structure" | "annotate_pages" | "journal" => "1.6.0",
                 "revert_document" => "1.1.0",
                 "check_update" => "1.2.0",
                 // W8 (lib-parity): script_tool gained doc/output/direct/author params.
@@ -1306,11 +1346,56 @@ mod tests {
     }
 
     // test_apply_patch_is_non_idempotent — verify apply_patch is not idempotent
+    // (Wave E2: version 1.6.0 → 1.6.1, additive ops-encoding patch bump)
     #[test]
     fn test_apply_patch_is_non_idempotent() {
         let tool = get_tool("apply_patch").expect("apply_patch tool must exist");
         assert!(!tool.idempotent, "apply_patch must not be idempotent");
-        assert_eq!(tool.schema_version, "1.6.0");
+        assert_eq!(tool.schema_version, "1.6.1");
+    }
+
+    // Wave E2: the apply_patch spec descriptions must reflect the shipped
+    // contract — dual ops encoding (H2) and the dry_run preview default true
+    // (H6; owner decision D27, the handler was right, the old spec text was
+    // wrong).
+    #[test]
+    fn test_apply_patch_spec_descriptions_dual_encoding_and_dry_run_default() {
+        let tool = get_tool("apply_patch").expect("apply_patch tool must exist");
+        let ops = tool
+            .params
+            .iter()
+            .find(|p| p.name == "ops")
+            .expect("ops param");
+        assert!(
+            ops.description.contains("op object")
+                && ops.description.contains("JSON-encoded op string"),
+            "ops description must document BOTH encodings: {}",
+            ops.description
+        );
+        assert!(
+            ops.description.contains("refused")
+                && ops.description.contains("never silently dropped"),
+            "ops description must state the refusal behavior: {}",
+            ops.description
+        );
+        // The declared wire type stays the historical StringArray (additive
+        // leniency rationale lives in the spec.rs code comment).
+        assert!(matches!(ops.param_type, ParamType::StringArray));
+        let dry_run = tool
+            .params
+            .iter()
+            .find(|p| p.name == "dry_run")
+            .expect("dry_run param");
+        assert!(
+            dry_run.description.contains("default true"),
+            "dry_run description must state the preview default true (D27): {}",
+            dry_run.description
+        );
+        assert!(
+            dry_run.description.contains("dry_run:false"),
+            "dry_run description must document the commit opt-out: {}",
+            dry_run.description
+        );
     }
 
     // test_create_document_is_non_idempotent — verify create_document is not idempotent (C7 v1.2.1)

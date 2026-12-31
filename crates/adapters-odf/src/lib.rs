@@ -9,6 +9,7 @@
 //! - RelaxNG validation gate via `rng_validate` module
 //! - `office:annotation` (comment) feature nodes for odt/ods/odp via `comments` (W6.3)
 //! - Shared `styles.xml` parsing and style resolution via `styles` (W6.3)
+//! - ODF core document properties (meta.xml read/write) via `core_props` (audit B1/C2)
 //!
 //! Diagnostic codes:
 //! - ODF-E-001: ODF package error
@@ -19,10 +20,15 @@
 //! - ODF-E-021: patch element target not resolvable in content.xml
 //! - ODF-E-022: patch op operand not applicable to the target format/element
 //! - ODF-E-023: patch batch conflict (overlapping mutation targets)
+//! - ODF-E-024: dangling ODF manifest entry (create self-gate, A3)
+//! - ODF-E-025: orphan ODF part (create self-gate, A3)
+//! - ODF-E-026: ODF part not well-formed XML (create self-gate, A3)
+//! - ODF-E-027: ODF mimetype invalid (create self-gate, A3)
 
 pub mod census;
 pub mod comment_writer;
 pub mod comments;
+pub mod core_props;
 pub mod create;
 pub mod formula;
 pub mod lossless_suite;
@@ -38,5 +44,6 @@ pub mod revision_reader;
 pub mod revision_writer;
 pub mod rng_validate;
 pub mod styles;
+pub mod validate;
 pub mod writer;
 pub mod xml;

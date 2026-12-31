@@ -750,3 +750,208 @@ def embedded_ole(ctx, nnn):
     return BuildResult(
         path=path, title=f"Embedded OLE object xlsx {nnn:03d}", reference_text=ref, notes=notes
     )
+
+
+_REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_REL_PKG_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+_XML_PROLOG = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+
+
+def _si(text: str, preserve: bool = False) -> str:
+    """One `<si>` entry; `preserve` adds xml:space="preserve" (leading/trailing
+    whitespace must survive the round-trip — Excel's own encoding)."""
+    attr = ' xml:space="preserve"' if preserve else ""
+    return f"<si><t{attr}>{escape(text)}</t></si>"
+
+
+@builder("shared-strings", "xlsx")
+def shared_strings(ctx, nnn):
+    """Excel-native shared-string encoding: `t="s"` cells indexing into an
+    `xl/sharedStrings.xml` table.
+
+    openpyxl's writer emits `t="inlineStr"` and never produces a sharedStrings
+    part, so the package is built here as raw zip entries — the encoding Excel,
+    LibreOffice and Google Sheets all use, and the one the corpus had zero of
+    (alignment audit 2026-12-13 §2 V1: `set_cell_value` corrupted `t="s"`
+    workbooks and no sweep could catch it).  Hand-built for determinism: no
+    openpyxl, no docProps wall-clock; `normalize_zip` pins the container.
+
+    001: plain `<si>` table (escaping + xml:space edges).
+    002 (D2): rich `<si>` runs — `<r><rPr>…</rPr><t>…</t></r>` carrying
+    bold/strike/color/size (plus one italic run the reader parses but drops),
+    with openpyxl's `rich_text=True` as the read-side ground truth.
+    """
+    if nnn == 1:
+        # Four unique strings; si[1] carries an ampersand (escaping), si[2]
+        # carries leading/trailing whitespace (xml:space="preserve").
+        strings = ["Alpha", "Beta & Co", " padded ", "Gamma"]
+        sst = (
+            _XML_PROLOG
+            + f'<sst xmlns="{_SHEET_NS}" count="5" uniqueCount="4">'
+            + _si(strings[0])
+            + _si(strings[1])
+            + _si(strings[2], preserve=True)
+            + _si(strings[3])
+            + "</sst>"
+        )
+        # count=5 (t="s" cell references: A1,B1,A2,A3,B3), uniqueCount=4 — B3
+        # reuses si[0], so count > uniqueCount exactly as in a real Excel file.
+        sheet = (
+            _XML_PROLOG
+            + f'<worksheet xmlns="{_SHEET_NS}"><sheetData>'
+            + '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>'
+            + '<row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2"><v>42</v></c></row>'
+            + '<row r="3"><c r="A3" t="s"><v>3</v></c><c r="B3" t="s"><v>0</v></c></row>'
+            + "</sheetData></worksheet>"
+        )
+        ref = "Alpha\nBeta & Co\n padded \n42\nGamma\nAlpha"
+        notes = (
+            "Excel-native shared-string encoding: every string cell is t=\"s\" indexing "
+            "into xl/sharedStrings.xml (count=5 references, uniqueCount=4 — B3 reuses "
+            "si[0]); B2 is numeric. openpyxl's writer emits t=\"inlineStr\" and never "
+            "produces a sharedStrings part, so this package is hand-built as raw zip "
+            "entries. si[1] carries an ampersand (escaping) and si[2] carries "
+            "leading/trailing whitespace with xml:space=\"preserve\" (whitespace must "
+            "survive the round-trip). This is the fixture class the alignment audit's "
+            "V1 blocker needed and the corpus lacked: set_cell_value on a t=\"s\" cell "
+            "must append a new <si>, bump uniqueCount, and repoint the cell's <v> — "
+            "never replace the <v> index-span with literal text. reference_text lists "
+            "the six resolved cell values in reading order."
+        )
+    else:
+        # D2: six unique strings, five of them RICH (CT_Rst `<r>` runs); seven
+        # t="s" references — A4 reuses si[1], so count > uniqueCount exactly as
+        # in a real Excel file.  Run props exercise exactly what the B3 reader
+        # extracts per run (bold / strike / color rgb / sz val); the italic run
+        # is parsed but DROPPED by the reader (known limit, pinned by the d2
+        # pyoracle); whitespace runs carry xml:space="preserve" on the run's <t>.
+        sst = (
+            _XML_PROLOG
+            + f'<sst xmlns="{_SHEET_NS}" count="7" uniqueCount="6">'
+            + _si("Plain Alpha")
+            + "<si>"
+            + "<r><rPr><b/></rPr><t>Bold </t></r>"
+            + "<r><t>middle </t></r>"
+            + "<r><rPr><i/></rPr><t>ital </t></r>"
+            + '<r><rPr><color rgb="FFFF0000"/></rPr><t>red</t></r>'
+            + "</si>"
+            + "<si>"
+            + '<r><rPr><sz val="14"/></rPr><t>Fourteen point</t></r>'
+            + "</si>"
+            + "<si>"
+            + "<r><rPr><strike/></rPr><t>struck </t></r>"
+            + '<r><rPr><color rgb="FF1F4E79"/></rPr><t>'
+            + escape("Blue & Co")
+            + "</t></r>"
+            + "</si>"
+            + _si(" padded ", preserve=True)
+            + "<si>"
+            + "<r><t>trim</t></r>"
+            + '<r><t xml:space="preserve">  kept  </t></r>'
+            + "</si>"
+            + "</sst>"
+        )
+        # count=7 (t="s" references: A1,B1,A2,B2,A3,B3,A4), uniqueCount=6 —
+        # A4 reuses si[1] (the rich mixed-run entry); B4 is numeric.
+        sheet = (
+            _XML_PROLOG
+            + f'<worksheet xmlns="{_SHEET_NS}"><sheetData>'
+            + '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>'
+            + '<row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2" t="s"><v>3</v></c></row>'
+            + '<row r="3"><c r="A3" t="s"><v>4</v></c><c r="B3" t="s"><v>5</v></c></row>'
+            + '<row r="4"><c r="A4" t="s"><v>1</v></c><c r="B4"><v>42</v></c></row>'
+            + "</sheetData></worksheet>"
+        )
+        ref = (
+            "Plain Alpha\nBold middle ital red\nFourteen point\n"
+            "struck Blue & Co\n padded \ntrim  kept  \nBold middle ital red\n42"
+        )
+        notes = (
+            "D2 rich shared-string table: five of the six unique <si> entries are "
+            "RICH (CT_Rst <r> runs) — bold / strike / color(rgb) / sz(val) runs "
+            "exercise exactly what the B3 reader extracts per run, plus one italic "
+            "run the reader parses but DROPS (known limit, pinned by the d2 "
+            "pyoracle). si[3] carries an ampersand inside a run (escaping), si[4] "
+            "is a plain xml:space=\"preserve\" entry, and si[5]'s second run keeps "
+            "leading/trailing whitespace via xml:space on the run's <t>. count=7 "
+            "references, uniqueCount=6 — A4 reuses si[1]; B4 is numeric. openpyxl "
+            "never writes rich SST runs, but its rich_text=True reader reads this "
+            "table back as CellRichText and is the read-side ground truth. "
+            "reference_text lists the eight resolved cell values in reading order "
+            "(runs concatenated per cell)."
+        )
+    styles = (
+        _XML_PROLOG
+        + f'<styleSheet xmlns="{_SHEET_NS}">'
+        + '<fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>'
+        + '<fills count="2"><fill><patternFill patternType="none"/></fill>'
+        + '<fill><patternFill patternType="gray125"/></fill></fills>'
+        + '<borders count="1"><border><left/><right/><top/><bottom/>'
+        + "<diagonal/></border></borders>"
+        + '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" '
+        + 'borderId="0"/></cellStyleXfs>'
+        + '<cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" '
+        + 'xfId="0"/></cellXfs>'
+        + '<cellStyles count="1"><cellStyle name="Normal" xfId="0" '
+        + 'builtinId="0"/></cellStyles>'
+        + "</styleSheet>"
+    )
+    entries = {
+        "[Content_Types].xml": (
+            _XML_PROLOG
+            + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            + '<Default Extension="rels" ContentType="application/vnd.openxmlformats-'
+            + 'package.relationships+xml"/>'
+            + '<Default Extension="xml" ContentType="application/xml"/>'
+            + '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.'
+            + 'openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+            + '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/'
+            + 'vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+            + '<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.'
+            + 'openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>'
+            + '<Override PartName="/xl/styles.xml" ContentType="application/vnd.'
+            + 'openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+            + "</Types>"
+        ),
+        "_rels/.rels": (
+            _XML_PROLOG
+            + f'<Relationships xmlns="{_REL_PKG_NS}">'
+            + f'<Relationship Id="rId1" Type="{_REL_NS}/officeDocument" '
+            + 'Target="xl/workbook.xml"/></Relationships>'
+        ),
+        "xl/workbook.xml": (
+            _XML_PROLOG
+            + f'<workbook xmlns="{_SHEET_NS}" xmlns:r="{_REL_NS}">'
+            + '<sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets>'
+            + "</workbook>"
+        ),
+        "xl/_rels/workbook.xml.rels": (
+            _XML_PROLOG
+            + f'<Relationships xmlns="{_REL_PKG_NS}">'
+            + f'<Relationship Id="rId1" Type="{_REL_NS}/worksheet" '
+            + 'Target="worksheets/sheet1.xml"/>'
+            + f'<Relationship Id="rId2" Type="{_REL_NS}/sharedStrings" '
+            + 'Target="sharedStrings.xml"/>'
+            + f'<Relationship Id="rId3" Type="{_REL_NS}/styles" '
+            + 'Target="styles.xml"/></Relationships>'
+        ),
+        "xl/worksheets/sheet1.xml": sheet,
+        "xl/sharedStrings.xml": sst,
+        "xl/styles.xml": styles,
+    }
+    # Sanity: the table and the sheet agree.
+    if nnn == 1:
+        assert sst.count("<si>") == 4, sst
+        assert sheet.count('t="s"') == 5, sheet
+        assert 'uniqueCount="4"' in sst and 'count="5"' in sst
+    else:
+        assert sst.count("<si>") == 6, sst
+        assert sheet.count('t="s"') == 7, sheet
+        assert 'uniqueCount="6"' in sst and 'count="7"' in sst
+
+    path = ctx.tmp / "fixture.xlsx"
+    zip_write(path, {k: v.encode("utf-8") for k, v in entries.items()})
+
+    return BuildResult(
+        path=path, title=f"Shared strings xlsx {nnn:03d}", reference_text=ref, notes=notes
+    )

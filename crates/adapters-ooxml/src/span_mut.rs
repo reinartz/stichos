@@ -14,7 +14,7 @@ use gp_core::diagnostics::Severity;
 use std::collections::BTreeMap;
 
 use crate::xml::ByteSpan;
-use crate::xml::{escape_xml_text, parse_xml, TagName, XmlDocument, XmlNode};
+use crate::xml::{escape_xml_attr, escape_xml_text, parse_xml, TagName, XmlDocument, XmlNode};
 
 // ---------------------------------------------------------------------------
 // Mutation types
@@ -64,8 +64,10 @@ pub struct SpanMutation {
 pub enum MutationKind {
     ReplaceText(String),
     /// Set the *text content* of an element (its first `w:t`/text child), blanking
-    /// any further text children in the same subtree. Creates a run/text child when
-    /// the target element has none. Injected text is XML-escaped.
+    /// any further text children in the same subtree.  Creates a run/text child
+    /// when the target is an empty `w:p`/`w:r`; any other carrier-less element
+    /// refuses OOX-E-100 (the Wave G corruption guard — see `apply_element_text`).
+    /// Injected text is XML-escaped.
     SetElementText {
         text: String,
     },
@@ -89,16 +91,23 @@ pub enum MutationKind {
         name: TagName,
         value: String,
     },
-    WrapDelete,
+    /// Wrap the target node in a `w:del` revision element. `author`/`timestamp`
+    /// come from the `TrackDelete` op (A9 / audit V10); an empty timestamp
+    /// falls back to the current UTC ISO-8601 time.
+    WrapDelete {
+        author: String,
+        timestamp: String,
+    },
     /// Assign a style attribute to a paragraph/run element's properties node.
     SetStyleAttr(String),
-    /// Set run properties (`w:rPr`) on a run element.
-    SetRunProps {
-        bold: bool,
-        italic: bool,
-        font_name: Option<String>,
-        font_size_pt: Option<f32>,
-    },
+    /// Set run properties (`w:rPr`) on a run element.  The payload is the
+    /// canonical [`gp_core::patch::RunProperties`] (G6 extended it with the
+    /// strike/highlight/vertAlign/smallCaps groups; B1 completed the
+    /// python-docx 1.2.0 `Font` surface — 27/27 data props); value fields
+    /// were validated pre-route (`validate_run_props` — OOX-E-102), so the
+    /// writer never sees an unknown highlight/vertAlign/underline value or
+    /// a non-hex color.
+    SetRunProps(gp_core::patch::RunProperties),
     /// Add a hyperlink to a paragraph/run element.
     AddHyperlink {
         target: String,
@@ -437,8 +446,16 @@ fn refresh_span(node: &mut XmlNode) {
 /// Rewrite an element's text content. `escaped` must already be XML-escaped.
 ///
 /// The first text carrier in the subtree receives the new text, every further
-/// text carrier in the subtree is blanked, and when the element carries no text
-/// at all a `w:r`/`w:t` (or plain text child, for non-Word containers) is created.
+/// text carrier in the subtree is blanked.  When the element carries no text
+/// at all, the legitimate run-creation branches handle the empty text
+/// containers (`w:p` gets a fresh `w:r`, `w:r` a fresh `w:t` — an empty
+/// paragraph/run text set must keep working); ANY OTHER element refuses with
+/// OOX-E-100.  The pre-G5 fallback injected a RAW text child at the element
+/// level for everything else (schema-invalid — e.g.
+/// `<w:commentRangeStart>text</w:commentRangeStart>`, `<p:sp>ALPHA</p:sp>` —
+/// and invisible to reader round-trips, so the corruption slipped past load
+/// checks); Wave G removed that class at this single chokepoint, which covers
+/// every route (docx/pptx/xlsx span mutations) at once.
 fn apply_element_text(
     node: &mut XmlNode,
     escaped: &str,
@@ -452,13 +469,16 @@ fn apply_element_text(
                 let new_child = match name.local_name.as_str() {
                     "p" => make_run_with_text(escaped),
                     "r" => make_text_element(escaped),
-                    _ => XmlNode::Text {
-                        text: escaped.to_string(),
-                        span: ByteSpan {
-                            offset: 0,
-                            length: escaped.len(),
-                        },
-                    },
+                    _ => {
+                        return Err(Diagnostic::new(
+                            "OOX-E-100",
+                            Severity::Error,
+                            format!(
+                                "Element '{}' has no text carrier; refusing a corrupting raw-text injection",
+                                name.qname()
+                            ),
+                        ))
+                    }
                 };
                 children.push(new_child);
             }
@@ -639,26 +659,61 @@ fn apply_style_attr(node: &mut XmlNode, style_id: &str) -> Result<ByteSpan, Diag
     }
 }
 
-/// Relative order of `w:rPr` children per the WordprocessingML CT_RPr sequence.
-fn rpr_rank(local_name: &str) -> usize {
-    match local_name {
-        "rStyle" => 0,
-        "rFonts" => 1,
-        "b" | "bCs" => 2,
-        "i" | "iCs" => 3,
-        "caps" | "smallCaps" => 4,
-        "strike" | "dstrike" => 5,
-        "color" => 6,
-        "spacing" => 7,
-        "w" => 8,
-        "kern" => 9,
-        "position" => 10,
-        "sz" | "szCs" => 11,
-        "u" => 12,
-        "vertAlign" => 13,
-        "lang" => 20,
-        _ => 30,
+/// Remove an attribute by its qualified name, tolerating both TagName
+/// shapes the DOM can hold (the mirror of [`set_attr`] — used by the B1
+/// tri-state `Some(true)` upsert, which strips an existing `w:val="0"` to
+/// match python-docx's True rewrite `<w:caps w:val="0"/> → <w:caps/>`).
+fn remove_attr(attrs: &mut std::collections::BTreeMap<TagName, String>, qname: &str) {
+    if let Some(existing) = attrs.keys().find(|k| k.qname() == qname).cloned() {
+        attrs.remove(&existing);
     }
+}
+
+/// Upsert a value-carrying `w:rPr` child: replace an existing `w:val` in
+/// place (the rFonts/sz pattern) or insert the element at its
+/// `CT_RPR_CHILD_ORDER` slot.  Used by the B1 `underline`/`color` fields
+/// (the G6 `highlight`/`vertAlign` loop keeps its inline form).
+fn upsert_rpr_value(pr_children: &mut Vec<XmlNode>, local: &str, val: &str) {
+    let esc = escape_xml_attr(val);
+    if let Some(existing) = pr_children
+        .iter_mut()
+        .find(|c| matches!(c, XmlNode::Element{name:n,..} if is_word_elem(n, local)))
+    {
+        if let XmlNode::Element { attributes, .. } = existing {
+            set_attr(attributes, "w:val", esc);
+        }
+    } else {
+        let mut a = BTreeMap::new();
+        a.insert(wtag("val"), esc);
+        insert_in_rpr_order(
+            pr_children,
+            &XmlNode::Element {
+                name: wtag(local),
+                attributes: a,
+                namespaces: vec![],
+                children: vec![],
+                span: ByteSpan {
+                    offset: 0,
+                    length: 0,
+                },
+            },
+        );
+    }
+}
+
+/// Relative order of `w:rPr` children per the CT_RPr sequence — the crate's
+/// single order table lives in `docx_writer::CT_RPR_CHILD_ORDER` (shared
+/// with the C1 `set_style_ext` schema-ordered upsert, so the two routes can
+/// never drift apart).  G6 (D4): this replaces the old hand-rolled rank
+/// match in this module — the shared table adds the previously-missing
+/// `highlight` (and the other CT_RPrBase neighbours), so a `w:highlight`
+/// written beside a `w:u` / `w:vertAlign` lands in schema position instead
+/// of trailing the rPr.
+fn rpr_rank(local_name: &str) -> usize {
+    crate::docx_writer::CT_RPR_CHILD_ORDER
+        .iter()
+        .position(|n| *n == local_name)
+        .unwrap_or(usize::MAX)
 }
 
 /// Insert `child` into `children` respecting the CT_RPr child order.
@@ -678,16 +733,28 @@ fn insert_in_rpr_order(children: &mut Vec<XmlNode>, child: &XmlNode) {
 }
 
 /// Set direct run formatting on a run element by creating/updating its `w:rPr`
-/// (always the first child of `w:r`).
+/// (always the first child of `w:r`).  G6 (D4) extends the original four
+/// groups (bold/italic/font/size — set-only semantics preserved) with
+/// `strike`/`smallCaps` (set-only on/off elements, the `b`/`i` pattern) and
+/// `highlight`/`vertAlign` (value-carrying elements, upserted in place like
+/// `rFonts`/`sz`).  B1 (workplan 2026-12-30) completes the python-docx
+/// 1.2.0 `Font` surface (27/27 data props — the mapping table lives on
+/// `gp_core::patch::RunProperties`): tri-state boolean switches
+/// (`caps`/`dstrike`/`shadow`/`outline`/`emboss`/`imprint`/`vanish`/
+/// `webHidden`/`cs`/`bCs`/`iCs`/`oMath`/`noProof`/`rtl`/`snapToGrid`/
+/// `specVanish` — `Some(true)` bare element, `Some(false)` `w:val="0"`,
+/// the python-docx `_set_bool_prop` wire form) plus `underline`/`color`
+/// value upserts.  Every insert lands at its `CT_RPR_CHILD_ORDER` slot.
 fn apply_run_props(
     node: &mut XmlNode,
-    bold: bool,
-    italic: bool,
-    font_name: Option<&str>,
-    font_size_pt: Option<f32>,
+    props: &gp_core::patch::RunProperties,
 ) -> Result<ByteSpan, Diagnostic> {
     match node {
         XmlNode::Element { children, .. } => {
+            let bold = props.bold;
+            let italic = props.italic;
+            let font_name = props.font_name.as_deref();
+            let font_size_pt = props.font_size_pt;
             let pr_idx = children.iter().position(
                 |c| matches!(c, XmlNode::Element { name: n, .. } if is_word_elem(n, "rPr")),
             );
@@ -795,6 +862,130 @@ fn apply_run_props(
                         );
                     }
                 }
+                // G6 (D4): the four Wave-G run-prop groups.  `strike` and
+                // `smallCaps` are set-only on/off elements (the `b`/`i`
+                // pattern — `false`/absent never writes an explicit
+                // `val="0"`); `highlight` and `vertAlign` are value-carrying
+                // elements upserted in place (the `rFonts`/`sz` pattern).
+                // Values were validated pre-route (OOX-E-102), so the
+                // `w:val` written here is always a valid ECMA enum member.
+                if props.strike
+                    && !pr_children.iter().any(
+                        |c| matches!(c, XmlNode::Element{name:n,..} if is_word_elem(n,"strike")),
+                    )
+                {
+                    insert_in_rpr_order(pr_children, &on_off("strike"));
+                }
+                if props.small_caps
+                    && !pr_children.iter().any(
+                        |c| matches!(c, XmlNode::Element{name:n,..} if is_word_elem(n,"smallCaps")),
+                    )
+                {
+                    insert_in_rpr_order(pr_children, &on_off("smallCaps"));
+                }
+                for (local, value) in [
+                    ("highlight", props.highlight.as_deref()),
+                    ("vertAlign", props.vert_align.as_deref()),
+                ] {
+                    let Some(value) = value else { continue };
+                    let esc = escape_xml_attr(value);
+                    if let Some(existing) = pr_children.iter_mut().find(
+                        |c| matches!(c, XmlNode::Element{name:n,..} if is_word_elem(n, local)),
+                    ) {
+                        if let XmlNode::Element { attributes, .. } = existing {
+                            set_attr(attributes, "w:val", esc);
+                        }
+                    } else {
+                        let mut a = BTreeMap::new();
+                        a.insert(wtag("val"), esc);
+                        insert_in_rpr_order(
+                            pr_children,
+                            &XmlNode::Element {
+                                name: wtag(local),
+                                attributes: a,
+                                namespaces: vec![],
+                                children: vec![],
+                                span: ByteSpan {
+                                    offset: 0,
+                                    length: 0,
+                                },
+                            },
+                        );
+                    }
+                }
+                // B1 (workplan 2026-12-30): the remaining python-docx Font
+                // props, riding the same rPr writer.  The tri-state bools
+                // mirror python-docx `_set_bool_prop` exactly —
+                // `Some(true)` writes the BARE element and strips any
+                // existing `w:val` (python-docx True rewrites
+                // `<w:caps w:val="0"/>` back to `<w:caps/>`), `Some(false)`
+                // writes `w:val="0"` (created or upserted), `None` leaves
+                // the run untouched.  `underline`/`color` are
+                // value-carrying upserts (the highlight/vertAlign pattern);
+                // values were validated pre-route (OOX-E-102), so `w:u`
+                // always carries an ECMA ST_Underline member and `w:color`
+                // an RRGGBB hex (uppercased to the python-docx `RGBColor`
+                // wire form).  Every insert lands at its
+                // `CT_RPR_CHILD_ORDER` slot.
+                for (local, value) in [
+                    ("caps", props.caps),
+                    ("dstrike", props.double_strike),
+                    ("shadow", props.shadow),
+                    ("outline", props.outline),
+                    ("emboss", props.emboss),
+                    ("imprint", props.imprint),
+                    ("vanish", props.vanish),
+                    ("webHidden", props.web_hidden),
+                    ("cs", props.complex_script),
+                    ("bCs", props.cs_bold),
+                    ("iCs", props.cs_italic),
+                    ("oMath", props.math),
+                    ("noProof", props.no_proof),
+                    ("rtl", props.rtl),
+                    ("snapToGrid", props.snap_to_grid),
+                    ("specVanish", props.spec_vanish),
+                ] {
+                    let Some(v) = value else { continue };
+                    let upserted = if let Some(existing) = pr_children.iter_mut().find(
+                        |c| matches!(c, XmlNode::Element{name:n,..} if is_word_elem(n, local)),
+                    ) {
+                        if let XmlNode::Element { attributes, .. } = existing {
+                            if v {
+                                remove_attr(attributes, "w:val");
+                            } else {
+                                set_attr(attributes, "w:val", "0".to_string());
+                            }
+                        }
+                        true
+                    } else {
+                        false
+                    };
+                    if !upserted {
+                        let mut a = BTreeMap::new();
+                        if !v {
+                            a.insert(wtag("val"), "0".to_string());
+                        }
+                        insert_in_rpr_order(
+                            pr_children,
+                            &XmlNode::Element {
+                                name: wtag(local),
+                                attributes: a,
+                                namespaces: vec![],
+                                children: vec![],
+                                span: ByteSpan {
+                                    offset: 0,
+                                    length: 0,
+                                },
+                            },
+                        );
+                    }
+                }
+                if let Some(u) = props.underline.as_deref() {
+                    upsert_rpr_value(pr_children, "u", u);
+                }
+                if let Some(c) = props.color.as_deref() {
+                    upsert_rpr_value(pr_children, "color", &c.to_uppercase());
+                }
             }
             refresh_span(node);
             Ok(node_span(node).clone())
@@ -876,7 +1067,35 @@ pub fn apply_span_mutation(
     let _original_len = source.len();
     let old_span = mutation.span.clone();
 
-    let changed_span = apply_mut_to_node(&mut doc.root, &mutation.span, &mutation.kind)?;
+    // G8 (OD7/D1): element delete removes the located node from its PARENT.
+    // The pre-G8 `DeleteNode` arm in `apply_mut_to_node` searched the MATCHED
+    // node's own children for the target span, so a delete at any depth >= 1
+    // always refused "DeleteNode: no matching child" (the corpus gap registry
+    // recorded it as a writer defect).  Resolution is now parent-side; the
+    // whole root is re-serialized below (the `target_bytes == None` path),
+    // which is why stale descendant spans do not matter.
+    let changed_span = if matches!(mutation.kind, MutationKind::DeleteNode) {
+        if root_span.offset == mutation.span.offset && root_span.length == mutation.span.length {
+            return Err(Diagnostic::new(
+                "OOX-E-002",
+                Severity::Error,
+                "Cannot delete the document root element".to_string(),
+            ));
+        }
+        if !delete_node_at_span(&mut doc.root, &mutation.span) {
+            return Err(Diagnostic::new(
+                "OOX-E-002",
+                Severity::Error,
+                format!(
+                    "DeleteNode: no node at span offset={}",
+                    mutation.span.offset
+                ),
+            ));
+        }
+        mutation.span.clone()
+    } else {
+        apply_mut_to_node(&mut doc.root, &mutation.span, &mutation.kind)?
+    };
 
     let target_bytes = if matches!(mutation.kind, MutationKind::DeleteNode) {
         None
@@ -941,7 +1160,7 @@ fn apply_mut_to_node(
     if ns.offset != span.offset || ns.length != span.length {
         if let XmlNode::Element { children, .. } = node {
             for child in children {
-                if let Some(result) = apply_mut_recursive(child, span, kind) {
+                if let Some(result) = apply_mut_recursive(child, span, kind)? {
                     return Ok(result);
                 }
             }
@@ -1096,6 +1315,12 @@ fn apply_mut_to_node(
                 ),
             )),
         },
+        // Legacy arm — NOT the live G8 path.  `apply_span_mutation` resolves
+        // DeleteNode parent-side (`delete_node_at_span`) before reaching here,
+        // because this arm searches the MATCHED node's own children for the
+        // target span and can therefore never delete the matched node itself
+        // (the corpus gap-registry writer defect G8 fixes).  Kept as the
+        // one-level "remove a matching child" fallback for direct callers.
         MutationKind::DeleteNode => match node {
             XmlNode::Element { children, .. } => {
                 let pos = children.iter().position(|c| {
@@ -1131,12 +1356,7 @@ fn apply_mut_to_node(
             )),
         },
         MutationKind::SetStyleAttr(style_id) => apply_style_attr(node, style_id),
-        MutationKind::SetRunProps {
-            bold,
-            italic,
-            font_name,
-            font_size_pt,
-        } => apply_run_props(node, *bold, *italic, font_name.as_deref(), *font_size_pt),
+        MutationKind::SetRunProps(props) => apply_run_props(node, props),
         MutationKind::AddHyperlink {
             target,
             tooltip,
@@ -1188,8 +1408,12 @@ fn apply_mut_to_node(
                 )),
             }
         }
-        MutationKind::WrapDelete => {
-            // Wrap this node in a w:del element.
+        MutationKind::WrapDelete { author, timestamp } => {
+            // Wrap this node in a w:del element carrying the ECMA-376
+            // revision metadata (A9 / audit V10): w:id, w:author, w:date.
+            // Author/date come from the TrackDelete op's fields (the pre-A9
+            // wrapper hardcoded the author and emitted a non-ISO-8601 date);
+            // an empty timestamp falls back to the current UTC ISO-8601 time.
             // Replace this node's children with the w:del wrapper containing the old content.
             match node {
                 XmlNode::Element {
@@ -1199,36 +1423,16 @@ fn apply_mut_to_node(
                     children,
                     span: s,
                 } => {
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default();
-                    let del_id = format!("{:016x}", now.as_nanos());
-                    let timestamp = format!("{:010}.{:09}", now.as_secs(), now.subsec_nanos());
+                    let del_id = crate::revision_writer::RevisionWriter::gen_revision_id();
+                    let date = if timestamp.is_empty() {
+                        crate::executor::utc_now_iso()
+                    } else {
+                        timestamp.clone()
+                    };
                     let mut del_attrs = BTreeMap::new();
-                    del_attrs.insert(
-                        TagName {
-                            prefix: Some("w".into()),
-                            local_name: "id".into(),
-                            namespace_uri: None,
-                        },
-                        del_id.clone(),
-                    );
-                    del_attrs.insert(
-                        TagName {
-                            prefix: Some("w".into()),
-                            local_name: "author".into(),
-                            namespace_uri: None,
-                        },
-                        "stichos".into(),
-                    );
-                    del_attrs.insert(
-                        TagName {
-                            prefix: Some("w".into()),
-                            local_name: "date".into(),
-                            namespace_uri: None,
-                        },
-                        timestamp,
-                    );
+                    del_attrs.insert(wtag("id"), del_id);
+                    del_attrs.insert(wtag("author"), escape_xml_attr(author));
+                    del_attrs.insert(wtag("date"), escape_xml_attr(&date));
                     let del_node = XmlNode::Element {
                         name: TagName::local("w:del"),
                         attributes: del_attrs,
@@ -1264,10 +1468,14 @@ fn apply_mut_recursive(
     node: &mut XmlNode,
     span: &ByteSpan,
     kind: &MutationKind,
-) -> Option<ByteSpan> {
+) -> Result<Option<ByteSpan>, Diagnostic> {
     let ns = node_span(node);
     if ns.offset == span.offset && ns.length == span.length {
-        apply_mut_to_node(node, span, kind).ok()
+        // An exact-span match IS the target — propagate its failure.  The
+        // pre-G5 `.ok()` here swallowed the real diagnostic (e.g. the
+        // OOX-E-100 carrier-guard refusal from `apply_element_text`) into a
+        // generic "No matching node" further up — an INV-2 misreport.
+        apply_mut_to_node(node, span, kind).map(Some)
     } else if let XmlNode::Element { children, .. } = node {
         // Mutations that must replace a node with a sibling wrapper (hyperlink around
         // a run) are handled here, where the parent's child list is in hand.
@@ -1286,20 +1494,44 @@ fn apply_mut_recursive(
                         hyperlink_around_child(children, idx, &rid, tooltip.as_deref())
                     {
                         refresh_span(node);
-                        return Some(result);
+                        return Ok(Some(result));
                     }
                 }
             }
         }
         for child in children.iter_mut() {
-            if let Some(result) = apply_mut_recursive(child, span, kind) {
-                return Some(result);
+            if let Some(result) = apply_mut_recursive(child, span, kind)? {
+                return Ok(Some(result));
             }
         }
-        None
+        Ok(None)
     } else {
-        None
+        Ok(None)
     }
+}
+
+/// G8 (OD7): remove the node whose span matches `span` from its parent
+/// (depth-first, document order).  Returns `false` when no node carries the
+/// span.  The caller re-serializes the whole root afterwards (the
+/// `target_bytes == None` path of [`apply_span_mutation`]), so descendant
+/// spans are not refreshed here.
+fn delete_node_at_span(node: &mut XmlNode, span: &ByteSpan) -> bool {
+    let XmlNode::Element { children, .. } = node else {
+        return false;
+    };
+    if let Some(idx) = children.iter().position(|c| {
+        let cs = node_span(c);
+        cs.offset == span.offset && cs.length == span.length
+    }) {
+        children.remove(idx);
+        return true;
+    }
+    for child in children.iter_mut() {
+        if delete_node_at_span(child, span) {
+            return true;
+        }
+    }
+    false
 }
 
 fn set_span_offset(node: &mut XmlNode, offset: usize) -> XmlNode {
@@ -1512,6 +1744,91 @@ mod tests {
         );
     }
 
+    /// The byte span of the first DIRECT child element with the given local
+    /// name (the carrier-guard tests address a specific child, not the root).
+    fn find_child_span(node: &XmlNode, local: &str) -> Option<ByteSpan> {
+        if let XmlNode::Element { children, .. } = node {
+            for c in children {
+                if let XmlNode::Element { name, span, .. } = c {
+                    if name.local_name == local {
+                        return Some(span.clone());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn test_set_element_text_carrierless_refuses_no_raw_injection() {
+        // Wave G central guard: an element WITHOUT a text carrier refuses
+        // OOX-E-100 — the pre-G5 fallback injected a raw text child at the
+        // element level (schema-invalid, invisible to reader round-trips).
+        // Also pins the error propagation through `apply_mut_recursive`: the
+        // refusal must surface as OOX-E-100, not a generic "No matching node".
+        let doc = make_doc("<root><child/></root>");
+        let child_span = find_child_span(&doc.root, "child").expect("child element");
+        let mutation = SpanMutation {
+            span: child_span,
+            kind: MutationKind::SetElementText {
+                text: "JUNK".to_string(),
+            },
+        };
+        let err = apply_span_mutation(&doc, &mutation)
+            .expect_err("a carrier-less target must refuse, never inject raw text");
+        assert_eq!(err.code, "OOX-E-100");
+        assert!(
+            err.message.contains("child"),
+            "the diagnostic must name the element: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn test_set_element_text_empty_paragraph_creates_run() {
+        // Positive control: the run-creation branch for an EMPTY w:p keeps
+        // working — the guard removes only the raw-text-injection fallback.
+        let doc = make_doc(
+            "<root xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><p/></root>",
+        );
+        let p_span = find_child_span(&doc.root, "p").expect("p element");
+        let mutation = SpanMutation {
+            span: p_span,
+            kind: MutationKind::SetElementText {
+                text: "Fresh".to_string(),
+            },
+        };
+        let r = apply_span_mutation(&doc, &mutation)
+            .expect("an empty w:p must still accept a text set");
+        let out = String::from_utf8_lossy(r.document.source());
+        assert!(out.contains("Fresh"), "new text must land: {out}");
+        assert!(out.contains("<w:r>"), "a run must be created: {out}");
+    }
+
+    #[test]
+    fn test_set_element_text_empty_run_creates_text() {
+        // Positive control: the run-creation branch for an EMPTY w:r keeps
+        // working (a w:t child is created).
+        let doc = make_doc(
+            "<root xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><r/></root>",
+        );
+        let r_span = find_child_span(&doc.root, "r").expect("r element");
+        let mutation = SpanMutation {
+            span: r_span,
+            kind: MutationKind::SetElementText {
+                text: "Fresh".to_string(),
+            },
+        };
+        let r = apply_span_mutation(&doc, &mutation)
+            .expect("an empty w:r must still accept a text set");
+        let out = String::from_utf8_lossy(r.document.source());
+        assert!(out.contains("Fresh"), "new text must land: {out}");
+        assert!(
+            out.contains("<w:t"),
+            "a text element must be created: {out}"
+        );
+    }
+
     #[test]
     fn test_span_verification_valid() {
         let doc = make_doc("<root><child>Hello World</child></root>");
@@ -1625,5 +1942,336 @@ mod tests {
             mutated.contains("second"),
             "subsequent text should be preserved"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // G6 (D4) — run-prop extension: rPr child order + value upserts
+    // ------------------------------------------------------------------
+
+    fn g6_run(xml: &str) -> XmlDocument {
+        make_doc(xml)
+    }
+
+    /// The local names of the `w:rPr` children of the first `w:r`, in order.
+    fn rpr_child_locals(node: &XmlNode) -> Vec<String> {
+        let XmlNode::Element { children, .. } = node else {
+            return Vec::new();
+        };
+        let rpr = children
+            .iter()
+            .find(|c| matches!(c, XmlNode::Element { name: n, .. } if is_word_elem(n, "rPr")));
+        let XmlNode::Element { children, .. } = rpr.expect("rPr present") else {
+            return Vec::new();
+        };
+        children
+            .iter()
+            .filter_map(|c| match c {
+                XmlNode::Element { name, .. } => Some(name.local_name.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The first `w:r` element of the document (mutable).
+    fn first_run_mut(doc: &mut XmlDocument) -> &mut XmlNode {
+        let XmlNode::Element { children, .. } = &mut doc.root else {
+            panic!("root must be an element");
+        };
+        children
+            .iter_mut()
+            .find(|c| matches!(c, XmlNode::Element { name: n, .. } if is_word_elem(n, "r")))
+            .expect("a w:r child")
+    }
+
+    #[test]
+    fn test_apply_run_props_g6_child_order() {
+        // G6 (D4): every G6 insert lands at its CT_RPR_CHILD_ORDER slot —
+        // with a pre-existing sz + u in the rPr, the written children must
+        // come out b < smallCaps < strike < sz < highlight < u < vertAlign
+        // (the old hand-rolled rank table had NO highlight entry, so a
+        // highlight would have trailed the rPr — schema-invalid).
+        let mut doc = g6_run(
+            "<w:root xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:r><w:rPr><w:sz w:val=\"28\"/><w:u w:val=\"single\"/></w:rPr><w:t>hi</w:t></w:r></w:root>",
+        );
+        let props = gp_core::patch::RunProperties {
+            bold: true,
+            strike: true,
+            highlight: Some("yellow".to_string()),
+            vert_align: Some("superscript".to_string()),
+            small_caps: true,
+            ..Default::default()
+        };
+        let run = first_run_mut(&mut doc);
+        apply_run_props(run, &props).expect("run props apply");
+        assert_eq!(
+            rpr_child_locals(run),
+            vec![
+                "b",
+                "smallCaps",
+                "strike",
+                "sz",
+                "highlight",
+                "u",
+                "vertAlign"
+            ],
+            "rPr children must follow the CT_RPR schema order"
+        );
+    }
+
+    #[test]
+    fn test_apply_run_props_g6_value_upsert_in_place() {
+        // G6: highlight/vertAlign are value-carrying elements — an existing
+        // one is upserted IN PLACE (the rFonts/sz pattern), never duplicated
+        // and never moved out of schema position.
+        let mut doc = g6_run(
+            "<w:root xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:r><w:rPr><w:sz w:val=\"28\"/><w:highlight w:val=\"red\"/><w:vertAlign w:val=\"subscript\"/></w:rPr><w:t>hi</w:t></w:r></w:root>",
+        );
+        let props = gp_core::patch::RunProperties {
+            highlight: Some("blue".to_string()),
+            vert_align: Some("superscript".to_string()),
+            ..Default::default()
+        };
+        let run = first_run_mut(&mut doc);
+        apply_run_props(run, &props).expect("run props apply");
+        assert_eq!(
+            rpr_child_locals(run),
+            vec!["sz", "highlight", "vertAlign"],
+            "upserted elements keep their schema slot, no duplicates"
+        );
+        doc.mark_dirty();
+        let bytes = doc.to_bytes();
+        let out = String::from_utf8_lossy(&bytes);
+        // one highlight, one vertAlign, new values
+        assert_eq!(out.matches("<w:highlight").count(), 1, "{out}");
+        assert_eq!(out.matches("<w:vertAlign").count(), 1, "{out}");
+        assert!(out.contains("w:val=\"blue\""), "{out}");
+        assert!(out.contains("w:val=\"superscript\""), "{out}");
+        assert!(!out.contains("w:val=\"red\""), "{out}");
+    }
+
+    #[test]
+    fn test_apply_run_props_g6_set_only_semantics() {
+        // G6: strike/small_caps are set-only (the b/i pattern) — false never
+        // writes an explicit `w:val="0"`; true writes the bare element once
+        // (a second apply is idempotent, no duplicate).
+        let mut doc = g6_run(
+            "<w:root xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:r><w:t>hi</w:t></w:r></w:root>",
+        );
+        let off = gp_core::patch::RunProperties {
+            strike: false,
+            small_caps: false,
+            ..Default::default()
+        };
+        let run = first_run_mut(&mut doc);
+        apply_run_props(run, &off).expect("apply");
+        assert!(
+            rpr_child_locals(run).is_empty(),
+            "false G6 bools must write nothing: {:?}",
+            rpr_child_locals(run)
+        );
+
+        let on = gp_core::patch::RunProperties {
+            strike: true,
+            small_caps: true,
+            ..Default::default()
+        };
+        apply_run_props(run, &on).expect("apply");
+        apply_run_props(run, &on).expect("re-apply");
+        let locals = rpr_child_locals(run);
+        assert_eq!(
+            locals,
+            vec!["smallCaps", "strike"],
+            "schema order, no duplicates"
+        );
+    }
+
+    #[test]
+    fn test_rpr_rank_shared_table_has_g6_entries() {
+        // The crate shares ONE CT_RPr order table (docx_writer::CT_RPR_CHILD_ORDER
+        // — also used by the C1 set_style_ext route); pin the G6-relevant
+        // slots so a future table edit cannot silently regress the order.
+        let table = crate::docx_writer::CT_RPR_CHILD_ORDER;
+        let rank = |n: &str| table.iter().position(|x| *x == n).expect("in table");
+        assert!(rank("szCs") < rank("highlight"));
+        assert!(rank("highlight") < rank("u"));
+        assert!(rank("u") < rank("vertAlign"));
+        assert!(rank("smallCaps") < rank("strike"));
+        assert!(rank("strike") < rank("color"));
+        // unknown children rank last (never before a known child)
+        assert_eq!(rpr_rank("bogus"), usize::MAX);
+    }
+
+    #[test]
+    fn test_apply_run_props_b1_tri_state_wire_form() {
+        // B1 (workplan 2026-12-30): the tri-state bools mirror python-docx
+        // `_set_bool_prop` exactly — Some(true) writes the BARE element,
+        // Some(false) writes w:val="0", None writes nothing; underline is
+        // the value-carrying `w:u` upsert.
+        let mut doc = g6_run(
+            "<w:root xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:r><w:t>hi</w:t></w:r></w:root>",
+        );
+        let run = first_run_mut(&mut doc);
+        apply_run_props(
+            run,
+            &gp_core::patch::RunProperties {
+                caps: Some(true),
+                vanish: Some(false),
+                ..Default::default()
+            },
+        )
+        .expect("apply");
+        doc.mark_dirty();
+        let bytes = doc.to_bytes();
+        let out = String::from_utf8_lossy(&bytes);
+        assert!(out.contains("<w:caps/>"), "{out}");
+        assert!(out.contains("<w:vanish w:val=\"0\"/>"), "{out}");
+        assert!(
+            !out.contains("<w:caps w:val=\"1\""),
+            "true writes the bare element, never val=1: {out}"
+        );
+
+        // underline + color (value upserts; color uppercased to the
+        // python-docx RGBColor wire form)
+        let mut doc = g6_run(
+            "<w:root xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:r><w:t>hi</w:t></w:r></w:root>",
+        );
+        let run = first_run_mut(&mut doc);
+        apply_run_props(
+            run,
+            &gp_core::patch::RunProperties {
+                underline: Some("double".into()),
+                color: Some("e2483a".into()),
+                ..Default::default()
+            },
+        )
+        .expect("apply");
+        doc.mark_dirty();
+        let bytes = doc.to_bytes();
+        let out = String::from_utf8_lossy(&bytes);
+        assert!(out.contains("<w:u w:val=\"double\"/>"), "{out}");
+        assert!(out.contains("<w:color w:val=\"E2483A\"/>"), "{out}");
+    }
+
+    #[test]
+    fn test_apply_run_props_b1_true_upsert_strips_val() {
+        // B1: python-docx True rewrites `<w:caps w:val="0"/>` back to the
+        // bare `<w:caps/>` — the Some(true) upsert must STRIP the val
+        // attribute in place (no duplicate, no val="1").
+        let mut doc = g6_run(
+            "<w:root xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:r><w:rPr><w:caps w:val=\"0\"/><w:sz w:val=\"28\"/></w:rPr><w:t>hi</w:t></w:r></w:root>",
+        );
+        let run = first_run_mut(&mut doc);
+        apply_run_props(
+            run,
+            &gp_core::patch::RunProperties {
+                caps: Some(true),
+                ..Default::default()
+            },
+        )
+        .expect("apply");
+        doc.mark_dirty();
+        let bytes = doc.to_bytes();
+        let out = String::from_utf8_lossy(&bytes);
+        assert_eq!(out.matches("<w:caps").count(), 1, "{out}");
+        assert!(out.contains("<w:caps/>"), "{out}");
+        assert!(!out.contains("w:val=\"0\""), "{out}");
+        // And the other direction: Some(false) over a bare element adds
+        // val="0" (python-docx False).
+        let mut doc = g6_run(
+            "<w:root xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:r><w:rPr><w:caps/><w:sz w:val=\"28\"/></w:rPr><w:t>hi</w:t></w:r></w:root>",
+        );
+        let run = first_run_mut(&mut doc);
+        apply_run_props(
+            run,
+            &gp_core::patch::RunProperties {
+                caps: Some(false),
+                ..Default::default()
+            },
+        )
+        .expect("apply");
+        doc.mark_dirty();
+        let bytes = doc.to_bytes();
+        let out = String::from_utf8_lossy(&bytes);
+        assert_eq!(out.matches("<w:caps").count(), 1, "{out}");
+        assert!(out.contains("<w:caps w:val=\"0\"/>"), "{out}");
+    }
+
+    #[test]
+    fn test_apply_run_props_b1_child_order() {
+        // B1: every B1 insert lands at its CT_RPR_CHILD_ORDER slot — with
+        // pre-existing sz + u, a full B1 batch must come out
+        // b < caps < dstrike < shadow < noProof < vanish < webHidden <
+        // color < sz < u (underline is an UPSERT into the pre-existing
+        // w:u — it must not move).
+        let mut doc = g6_run(
+            "<w:root xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:r><w:rPr><w:sz w:val=\"28\"/><w:u w:val=\"single\"/></w:rPr><w:t>hi</w:t></w:r></w:root>",
+        );
+        let run = first_run_mut(&mut doc);
+        apply_run_props(
+            run,
+            &gp_core::patch::RunProperties {
+                bold: true,
+                caps: Some(true),
+                double_strike: Some(true),
+                shadow: Some(true),
+                no_proof: Some(true),
+                vanish: Some(true),
+                web_hidden: Some(true),
+                color: Some("112233".into()),
+                underline: Some("double".into()),
+                ..Default::default()
+            },
+        )
+        .expect("apply");
+        assert_eq!(
+            rpr_child_locals(run),
+            vec![
+                "b",
+                "caps",
+                "dstrike",
+                "shadow",
+                "noProof",
+                "vanish",
+                "webHidden",
+                "color",
+                "sz",
+                "u"
+            ],
+            "rPr children must follow the CT_RPR schema order"
+        );
+    }
+
+    #[test]
+    fn test_apply_run_props_b1_value_upsert_in_place() {
+        // B1: underline/color are value-carrying elements — an existing one
+        // is upserted IN PLACE (the highlight/vertAlign pattern), never
+        // duplicated and never moved out of schema position.
+        let mut doc = g6_run(
+            "<w:root xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:r><w:rPr><w:sz w:val=\"28\"/><w:u w:val=\"dotted\"/><w:color w:val=\"AAAAAA\"/></w:rPr><w:t>hi</w:t></w:r></w:root>",
+        );
+        let run = first_run_mut(&mut doc);
+        apply_run_props(
+            run,
+            &gp_core::patch::RunProperties {
+                underline: Some("dashLong".into()),
+                color: Some("E2483A".into()),
+                ..Default::default()
+            },
+        )
+        .expect("apply");
+        assert_eq!(
+            rpr_child_locals(run),
+            vec!["sz", "u", "color"],
+            "upserted elements keep their schema slot, no duplicates"
+        );
+        doc.mark_dirty();
+        let bytes = doc.to_bytes();
+        let out = String::from_utf8_lossy(&bytes);
+        assert_eq!(out.matches("<w:u ").count(), 1, "{out}");
+        assert_eq!(out.matches("<w:color ").count(), 1, "{out}");
+        assert!(out.contains("w:val=\"dashLong\""), "{out}");
+        assert!(out.contains("w:val=\"E2483A\""), "{out}");
+        assert!(!out.contains("w:val=\"dotted\""), "{out}");
+        assert!(!out.contains("w:val=\"AAAAAA\""), "{out}");
     }
 }

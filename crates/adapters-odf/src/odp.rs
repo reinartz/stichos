@@ -218,8 +218,12 @@ pub fn read_odp(package: &OdfPackage) -> Result<ReadResult, Vec<Diagnostic>> {
             "ODP: no content.xml",
         )]
     })?;
-    let (pres, bd) = build_presentation(&content.data)?;
+    let (mut pres, bd) = build_presentation(&content.data)?;
     diags.extend(bd);
+    // B1/C2 (alignment audit): meta.xml → Presentation.core_props (the
+    // `surface.odp.core_properties` read side).  Absent/unrecognised
+    // meta.xml keeps `core_props: None`.
+    pres.core_props = crate::core_props::read_core_props(package);
     let ir = serde_json::to_vec(&pres)
         .map_err(|e| vec![Diagnostic::new("ODF-E-010", Severity::Error, e.to_string())])?;
     let ts: usize = pres.slides.iter().map(|s| s.elements.len()).sum();
@@ -342,5 +346,45 @@ mod tests {
         let pres: Presentation = serde_json::from_slice(&r.ir).expect("decode");
         assert!(pres.slides.is_empty());
         assert!(r.diagnostics.iter().any(|d| d.code == "ODF-R300"));
+    }
+
+    // ── B1/C2: meta.xml → Presentation.core_props ─────────────────
+
+    #[test]
+    fn test_core_props_surfaces_from_meta_xml() {
+        let c = r#"<?xml version="1.0"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"><office:presentation><draw:page><draw:frame><draw:text-box><text:p xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">Hi</text:p></draw:text-box></draw:frame></draw:page></office:presentation></office:document-content>"#;
+        let meta = br#"<?xml version="1.0"?><office:document-meta xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:meta="urn:oasis:names:tc:opendocument:xmlns:meta:1.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><office:meta><dc:title>Deck Title</dc:title><dc:creator>Deck Author</dc:creator></office:meta></office:document-meta>"#;
+        let pkg = OdfPackage {
+            parts: vec![
+                OdfPart {
+                    path: "content.xml".to_string(),
+                    content_type: "text/xml".to_string(),
+                    data: c.as_bytes().to_vec(),
+                },
+                OdfPart {
+                    path: "meta.xml".to_string(),
+                    content_type: "text/xml".to_string(),
+                    data: meta.to_vec(),
+                },
+            ],
+            manifest: None,
+            diagnostics: vec![],
+        };
+        let r = read_odp(&pkg).expect("ir");
+        let pres: Presentation = serde_json::from_slice(&r.ir).expect("decode");
+        let props = pres.core_props.expect("core properties surfaced");
+        assert_eq!(props.title.as_deref(), Some("Deck Title"));
+        assert_eq!(props.creator.as_deref(), Some("Deck Author"));
+    }
+
+    #[test]
+    fn test_core_props_none_without_recognised_meta() {
+        // The mk_odp fixture meta (empty `<office:meta>`) records nothing.
+        let c = r#"<?xml version="1.0"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"><office:presentation><draw:page><draw:frame><draw:text-box><text:p xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">Hi</text:p></draw:text-box></draw:frame></draw:page></office:presentation></office:document-content>"#;
+        let d = mk_odp(c);
+        let p = parse_odf(&d).expect("parse");
+        let r = read_odp(&p).expect("ir");
+        let pres: Presentation = serde_json::from_slice(&r.ir).expect("decode");
+        assert!(pres.core_props.is_none());
     }
 }

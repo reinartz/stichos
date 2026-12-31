@@ -152,13 +152,19 @@ fn ctx06_diff_cap_20_and_journal_cap_10() {
 ///
 /// On the CLI path, apply returns diagnostics with "Dry-run: X ops" when
 /// dry_run is the default. The key gate is: no .edited file is created.
+///
+/// Wave E4 (defect H4) semantic flip: previews now run the REAL executor, so
+/// this probe uses an op that really applies (docx_add_paragraph on a real
+/// anchor — the pre-E4 `replace_text` probe addressed a fake id and vacuously
+/// "previewed" accepted).  A would-refuse op now refuses IN the preview and
+/// exits 1 — covered by refusal_exit_codes_e3.rs.
 #[test]
 fn ctx06_dry_run_default_zero_writes() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let doc = dir.path().join("ctx06_apply.docx");
     std::fs::copy(corpus("cjk-text-docx-001.docx"), &doc).expect("copy fixture");
     let doc = doc.to_string_lossy().to_string();
-    let ops = r#"[{"op":"replace_text","elem":"id-abc123","old":"hello","new":"world"}]"#;
+    let ops = r#"[{"op":"docx_add_paragraph","anchor":"para:0","content":"CTX-06 preview probe"}]"#;
     let (code, stdout, _stderr) = run_stichos(&["apply", &doc, "--ops", ops, "--json"]);
     assert_eq!(code, 0, "apply with default flags must exit 0 (preview)");
     let parsed: serde_json::Value =
@@ -220,15 +226,18 @@ fn ctx06_temp_cleanup_sweep() {
     assert!(!rec.path.exists(), "swept render must be gone");
 }
 
-/// P6-06 freeze lock: exactly the 10 Wave-C tools sit at schema_version 1.6.0.
+/// P6-06 freeze lock: exactly the 8 remaining Wave-C tools sit at
+/// schema_version 1.6.0.  B1 (OD2-C) lifted `inspect_document` to 1.9.0
+/// (additive: max_elements/offset/export params + the detail=full content
+/// surface), so it is asserted separately below — the other eight stay frozen.
+/// Wave E2 (2026-12-27, defect H2) lifted `apply_patch` to 1.6.1 (additive:
+/// the ops argument accepts both encodings) — also asserted separately below.
 #[test]
 fn ctx06_wave_c_schema_freeze_1_6_0() {
     for name in [
-        "inspect_document",
         "render_document",
         "inspect_region",
         "diff_documents",
-        "apply_patch",
         "edit_text",
         "edit_cell",
         "edit_structure",
@@ -241,6 +250,24 @@ fn ctx06_wave_c_schema_freeze_1_6_0() {
             "Wave-C tool '{name}' must freeze at 1.6.0"
         );
     }
+    // Wave E2 (defect H2): apply_patch moved 1.6.0 → 1.6.1 (additive: the
+    // ops argument accepts op objects AND JSON-encoded op strings; other
+    // entry types are hard-refused — never silently dropped).
+    assert_eq!(
+        mcp::spec::get_tool("apply_patch")
+            .expect("apply_patch must exist")
+            .schema_version,
+        "1.6.1",
+        "Wave E2 lifted apply_patch to 1.6.1 (dual ops encoding)"
+    );
+    // B1 (OD2-C): inspect_document moved 1.6.0 → 1.9.0 (additive surface).
+    assert_eq!(
+        mcp::spec::get_tool("inspect_document")
+            .expect("inspect_document must exist")
+            .schema_version,
+        "1.9.0",
+        "B1 lifted inspect_document to 1.9.0 (content surface + pagination/export params)"
+    );
     // Wave C froze the tool surface at 24 ("adds params, never tools" —
     // the per-tool version checks above are the freeze itself).  W7 added
     // exactly three tools since: redact_region, list_form_fields, and

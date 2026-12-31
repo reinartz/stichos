@@ -632,6 +632,7 @@ mod tests {
         Paragraph {
             id: ElementId::content_anchored("para", &["p:0"], &id_str),
             runs: vec![Run {
+                color: None,
                 id: ElementId::content_anchored("run", &["r:0"], text),
                 text: text.into(),
                 bold: None,
@@ -848,6 +849,9 @@ mod tests {
             style_name: None,
             number_format: None,
             rich: None,
+            style: None,
+            data_type: None,
+            typed_value: None,
         };
         let cell2 = SheetCell {
             id: ElementId::content_anchored("cell", &["B1"], "B1"),
@@ -859,6 +863,9 @@ mod tests {
             style_name: None,
             number_format: None,
             rich: None,
+            style: None,
+            data_type: None,
+            typed_value: None,
         };
         let sheet = Sheet {
             id: ElementId::content_anchored("sheet", &["Sheet1"], "Sheet1"),
@@ -908,6 +915,9 @@ mod tests {
                 style_name: None,
                 number_format: None,
                 rich: None,
+                style: None,
+                data_type: None,
+                typed_value: None,
             }
         };
         let sheet1 = Sheet {
@@ -939,6 +949,9 @@ mod tests {
                         style_name: None,
                         number_format: None,
                         rich: None,
+                        style: None,
+                        data_type: None,
+                        typed_value: None,
                     }],
                     ..Default::default()
                 },
@@ -954,6 +967,9 @@ mod tests {
                         style_name: None,
                         number_format: None,
                         rich: None,
+                        style: None,
+                        data_type: None,
+                        typed_value: None,
                     }],
                     ..Default::default()
                 },
@@ -1082,6 +1098,8 @@ mod tests {
                 id: ElementId::content_anchored("master", &["master:0"], "OT"),
                 name: "Office Theme".into(),
                 background_color: None,
+                part_uri: None,
+                layouts: vec![],
             }],
             ..Default::default()
         };
@@ -1347,6 +1365,9 @@ mod tests {
                         style_name: None,
                         number_format: None,
                         rich: None,
+                        style: None,
+                        data_type: None,
+                        typed_value: None,
                     }],
                     ..Default::default()
                 }],

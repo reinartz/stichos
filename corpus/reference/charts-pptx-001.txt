@@ -1,0 +1,23 @@
+Quarterly Revenue vs Expenses
+Revenue
+Expenses
+Q1
+Q2
+Q3
+Q4
+1850.25
+2140.5
+1975.75
+2380.0
+1420.0
+1585.5
+1510.25
+1690.75
+Market Share by Region
+Share
+Alpha
+Beta
+Gamma
+0.42
+0.33
+0.25

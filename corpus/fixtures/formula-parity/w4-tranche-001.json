@@ -1,0 +1,47 @@
+{
+  "id": "formula-parity-w4-tranche-001",
+  "description": "W4 formula-eval tranche: COUNTIF (numeric equality, comparison strings, wildcards) and XNPV/XIRR over range context. Expected values independently verified (closed-form / Python bisection, residual 0). Range context values are row-major.",
+  "context": {
+    "A1:A5": [10, 20, 30, 20, 20],
+    "B1:B4": [50, 100, 150, 200],
+    "E1:E5": ["apple", "apricot", "banana", "grape", "pineapple"],
+    "C1:C3": [-1000, 600, 600],
+    "D1:D3": [45672, 46037, 46402]
+  },
+  "formulas": [
+    {
+      "formula": "COUNTIF(A1:A5,20)",
+      "expected": 3
+    },
+    {
+      "formula": "COUNTIF(A1:A5,99)",
+      "expected": 0
+    },
+    {
+      "formula": "COUNTIF(B1:B4,\">100\")",
+      "expected": 2
+    },
+    {
+      "formula": "COUNTIF(B1:B4,\">=100\")",
+      "expected": 3
+    },
+    {
+      "formula": "COUNTIF(E1:E5,\"a*e\")",
+      "expected": 1
+    },
+    {
+      "formula": "COUNTIF(E1:E5,\"*ap*\")",
+      "expected": 4
+    },
+    {
+      "formula": "XNPV(0.1,C1:C3,D1:D3)",
+      "expected": 41.32231404958662,
+      "tolerance": 1e-9
+    },
+    {
+      "formula": "XIRR(C1:C3,D1:D3)",
+      "expected": 0.13066238629180738,
+      "tolerance": 1e-6
+    }
+  ]
+}

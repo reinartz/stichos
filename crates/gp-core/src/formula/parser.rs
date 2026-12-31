@@ -128,6 +128,10 @@ enum Token {
     Caret,
     Percent,
     Dollar,
+    /// C8/F7: the `@` current-row marker in structured refs (`[@Col]`,
+    /// `Table1[@Col]`).  Only consumed inside structured-ref parsing —
+    /// anywhere else it is an unexpected token (parse error, as before).
+    At,
     Bang,
     LBracket,
     RBracket,
@@ -283,6 +287,11 @@ impl Tokenizer {
                 Some('$') => {
                     self.next_char();
                     tokens.push(Token::Dollar);
+                }
+                // C8/F7: `@` current-row marker (structured refs only).
+                Some('@') => {
+                    self.next_char();
+                    tokens.push(Token::At);
                 }
                 Some('!') => {
                     self.next_char();
@@ -715,6 +724,42 @@ impl Parser {
             return Ok(FormulaNode::Range(format!("{}:{}", ref_name, end_name)));
         }
 
+        // C8/F7: Excel table reference — TableName[ColumnName].  This is
+        // the bare Ident-then-bracket form (the nested [TableName[Col]]
+        // form is handled in parse_structured_ref).  The optional `@`
+        // current-row marker (TableName[@Col]) is accepted and carries no
+        // extra state: the engine resolves the current row from the
+        // formula cell's own position.
+        if self.peek() == &Token::LBracket {
+            self.next(); // consume '['
+            if let Token::At = self.peek() {
+                self.next();
+            }
+            let mut column = String::new();
+            loop {
+                match self.peek() {
+                    Token::Ident(s) => {
+                        if !column.is_empty() {
+                            column.push(' ');
+                        }
+                        column.push_str(s);
+                        self.next();
+                    }
+                    Token::RBracket => break,
+                    other => {
+                        return Err(ParseError {
+                            message: format!("expected column name or ']', found {:?}", other),
+                        });
+                    }
+                }
+            }
+            self.expect(Token::RBracket)?;
+            return Ok(FormulaNode::StructuredRef {
+                table: ref_name,
+                column,
+            });
+        }
+
         // Check for function call: FUNC(...)
         if self.peek() == &Token::LParen {
             self.next();
@@ -741,6 +786,13 @@ impl Parser {
     fn parse_structured_ref(&mut self) -> Result<FormulaNode, ParseError> {
         // Peek ahead to see if this is TableName[ColumnName] or just [ColumnName]
         let _start_pos = self.pos;
+
+        // C8/F7: Excel's current-row marker — [@ColumnName] is the explicit
+        // form of [ColumnName] (both mean "this row").  Consumed here; a
+        // stray `@` anywhere else still fails to parse.
+        if let Token::At = self.peek() {
+            self.next();
+        }
 
         // Read content inside brackets
         let content = match self.next() {
@@ -1207,6 +1259,103 @@ mod tests {
         assert!(matches!(
             result,
             FormulaNode::StructuredRef { table, column } if table.is_empty() && column == "Total Sales Amount"
+        ));
+    }
+
+    // ========================================================================
+    // C8/F7: Excel-form structured refs — Table1[Col], [@Col], Table1[@Col]
+    // ========================================================================
+
+    #[test]
+    fn test_parse_current_row_marker() {
+        // [@ColumnName] is the explicit current-row form of [ColumnName].
+        let result = parse_formula("[@Revenue]").unwrap();
+        assert!(matches!(
+            result,
+            FormulaNode::StructuredRef { table, column } if table.is_empty() && column == "Revenue"
+        ));
+    }
+
+    #[test]
+    fn test_parse_table_column_excel_form() {
+        // Excel's real syntax: Table1[ColumnName] — Ident directly followed
+        // by the bracketed column (previously a parse error: the nested
+        // [Table[Col]] form was the only supported shape).
+        let result = parse_formula("Table1[Revenue]").unwrap();
+        assert!(matches!(
+            result,
+            FormulaNode::StructuredRef { table, column } if table == "Table1" && column == "Revenue"
+        ));
+    }
+
+    #[test]
+    fn test_parse_table_column_current_row_marker() {
+        let result = parse_formula("Table1[@Revenue]").unwrap();
+        assert!(matches!(
+            result,
+            FormulaNode::StructuredRef { table, column } if table == "Table1" && column == "Revenue"
+        ));
+    }
+
+    #[test]
+    fn test_parse_table_column_in_call() {
+        let result = parse_formula("SUM(Table1[Revenue])").unwrap();
+        if let FormulaNode::Call { name, args } = result {
+            assert_eq!(name, "SUM");
+            assert_eq!(args.len(), 1);
+            let arg = &args[0];
+            assert!(matches!(
+                arg,
+                FormulaNode::StructuredRef { table, column } if table == "Table1" && column == "Revenue"
+            ));
+        } else {
+            panic!("expected SUM call");
+        }
+    }
+
+    #[test]
+    fn test_parse_table_column_multiple_words() {
+        let result = parse_formula("Table1[Total Sales]").unwrap();
+        assert!(matches!(
+            result,
+            FormulaNode::StructuredRef { table, column } if table == "Table1" && column == "Total Sales"
+        ));
+    }
+
+    #[test]
+    fn test_parse_table_column_binary_op() {
+        // Structured refs compose with operators like any other operand.
+        let result = parse_formula("Table1[Revenue]*2").unwrap();
+        assert!(matches!(
+            result,
+            FormulaNode::BinaryOp { op: BinOp::Mul, .. }
+        ));
+    }
+
+    #[test]
+    fn test_parse_at_outside_structured_ref_errors() {
+        // A stray `@` outside a bracketed structured ref is still a parse
+        // error (the token is only consumed inside structured refs).
+        assert!(parse_formula("@Revenue").is_err());
+        assert!(parse_formula("1+@2").is_err());
+        // [@Col] with a nested bracket column ([@[Col]]) is not supported —
+        // honest parse error, never a silent misparse.
+        assert!(parse_formula("[@[Revenue]]").is_err());
+    }
+
+    #[test]
+    fn test_external_ref_still_fails_to_parse() {
+        // The C8/F7 bracket exemption in production gates on a clean parse:
+        // real external workbook references must NOT parse, so they stay
+        // refused with GP-F-001.
+        assert!(parse_formula("SUM([Book2.xlsx]Sheet1!A1)").is_err());
+        assert!(parse_formula("[Book2.xlsx]Sheet1!A1").is_err());
+        // A bare [Book.xlsx] (no cell part) parses as a structured ref —
+        // the context then refuses it honestly (GP-F-023), never fabricates.
+        let result = parse_formula("[Book.xlsx]").unwrap();
+        assert!(matches!(
+            result,
+            FormulaNode::StructuredRef { table, column } if table.is_empty() && column == "Book.xlsx"
         ));
     }
 }

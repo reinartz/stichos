@@ -224,6 +224,7 @@ fn convert_block(
             items.push(SectionItem::Paragraph(Paragraph {
                 id: ElementId::content_anchored("code", &[&format!("code:{}", items.len())], ""),
                 runs: vec![Run {
+                    color: None,
                     id: ElementId::content_anchored("run", &["code-text"], ""),
                     text: text.clone(),
                     bold: None,
@@ -252,6 +253,7 @@ fn convert_block(
             items.push(SectionItem::Paragraph(Paragraph {
                 id: ElementId::content_anchored("hr", &[&format!("hr:{}", items.len())], ""),
                 runs: vec![Run {
+                    color: None,
                     id: ElementId::content_anchored("run", &["hr-text"], ""),
                     text: "---".to_string(),
                     bold: None,
@@ -312,6 +314,7 @@ fn convert_block(
             items.push(SectionItem::Paragraph(Paragraph {
                 id: ElementId::content_anchored("raw", &[&format!("raw:{}", items.len())], ""),
                 runs: vec![Run {
+                    color: None,
                     id: ElementId::content_anchored("run", &["raw-text"], ""),
                     text: text.clone(),
                     bold: None,
@@ -381,6 +384,7 @@ fn convert_inlines(inlines: &[PandocInline]) -> Vec<Run> {
             }
             _ => {
                 runs.push(Run {
+                    color: None,
                     id: ElementId::content_anchored(
                         "run",
                         &[&format!("run:{}", runs.len())],
@@ -551,6 +555,7 @@ fn convert_block_list_to_items(blocks: &[PandocBlock]) -> Vec<SectionItem> {
                 items.push(SectionItem::Paragraph(Paragraph {
                     id: ElementId::content_anchored("code", &["list-code"], ""),
                     runs: vec![Run {
+                        color: None,
                         id: ElementId::content_anchored("run", &["list-code-text"], ""),
                         text: text.clone(),
                         bold: None,

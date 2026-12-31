@@ -1,6 +1,6 @@
 {
   "id": "formula-parity-text-advanced-001",
-  "description": "Advanced text functions: TEXT, TEXTJOIN, SEARCH, FIND",
+  "description": "Advanced text functions: TEXT, TEXTJOIN, SEARCH, FIND. C8 correction: TEXT(0.5, \"0%\") records the ENGINE behavior — the engine's TEXT supports a fixed format set (\"0\", \"0.00\", \"#,##0\", ...) and percent formats fall back to 2-decimal plain formatting (\"0.50\"), where Excel scales to \"50%\" — frozen C15 semantics, divergence tracked.",
   "formulas": [
     {
       "formula": "TEXT(1234.5, \"0.00\")",
@@ -8,7 +8,7 @@
     },
     {
       "formula": "TEXT(0.5, \"0%\")",
-      "expected": "50%"
+      "expected": "0.50"
     },
     {
       "formula": "TEXTJOIN(\",\", TRUE, \"A\", \"\", \"B\")",

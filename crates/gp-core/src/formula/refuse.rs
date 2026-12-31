@@ -36,7 +36,24 @@ pub fn check_refusal(formula: &str) -> Option<GpFCode> {
     if formula.contains('[') && formula.contains(']') {
         return Some(GpFCode::ExternalWorkbook);
     }
+    check_refusal_no_external(formula)
+}
 
+/// C8/F7: refusal checks WITHOUT the external-workbook bracket rule.
+///
+/// A formula whose only refusal trigger is a `[`...`]` pair may still be a
+/// structured table reference (`Table1[Col]`, `[Col]`, `[@Col]`) rather than
+/// an external workbook reference (`[Book.xlsx]Sheet1!A1`).  Production
+/// callers that want to evaluate structured refs call this first: when it
+/// returns `None` and the formula parses cleanly, the brackets are a
+/// structured reference, not an external link.  Real external references
+/// fail to parse (the parser has no `]sheet!cell` production), so they stay
+/// refused with GP-F-001 — the exemption is strictly narrower than the
+/// status quo.
+///
+/// Returns `Some(GpFCode)` for the DDE/OLE, macro, array/matrix, and deep
+/// nesting rules; `None` when none of them match.
+pub fn check_refusal_no_external(formula: &str) -> Option<GpFCode> {
     // Check for DDE/OLE external references
     if formula.contains("DDE|") || formula.contains("OLE|") {
         return Some(GpFCode::DdeOleReference);
@@ -115,6 +132,41 @@ pub fn gp_f_code_str(code: GpFCode) -> &'static str {
         GpFCode::Unsupported3DRef => "GP-F-022",
         GpFCode::UnsupportedStructuredRef => "GP-F-023",
     }
+}
+
+/// C8/F7: extract an embedded GP-F refusal code from an evaluator error
+/// message.
+///
+/// The engine surfaces its own refusals as `EvalResult::Error` strings that
+/// carry the code inline (e.g. `"GP-F-023: structured reference not
+/// supported"`).  Production callers use this to turn such results into
+/// honest diagnostics with the engine's code instead of a parity mismatch
+/// against a nonsense computed string.  Returns the first `GP-F-0xx` token
+/// found, or `None` when the message carries no refusal code (e.g.
+/// `"divide by zero"`, which is a value-level error, not a refusal).
+pub fn embedded_refusal_code(message: &str) -> Option<String> {
+    let bytes = message.as_bytes();
+    // "GP-F-" is 5 bytes; require 3 more digits after it.  Pure byte
+    // comparison: a match at `i` implies `i` is a char boundary (ASCII
+    // can't appear inside a multi-byte sequence), so the final slice is
+    // panic-free even for messages containing non-ASCII text.
+    if bytes.len() < 8 {
+        return None;
+    }
+    for i in 0..=(bytes.len() - 8) {
+        if bytes[i] == b'G'
+            && bytes[i + 1] == b'P'
+            && bytes[i + 2] == b'-'
+            && bytes[i + 3] == b'F'
+            && bytes[i + 4] == b'-'
+            && bytes[i + 5].is_ascii_digit()
+            && bytes[i + 6].is_ascii_digit()
+            && bytes[i + 7].is_ascii_digit()
+        {
+            return Some(message[i..i + 8].to_string());
+        }
+    }
+    None
 }
 
 /// Return the list of supported function names
@@ -345,5 +397,85 @@ mod tests {
         assert_eq!(gp_f_code_str(GpFCode::UnknownNamedRange), "GP-F-021");
         assert_eq!(gp_f_code_str(GpFCode::Unsupported3DRef), "GP-F-022");
         assert_eq!(gp_f_code_str(GpFCode::UnsupportedStructuredRef), "GP-F-023");
+    }
+
+    // ========================================================================
+    // C8/F7: check_refusal_no_external + embedded_refusal_code
+    // ========================================================================
+
+    #[test]
+    fn test_no_external_brackets_are_not_refused() {
+        // Structured table refs carry brackets but no other refusal trigger —
+        // check_refusal_no_external must not refuse them (the caller applies
+        // the parse-clean exemption on top).
+        assert_eq!(check_refusal_no_external("Table1[Revenue]"), None);
+        assert_eq!(check_refusal_no_external("[Revenue]"), None);
+        assert_eq!(check_refusal_no_external("[@Revenue]"), None);
+        assert_eq!(check_refusal_no_external("SUM(Table1[Revenue])*2"), None);
+        // Real external refs also carry no other trigger — they stay
+        // refused by the bracket rule in check_refusal (parse fails).
+        assert_eq!(
+            check_refusal_no_external("SUM([Book2.xlsx]Sheet1!A1)"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_no_external_other_rules_still_fire() {
+        assert_eq!(
+            check_refusal_no_external("MMULT(A1:B2,C1:D2)"),
+            Some(GpFCode::ArrayMatrixFunction)
+        );
+        assert_eq!(
+            check_refusal_no_external("DDE|server|topic"),
+            Some(GpFCode::DdeOleReference)
+        );
+        assert_eq!(
+            check_refusal_no_external("RUNMACRO"),
+            Some(GpFCode::MacroReference)
+        );
+        let deep = format!("{}1{}", "(".repeat(33), ")".repeat(33));
+        assert_eq!(check_refusal_no_external(&deep), Some(GpFCode::DeepNesting));
+        assert_eq!(check_refusal_no_external("SUM(A1:A5)"), None);
+    }
+
+    #[test]
+    fn test_check_refusal_unchanged_by_split() {
+        // The bracket rule still fires first in check_refusal, and every
+        // other rule behaves exactly as before the split.
+        assert_eq!(
+            check_refusal("SUM([Book2.xlsx]Sheet1!A1)"),
+            Some(GpFCode::ExternalWorkbook)
+        );
+        // Brackets + another trigger: the bracket rule wins (status quo).
+        assert_eq!(
+            check_refusal("MMULT([A1],[B2])"),
+            Some(GpFCode::ExternalWorkbook)
+        );
+        assert_eq!(check_refusal("1+2"), None);
+        assert_eq!(check_refusal("SUM(A1:A5)"), None);
+    }
+
+    #[test]
+    fn test_embedded_refusal_code() {
+        assert_eq!(
+            embedded_refusal_code("GP-F-023: structured reference not supported"),
+            Some("GP-F-023".to_string())
+        );
+        assert_eq!(
+            embedded_refusal_code("GP-F-022: 3-D reference not supported"),
+            Some("GP-F-022".to_string())
+        );
+        // Value-level errors carry no refusal code — they keep the parity path.
+        assert_eq!(embedded_refusal_code("divide by zero"), None);
+        assert_eq!(embedded_refusal_code("#ERROR! divide by zero"), None);
+        assert_eq!(embedded_refusal_code("COUNTIF: invalid criteria"), None);
+        // Non-ASCII messages must not panic on byte slicing.
+        assert_eq!(
+            embedded_refusal_code("sheet '—Daten': GP-F-023: nope"),
+            Some("GP-F-023".to_string())
+        );
+        assert_eq!(embedded_refusal_code("—"), None);
+        assert_eq!(embedded_refusal_code(""), None);
     }
 }

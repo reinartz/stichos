@@ -95,6 +95,9 @@ jobs:
               "pdf-annot-damaged", "pdf-signed", "pdf-a",
               "revision-delete", "revision-insert", "revision-mixed",
               "revision-multi-author", "revision-table-row", "revision-empty-body",
+              # D2 corpus expansion (nightly-only): charts 002, shared-strings
+              # 002 (rich SST runs), multi-master 001.
+              "charts", "multi-master", "shared-strings",
           }
           if deferred != _expected_deferred:
               bad.append(f"deferred {sorted(deferred)} != expected (PLAN.md §3)")
@@ -133,6 +136,38 @@ jobs:
 
       - name: check-deps (dependency DAG + ban check)
         run: bash tools/check-deps.sh
+
+  # Audit D3: the create → load → edit → load e2e loop as a PR gate.  Unit
+  # tests exercise write routes in isolation; this job proves the full
+  # lifecycle per format (docx/xlsx/pptx/odt) — a package stichos creates
+  # loads in the python lib (or the stdlib ODF gate), the edited output still
+  # loads, and the edited VALUE is visible — catching package-level
+  # regressions (broken rels / CT overrides / zip wiring) no unit test sees.
+  # Debug build (faster than perf-gate's release); the 30-minute budget covers
+  # a cold cargo build of this workspace (~10–20 min on a GH runner) plus the
+  # pytest legs.  The pandoc step makes the docx/odt legs' dependency loud:
+  # they skipif on pandoc locally, but CI must never silently skip them.
+  e2e-cycle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: install harness dev deps (dev-only, never shipped — concept §6)
+        run: pip install -r harness/requirements-dev.txt
+      - name: pandoc presence check (docx/odt legs must not silently skip in CI)
+        run: pandoc --version
+      - name: build stichos binary (debug)
+        run: cargo build --bin stichos
+      - name: e2e cycle (create → load → edit → load per format)
+        env:
+          STICHOS_BIN: ${{ github.workspace }}/target/debug/stichos
+        run: python3 -m pytest harness/pyoracle/test_e2e_cycle.py -q
 
   # AGENTS.md lint gate: fmt + clippy --all-targets. The job id is the status
   # check context ("clippy") required by branch protection on main.

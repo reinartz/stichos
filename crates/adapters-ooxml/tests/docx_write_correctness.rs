@@ -53,7 +53,7 @@ fn sample_docx(text: &str) -> Vec<u8> {
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#;
 
     let styles = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:styleId="Normal"><w:name w:val="Normal"/></w:style></w:styles>"#;
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="table" w:styleId="TableGrid"><w:name w:val="Table Grid"/></w:style></w:styles>"#;
 
     let mut parts = BTreeMap::new();
     parts.insert("[Content_Types].xml".to_string(), content_types.to_vec());
@@ -531,4 +531,108 @@ fn assign_style_replaces_existing_pstyle_without_attr_redefinition() {
         out_doc
     );
     assert_valid_package(&output, "assign_style_existing_pPr");
+}
+
+// ---------------------------------------------------------------------------
+// G5b (2026-12-30): docx table-style NAME-form resolution + OOX-E-103
+// refusal.  The python-docx `table.style = "Table Grid"` wire form names the
+// STYLE, not its styleId — the pre-G5b writer copied the value verbatim,
+// writing a dangling styleId that python-docx silently reads back as
+// "Normal Table" (a mis-apply with no diagnostic).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn add_table_style_name_form_resolves_to_style_id() {
+    // G5b: the NAME wire form resolves to the matching style's styleId —
+    // the fixture's "Table Grid" style carries styleId "TableGrid".
+    let data = sample_docx("Original");
+    let output = apply_docx(
+        &data,
+        vec![PatchOp::DocxAddTable {
+            anchor: ElementId::from_str("para:0"),
+            rows: 2,
+            cols: 2,
+            data: Some(vec![vec!["a".into(), "b".into()]]),
+            style: Some("Table Grid".to_string()),
+        }],
+        "add_table_style_name_form",
+    );
+
+    let pkg = parse_package(&output);
+    let doc = part_string(&pkg, "word/document.xml");
+    assert!(
+        doc.contains("<w:tblStyle w:val=\"TableGrid\"/>"),
+        "the name form must resolve to the matching styleId: {}",
+        doc
+    );
+    assert!(
+        !doc.contains("\"Table Grid\""),
+        "the style NAME must never be written as the styleId: {}",
+        doc
+    );
+}
+
+#[test]
+fn add_table_style_id_form_stays_verbatim() {
+    // G5b back-compat: the styleId form resolves verbatim (the pre-G5b wire
+    // bytes are unchanged when the value IS a real styleId).
+    let data = sample_docx("Original");
+    let output = apply_docx(
+        &data,
+        vec![PatchOp::DocxAddTable {
+            anchor: ElementId::from_str("para:0"),
+            rows: 1,
+            cols: 1,
+            data: None,
+            style: Some("TableGrid".to_string()),
+        }],
+        "add_table_style_id_form",
+    );
+
+    let pkg = parse_package(&output);
+    let doc = part_string(&pkg, "word/document.xml");
+    assert!(
+        doc.contains("<w:tblStyle w:val=\"TableGrid\"/>"),
+        "the styleId form must be written verbatim: {}",
+        doc
+    );
+}
+
+#[test]
+fn add_table_unknown_style_refuses_oox_e_103() {
+    // G5b: a value matching neither a styleId nor a style name refuses
+    // honestly — the op must NOT apply (no table, no dangling tblStyle).
+    let data = sample_docx("Original");
+    let pkg = parse_package(&data);
+    let result = DocxPatchWriter::new(
+        &pkg,
+        vec![PatchOp::DocxAddTable {
+            anchor: ElementId::from_str("para:0"),
+            rows: 2,
+            cols: 2,
+            data: None,
+            style: Some("No Such Style".to_string()),
+        }],
+    )
+    .write();
+    let result = match result {
+        Ok(r) => r,
+        Err(diags) => panic!("the refusal rides the diagnostics envelope: {diags:?}"),
+    };
+    let refusal = result
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "OOX-E-103")
+        .expect("OOX-E-103 refusal");
+    assert_eq!(refusal.severity, Severity::Error);
+    // All-or-nothing: the refused op must not leave the table behind.
+    let doc = part_string(&parse_package(&result.output), "word/document.xml");
+    assert!(
+        !doc.contains("<w:tbl"),
+        "the refused op must not add the table: {doc}"
+    );
+    assert!(
+        !doc.contains("w:tblStyle"),
+        "the refused op must not write a tblStyle: {doc}"
+    );
 }

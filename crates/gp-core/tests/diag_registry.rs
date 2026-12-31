@@ -31,6 +31,10 @@ const EMITTED_CODES: &[&str] = &[
     "ENG-E-011",
     "ENG-E-012",
     "ENG-E-030",
+    "ENG-E-031",
+    "ENG-E-032",
+    "ENG-E-033",
+    "ENG-E-034",
     "ENG-E-100",
     "ENG-E-101",
     "ENG-E-102",
@@ -64,7 +68,11 @@ const EMITTED_CODES: &[&str] = &[
     "ENG-E-202",
     "ENG-E-203",
     "ENG-E-204",
+    "ENG-I-001",
     "ENG-W-011",
+    // Wave C (C2): create on a pandoc route without a document-properties
+    // surface — requested properties honestly reported as not applied.
+    "ENG-W-012",
     "GP-A-003",
     "GP-A-004",
     "GP-A-005",
@@ -73,6 +81,13 @@ const EMITTED_CODES: &[&str] = &[
     "GP-E-003",
     "GP-E-010",
     "GP-E-011",
+    // Wave E1 (H1): unknown top-level payload key in a PatchOp JSON batch
+    // (emitted by gp-core's patch_payload pre-parse whitelist pass).
+    "GP-E-012",
+    // G5 (D4): replace_text `old` validation — a non-empty `old` that does
+    // not equal the target's current text refuses (emitted from the gp-core
+    // IR path AND the docx/pptx writer routes).
+    "GP-E-013",
     "GP-F-030",
     "GP-F-031",
     "GP-F-040",
@@ -95,6 +110,9 @@ const EMITTED_CODES: &[&str] = &[
     "GP-S-024",
     "GP-S-025",
     "GP-W-001",
+    // B1 (OD2-C): MCP inspect_document degrades an unrecognized `detail` level
+    // to summary but warns honestly instead of silently.
+    "GP-W-317",
     "LIN-B-001",
     "LIN-B-002",
     "LIN-E-001",
@@ -116,6 +134,11 @@ const EMITTED_CODES: &[&str] = &[
     "ODF-E-021",
     "ODF-E-022",
     "ODF-E-023",
+    // Wave A (A3): ODF create self-gate package validation.
+    "ODF-E-024",
+    "ODF-E-025",
+    "ODF-E-026",
+    "ODF-E-027",
     "OOX-E-001",
     "OOX-E-002",
     "OOX-E-003",
@@ -169,6 +192,84 @@ const EMITTED_CODES: &[&str] = &[
     "OOX-E-077",
     "OOX-E-078",
     "OOX-E-079",
+    "OOX-E-080",
+    "OOX-E-081",
+    // OOX-E-082: registered but no longer emitted since A2 (the shared-string
+    // corruption case it refused is now handled); kept for the additive-only
+    // registry contract.
+    "OOX-E-082",
+    "OOX-E-083",
+    "OOX-E-084",
+    // Wave A (A3): relationships root-namespace integrity (audit V2).
+    "OOX-E-085",
+    // Wave A (A5): set_cell_rich formula-cell refusal (audit V5).
+    "OOX-E-086",
+    // Wave A (A6): set_workbook_protection password refusal (audit V6).
+    "OOX-E-087",
+    // Wave A (A7): docx_split_cell unmerged-cell refusal (audit V8).
+    "OOX-E-088",
+    // Wave C (C1): docx_set_para_props invalid-operand refusal (audit C10).
+    "OOX-E-089",
+    // Wave C (C2): set_core_props refusal — no-fields op, invalid W3CDTF
+    // date, or missing/unparseable docProps/core.xml (audit V14/R34/W22/C14).
+    "OOX-E-090",
+    // Wave C (C3): add_hyperlink invalid/empty target refusal on the new
+    // pptx route (audit W10/R22/G2).
+    "OOX-E-091",
+    // Wave C (C4): docx_add_section invalid start_type / missing sentinel
+    // sectPr refusal (audit C7/P19).
+    "OOX-E-092",
+    // Wave C (C4): docx_delete_style unknown styleId refusal (audit C12).
+    "OOX-E-093",
+    // Wave C (C4): docx_merge_cells degenerate/out-of-range/already-merged
+    // merge-region refusal (audit C18/P3b).
+    "OOX-E-094",
+    // Wave C (C5): pptx_set_table_props operand refusal — no-fields, malformed
+    // GUID, width/height count mismatch, negative dimension, bare table
+    // (audit S5/R15; C5-remainder adds the bare-table refusal).
+    "OOX-E-095",
+    // Wave C (C5): pptx_set_paragraph_props operand refusal — no-fields,
+    // paragraph index OOR, level > 8, unknown alignment, contradictory or
+    // out-of-range spacing, two-bullet payload, bad bullet_char, half a
+    // cell address (audit S5/G9; C5-remainder widens the list).
+    "OOX-E-096",
+    // C6 (audit G15): set_row_col_dim operand validation — no-target /
+    // out-of-grid index / outline_level > 7 / unknown index_basis.
+    "OOX-E-097",
+    // Wave C (C7a): pptx_add_chart operand refusal — unknown chart_type,
+    // empty series, empty categories, values/categories length mismatch,
+    // negative/zero geometry (audit 03-python-pptx V11).
+    "OOX-E-098",
+    // C6-closure tranche (audit §10.5 C6): set_auto_filter filter_columns
+    // operand refusal — duplicate col_id, empty values, or col_id outside
+    // the range's column span. Wave G4 (X3) widens the class to malformed
+    // customFilters/top10 operands (same code).
+    "OOX-E-099",
+    // G2 follow-up (reverify P1 corruption class): replace_text resolved an
+    // id to a real element with NO text carrier — the span mutation would
+    // inject a raw text child at the element level (schema-invalid).  The
+    // route refuses instead of corrupting.  G5 sub-task 4 widens the
+    // enforcement: `apply_element_text`'s raw-text fallback itself refuses
+    // (docx side, the G2-confirmed live corruption class).
+    "OOX-E-100",
+    // G5 (D4): docx_set_table_cell empty-`runs` refusal.
+    "OOX-E-101",
+    // G5b (2026-12-30): docx table-style resolution — a `style` value matching
+    // neither a w:styleId nor a style w:name in word/styles.xml refuses
+    // instead of writing a dangling <w:tblStyle> reference.
+    "OOX-E-103",
+    // A2 (2026-12-30, carried G12 / pptx reverify N5): same-batch slide
+    // target resolving to a part an earlier op in the batch deleted —
+    // refused instead of a silently discarded ghost edit.
+    "OOX-E-104",
+    // B6 (2026-12-31, workplan 2026-12-30): docx nested-table depth limit —
+    // a `docx_add_nested_table` whose target table is itself nested refuses
+    // (one nesting level is the supported class).
+    "OOX-E-106",
+    // A2 (2026-12-30, carried G12 / pptx reverify N5): residual
+    // snapshot-resolution warning — an out-of-range ordinal resolved via the
+    // slideN part-name fallback against the batch-start part map.
+    "OOX-W-401",
     "OOX-W-002",
     "OOX-W-010",
     "OOX-W-011",

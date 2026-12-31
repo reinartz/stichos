@@ -72,6 +72,90 @@ fn test_help_snapshot() {
     assert!(output.contains("apply"));
 }
 
+/// B4 (workplan 2026-12-30): `revisions accept/reject` stderr names the
+/// `<stem>.revised.<ext>` sidecar instead of implying the edits landed "in"
+/// the input file (report 04 §5 #19 — the input file is never touched).
+#[test]
+fn test_revisions_message_names_sidecar() {
+    let corpus = format!(
+        "{}/../../corpus/blobs/revision-insert-docx-001.docx",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    assert!(
+        std::path::Path::new(&corpus).exists(),
+        "corpus fixture missing: {corpus}"
+    );
+    // Work on a temp copy so the sidecar can never pollute the corpus.
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "stichos-b4-revisions-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let work = tmp_dir.join("revision-insert-docx-001.docx");
+    std::fs::copy(&corpus, &work).unwrap();
+
+    // The bulk accept (`--all`) is policy-denied by default, so the message
+    // test targets the id-filtered path: read the revision id from `list`
+    // and accept exactly that revision (the W3/C11 semantics the audit item
+    // exercised).
+    let (code, stdout, _stderr) =
+        run_stichos(&["revisions", "list", "--path", work.to_str().unwrap()]);
+    assert_eq!(code, 0, "list must succeed");
+    let listed: serde_json::Value =
+        serde_json::from_str(&stdout).expect("revisions list must be valid JSON");
+    let rev_id = listed["revisions"][0]["id"].as_str().unwrap().to_string();
+
+    let (code, _stdout, stderr) = run_stichos(&[
+        "revisions",
+        "accept",
+        "--path",
+        work.to_str().unwrap(),
+        "--ids",
+        &rev_id,
+    ]);
+    assert_eq!(code, 0, "accept must succeed: {stderr}");
+    assert!(
+        !stderr.contains(" accepted in "),
+        "the misleading 'accepted in <orig>' wording must be gone: {stderr}"
+    );
+    assert!(
+        stderr.contains("revision-insert-docx-001.revised.docx"),
+        "the message must name the sidecar: {stderr}"
+    );
+    assert!(stderr.contains("input file untouched"), "{stderr}");
+    assert!(stderr.contains("1 revision(s) accepted"), "{stderr}");
+    assert!(work.exists(), "the input file must stay in place");
+    let sidecar = tmp_dir.join("revision-insert-docx-001.revised.docx");
+    assert!(sidecar.exists(), "the sidecar must exist");
+    let sidecar_bytes = std::fs::read(&sidecar).unwrap();
+    assert!(
+        sidecar_bytes.starts_with(b"PK"),
+        "the sidecar must be a real package, got {} bytes",
+        sidecar_bytes.len()
+    );
+
+    let (code, _stdout, stderr) = run_stichos(&[
+        "revisions",
+        "reject",
+        "--path",
+        work.to_str().unwrap(),
+        "--ids",
+        &rev_id,
+    ]);
+    assert_eq!(code, 0, "reject must succeed: {stderr}");
+    assert!(
+        stderr.contains("revision-insert-docx-001.revised.docx"),
+        "the reject message must name the sidecar: {stderr}"
+    );
+    assert!(stderr.contains("input file untouched"), "{stderr}");
+
+    std::fs::remove_dir_all(&tmp_dir).unwrap();
+}
+
 /// `inspect --json` outputs valid JSON with tool/status fields.
 #[test]
 fn test_inspect_json() {
@@ -238,4 +322,175 @@ fn test_exit_code_error() {
 fn test_exit_code_success() {
     let (code, _stdout, _stderr) = run_stichos(&["doctor"]);
     assert_eq!(code, 0);
+}
+
+/// A1 (audit V4): the edit-sugar no-op class.  `edit --kind cell` with an
+/// element id that matches no cell must report `accepted=false` plus a
+/// registry diagnostic (OOX-E-081) — never the pre-A1 silent
+/// `accepted=true` on an unchanged file with no sidecar written.
+#[test]
+fn test_edit_cell_unmatched_id_refused() {
+    let corpus = format!(
+        "{}/../../corpus/blobs/cjk-text-xlsx-001.xlsx",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    assert!(
+        std::path::Path::new(&corpus).exists(),
+        "corpus fixture missing: {corpus}"
+    );
+    // Work on a temp copy so a stray sidecar could never pollute the corpus.
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "stichos-a1-edit-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let work = tmp_dir.join("edit-probe.xlsx");
+    std::fs::copy(&corpus, &work).unwrap();
+
+    let (code, stdout, stderr) = run_stichos(&[
+        "edit",
+        "--kind",
+        "cell",
+        "--element-id",
+        "ZZ99_NOT_A_CELL",
+        "--new-text",
+        "a1-probe",
+        "--apply",
+        "--json",
+        work.to_str().unwrap(),
+    ]);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    // Wave E3 (defect H3): a refusal now exits 1 in JSON mode too — the
+    // envelope is still printed on stdout, but the exit code signals it.
+    assert_eq!(
+        code, 1,
+        "edit must exit 1 on refusal (Wave E3) and report it in JSON; stderr: {stderr}"
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_str(&stdout).expect("edit --json did not produce valid JSON");
+    assert_eq!(
+        parsed["accepted"],
+        serde_json::Value::Bool(false),
+        "unmatched cell id must not be accepted: {stdout}"
+    );
+    assert_eq!(
+        parsed["success"],
+        serde_json::Value::Bool(false),
+        "refused edit must report success=false: {stdout}"
+    );
+    let diags = parsed["diagnostics"]
+        .as_array()
+        .expect("diagnostics must be an array");
+    assert!(
+        diags.iter().any(|d| d["code"] == "OOX-E-081"),
+        "expected OOX-E-081 in diagnostics: {diags:?}"
+    );
+    assert!(
+        parsed["output_path"].is_null(),
+        "refused edit must not write an output path: {stdout}"
+    );
+}
+
+/// Wave A4 (audit V3): the lead's probe shape — `edit --kind comment` WITHOUT
+/// `--json`.  A bogus anchor must exit non-zero with the registry diagnostic
+/// on stderr (the pre-A4 sugar hard-bailed; the envelope must never be
+/// silently swallowed), and write no sidecar.
+#[test]
+fn test_edit_comment_nonjson_refusal_exits_nonzero() {
+    let corpus = format!(
+        "{}/../../corpus/blobs/comments-annotations-docx-001.docx",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    assert!(
+        std::path::Path::new(&corpus).exists(),
+        "corpus fixture missing: {corpus}"
+    );
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "stichos-a4-edit-neg-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let work = tmp_dir.join("neg.docx");
+    std::fs::copy(&corpus, &work).unwrap();
+
+    let (code, _stdout, stderr) = run_stichos(&[
+        "edit",
+        "--kind",
+        "comment",
+        "--element-id",
+        "para:99",
+        "--new-text",
+        "orphan",
+        "--apply",
+        work.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 1, "non-JSON refusal must exit non-zero: {stderr}");
+    assert!(
+        stderr.contains("OOX-E-081"),
+        "stderr must carry the registry code: {stderr}"
+    );
+    assert!(
+        !tmp_dir.join("neg.edited.docx").exists(),
+        "refused comment edit must not write a sidecar"
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+/// Wave A4 (audit V3): the success leg of the lead's probe — non-JSON mode
+/// exits 0, names the sidecar on stderr, and the sidecar is a real package
+/// (comments part present).
+#[test]
+fn test_edit_comment_nonjson_success_names_sidecar() {
+    let corpus = format!(
+        "{}/../../corpus/blobs/comments-annotations-docx-001.docx",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "stichos-a4-edit-pos-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let work = tmp_dir.join("pos.docx");
+    std::fs::copy(&corpus, &work).unwrap();
+
+    let (code, _stdout, stderr) = run_stichos(&[
+        "edit",
+        "--kind",
+        "comment",
+        "--element-id",
+        "para:0",
+        "--new-text",
+        "a4 non-json probe",
+        "--apply",
+        work.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "successful comment edit must exit 0: {stderr}");
+    let sidecar = tmp_dir.join("pos.edited.docx");
+    assert!(
+        sidecar.exists(),
+        "sidecar must be written; stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("pos.edited.docx"),
+        "non-JSON success must name the sidecar: {stderr}"
+    );
+    // The sidecar is a valid OPC zip carrying the comments part.
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(&sidecar).unwrap()).unwrap();
+    assert!(
+        zip.by_name("word/comments.xml").is_ok(),
+        "sidecar must carry word/comments.xml"
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

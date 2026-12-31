@@ -90,6 +90,19 @@ fn build_sheet_node(sheet: &Sheet, sheet_idx: usize) -> TaggedNode {
             children: vec![],
         });
     }
+    // B3 (audit R24): surface every cell comment as a `comment:<ref>` tagged
+    // node (the inspect `--annots` counter keys on the `comment:` prefix).
+    // The node reuses the reader's `SheetComment.id` so tree IDs match the
+    // IR — same recipe principle as the docx comment feature nodes.
+    for comment in &sheet.comments {
+        children.push(TaggedNode {
+            id: comment.id.clone(),
+            tag: format!("comment:{}", comment.cell_ref),
+            alt_text: Some(comment.author.clone()),
+            bbox: None,
+            children: vec![],
+        });
+    }
     // R26.5-4: surface every populated Sheet.* family as tagged nodes so the
     // readers' work actually reaches inspect (previously all dropped here).
     let base = format!("sheet:{}", sheet_idx);
@@ -399,6 +412,40 @@ fn build_presentation_node(presentation: &Presentation) -> TaggedNode {
         children.push(chart_node);
     }
 
+    // Orphan chart parts (B4 read completion): surfaced in the tagged tree
+    // too — the tree must not hide them either. Distinct tag so consumers can
+    // tell them from slide-referenced charts without a slide_index lookup.
+    for chart in presentation.orphan_charts.iter() {
+        let mut orphan_node = TaggedNode {
+            id: chart.id.clone(),
+            tag: format!("orphan_chart:{}", chart.name),
+            alt_text: Some(format!(
+                "orphan (no slide rel): {} series",
+                chart.series.len()
+            )),
+            bbox: None,
+            children: vec![],
+        };
+        for (si, series) in chart.series.iter().enumerate() {
+            orphan_node.children.push(TaggedNode {
+                id: ElementId::derive(
+                    "chart_series",
+                    &[&format!("orphan_chart:{}:series:{}", chart.name, si)],
+                    series,
+                ),
+                tag: format!("chart_series:{}", series.name),
+                alt_text: Some(format!(
+                    "{} categories, {} values",
+                    series.categories.len(),
+                    series.values.len()
+                )),
+                bbox: None,
+                children: vec![],
+            });
+        }
+        children.push(orphan_node);
+    }
+
     TaggedNode {
         id: ElementId::content_anchored(
             "presentation",
@@ -580,6 +627,8 @@ mod tests {
             ir_version_migration: None,
             sheets: vec![],
             defined_names: vec![],
+            properties: None,
+            ..Default::default()
         };
         let doc = ir_document_from_spreadsheet(&ss);
         assert_eq!(doc.ir_version, IR_VERSION);
@@ -603,6 +652,9 @@ mod tests {
             style_name: None,
             number_format: None,
             rich: None,
+            style: None,
+            data_type: None,
+            typed_value: None,
         };
         let cell_b = SheetCell {
             id: ElementId::content_anchored("cell", &["b"], "v2"),
@@ -614,6 +666,9 @@ mod tests {
             style_name: None,
             number_format: None,
             rich: None,
+            style: None,
+            data_type: None,
+            typed_value: None,
         };
         let cell_c = SheetCell {
             id: ElementId::content_anchored("cell", &["c"], "v3"),
@@ -625,6 +680,9 @@ mod tests {
             style_name: None,
             number_format: None,
             rich: None,
+            style: None,
+            data_type: None,
+            typed_value: None,
         };
         let row = SheetRow {
             id: ElementId::content_anchored("row", &["r0"], ""),
@@ -651,12 +709,17 @@ mod tests {
             protection: None,
             page_setup: None,
             header_footer: None,
+            comments: vec![],
+            state: None,
+            tab_color: None,
         };
         let ss = Spreadsheet {
             ir_version: IR_VERSION.to_string(),
             ir_version_migration: None,
             sheets: vec![sheet],
             defined_names: vec![],
+            properties: None,
+            ..Default::default()
         };
 
         let doc = ir_document_from_spreadsheet(&ss);
@@ -703,6 +766,9 @@ mod tests {
             style_name: None,
             number_format: None,
             rich: None,
+            style: None,
+            data_type: None,
+            typed_value: None,
         };
         assert_eq!(cell_display_value(&cell1), Some("val".to_string()));
 
@@ -717,6 +783,9 @@ mod tests {
             style_name: None,
             number_format: None,
             rich: None,
+            style: None,
+            data_type: None,
+            typed_value: None,
         };
         assert_eq!(cell_display_value(&cell2), Some("cached".to_string()));
 
@@ -731,6 +800,9 @@ mod tests {
             style_name: None,
             number_format: None,
             rich: None,
+            style: None,
+            data_type: None,
+            typed_value: None,
         };
         assert_eq!(cell_display_value(&cell3), Some("=3".to_string()));
 
@@ -745,6 +817,9 @@ mod tests {
             style_name: None,
             number_format: None,
             rich: None,
+            style: None,
+            data_type: None,
+            typed_value: None,
         };
         assert_eq!(cell_display_value(&cell4), None);
     }
@@ -791,6 +866,8 @@ mod tests {
                 ref_formula: "Data!$A$1".into(),
                 ..Default::default()
             }],
+            properties: None,
+            ..Default::default()
         };
         let doc = ir_document_from_spreadsheet(&ss);
         let tags: Vec<String> = doc
@@ -937,6 +1014,8 @@ mod tests {
             id: ElementId::content_anchored("master", &["m0"], ""),
             name: "Office Theme".to_string(),
             background_color: None,
+            part_uri: None,
+            layouts: vec![],
         };
         let pres = Presentation {
             ir_version: IR_VERSION.to_string(),
@@ -968,6 +1047,8 @@ mod tests {
             id: ElementId::content_anchored("master", &["m0"], ""),
             name: "Default".to_string(),
             background_color: None,
+            part_uri: None,
+            layouts: vec![],
         };
         let slide = Slide {
             id: ElementId::content_anchored("slide", &["s0"], ""),
@@ -1024,6 +1105,9 @@ mod tests {
             style_name: None,
             number_format: None,
             rich: None,
+            style: None,
+            data_type: None,
+            typed_value: None,
         };
         let row = SheetRow {
             id: ElementId::content_anchored("row", &["r0"], ""),
@@ -1050,12 +1134,17 @@ mod tests {
             protection: None,
             page_setup: None,
             header_footer: None,
+            comments: vec![],
+            state: None,
+            tab_color: None,
         };
         let ss = Spreadsheet {
             ir_version: IR_VERSION.to_string(),
             ir_version_migration: None,
             sheets: vec![sheet],
             defined_names: vec![],
+            properties: None,
+            ..Default::default()
         };
 
         let doc1 = ir_document_from_spreadsheet(&ss);
@@ -1156,6 +1245,9 @@ mod tests {
                     style_name: None,
                     number_format: None,
                     rich: None,
+                    style: None,
+                    data_type: None,
+                    typed_value: None,
                 }],
                 height: None,
                 hidden: None,
@@ -1175,6 +1267,9 @@ mod tests {
             protection: None,
             page_setup: None,
             header_footer: None,
+            comments: vec![],
+            state: None,
+            tab_color: None,
         };
         let sheet2 = Sheet {
             id: ElementId::content_anchored("sheet", &["s1"], ""),
@@ -1195,12 +1290,17 @@ mod tests {
             protection: None,
             page_setup: None,
             header_footer: None,
+            comments: vec![],
+            state: None,
+            tab_color: None,
         };
         let ss = Spreadsheet {
             ir_version: IR_VERSION.to_string(),
             ir_version_migration: None,
             sheets: vec![sheet1, sheet2],
             defined_names: vec![],
+            properties: None,
+            ..Default::default()
         };
 
         let doc = ir_document_from_spreadsheet(&ss);
@@ -1474,6 +1574,9 @@ mod tests {
             style_name: None,
             number_format: None,
             rich: None,
+            style: None,
+            data_type: None,
+            typed_value: None,
         };
         let row = SheetRow {
             id: ElementId::content_anchored("row", &["r0"], ""),
@@ -1506,12 +1609,17 @@ mod tests {
             protection: None,
             page_setup: None,
             header_footer: None,
+            comments: vec![],
+            state: None,
+            tab_color: None,
         };
         let ss = Spreadsheet {
             ir_version: IR_VERSION.to_string(),
             ir_version_migration: None,
             sheets: vec![sheet],
             defined_names: vec![],
+            properties: None,
+            ..Default::default()
         };
         let doc = ir_document_from_spreadsheet(&ss);
         let summary = build_structure_summary(&doc);

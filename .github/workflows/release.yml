@@ -257,26 +257,34 @@ jobs:
         run: |
           VERSION="${GITHUB_REF#refs/tags/v}"
           DATE=$(date +%Y-%m-%d)
-
-          # Download linux-gnu artifact to compute checksum
           mkdir -p dist/winget
 
-          # We need the actual download URLs for the release
-          # For the draft, use placeholder URLs that will be updated manually
-          cat > dist/winget/stichos.winget.yaml << 'WINGET_EOF'
-          PackageIdentifier: stichos.stichos
-          PackageVersion: VERSION_PLACEHOLDER
-          ReleaseDate: DATE_PLACEHOLDER
+          # Draft artifact only: no winget submission happens here. Owner policy is
+          # no winget version bump/submission for any release until further notice
+          # (docs/release-playbook.md §4). Fill in InstallerSha256 before opening a
+          # future submission manually.
+          cat > dist/winget/stichos.winget.yaml << WINGET_EOF
+          PackageIdentifier: OleReinartz.stichos
+          PackageVersion: ${VERSION}
+          PackageLocale: en-US
+          Publisher: Ole Reinartz
+          PackageName: stichos
+          PackageUrl: https://github.com/reinartz/stichos
+          License: MIT OR Apache-2.0
+          ShortDescription: stichos — proof-before-publish toolchain for office documents
           InstallerType: zip
+          NestedInstallerType: portable
+          NestedInstallerFiles:
+            - RelativeFilePath: stichos.exe
+              PortableCommandAlias: stichos
+          ReleaseDate: ${DATE}
           Installers:
             - Architecture: x64
-              Url: https://github.com/reinartz/stichos/releases/download/vVERSION_PLACEHOLDER/stichos-x86_64-unknown-linux-gnu.tar.gz
-              Sha256: SHA256_PLACEHOLDER
-          ManifestType: singlePackageVersion
+              InstallerUrl: https://github.com/reinartz/stichos/releases/download/v${VERSION}/stichos-${VERSION}-x86_64-pc-windows-msvc.zip
+              InstallerSha256: SHA256_PLACEHOLDER
+          ManifestType: singleton
+          ManifestVersion: 1.12.0
           WINGET_EOF
-
-          sed -i "s/VERSION_PLACEHOLDER/$VERSION/g" dist/winget/stichos.winget.yaml
-          sed -i "s|DATE_PLACEHOLDER|$DATE|g" dist/winget/stichos.winget.yaml
 
           echo "Generated winget manifest at dist/winget/stichos.winget.yaml"
           cat dist/winget/stichos.winget.yaml
