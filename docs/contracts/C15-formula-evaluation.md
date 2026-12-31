@@ -92,6 +92,58 @@ Parser additions backing the tranche: `$`-anchored range ends now parse
    refusal (or the cached value) — never a panic or a silent wrong value. Cross-sheet 3-D
    evaluation is out of scope for the W4 tranche.
 
+### 2.8 C8 production-resolution tranche (2026-12-20, additive per §5)
+
+Resolution wiring landed in the production read paths (xlsx + ods). Engine semantics are
+frozen; this tranche adds no functions and changes no operator behavior.
+
+1. **Named-range resolution (F5).** The production formula contexts (`XlsxCellContext`,
+   `OdfCellContext`) resolve workbook defined names to a single cached cell value.
+   - *xlsx*: `localSheetId` is interpreted as the 0-based **sheet position** (Excel/ECMA
+     convention — not the `sheetId` attribute); local names win over workbook globals on
+     their sheet. Sheet-qualified refs (`Sheet!$A$1`, `'Quoted'!$A$1`) resolve only when
+     the qualification names the sheet under evaluation; `$` markers are stripped; name
+     and cell lookups are case-insensitive.
+   - *ods*: `table:named-expressions` / `table:named-range` parse as workbook globals
+     (ODF has no localSheetId; the qualification lives in the dot-address — `.A1`
+     unqualified, `Sheet1.A1` sheet-qualified, split at the leftmost dot; sheet names
+     containing dots are a documented limit).
+   - **Honest refusals** (`None` → the GP-F-040 "unresolved" path; cached value stands):
+     multi-cell ranges, constants, formula-defined names, other-sheet qualifications, and
+     absent/empty target cells.
+2. **Structured table-ref resolution (F7).** `Table1[Col]` resolves to the full data
+   column — header row excluded, totals row excluded when `totalsRowCount` is set
+   (table-level flag heuristic, not per-row markers), empty cells skipped, column resolved
+   positionally (the reader leaves `column_index` unset), table/column names
+   case-insensitive. `[Col]` / `[@Col]` (current-row form) resolve against the table
+   containing the formula cell's own position; header/totals-row positions refuse. The
+   parser gained Excel's bare `Table1[Col]` form and the `[@Col]` current-row marker.
+3. **Engine refusals surface with the engine's code.** `GP-F-022` (3-D refs) and `GP-F-023`
+   (unknown table/column) errors returned by the evaluator are surfaced as Warning
+   diagnostics carrying the engine's code on the xlsx production path (parity is not
+   meaningful for a refusal; the cached value stands).
+4. **GP-F-001 bracket-rule refinement.** The external-workbook bracket refusal is exempted
+   only when the brackets are the sole refusal trigger AND the formula parses cleanly (i.e.
+   it is a structured table reference). Real external references (`[Book.xlsx]Sheet1!A1`)
+   fail to parse and stay refused. ODF's bracket refusal is unchanged — ODF-native
+   `[.A1:.A4]` stays refused.
+5. **xlsx reader fixes (production, found by the C8 path tests).** Sheet-level diagnostics
+   (formula parity/refusal findings, per-sheet `OOX-R020`, style/comment warnings) were
+   dropped in a function-local vector in `read_sheet`; they now flow into
+   `ReadResult.diagnostics`. And `<tableColumn>` entries nested inside `<tableColumns>`
+   (the standard CT_Table layout) are now parsed — previously every production table read
+   with an empty column list, which made F7 unresolvable.
+6. **Frozen engine divergences (documented, not changed).** Bare identifiers fall through
+   to the current-row structured-ref chain (Excel would raise `#NAME?` for a bare `Price`;
+   stichos resolves it when the formula cell sits in a table). `SUM` skips unresolvable
+   arguments, computing their contribution as `0` (e.g. `SUM(BigRange)` over a multi-cell
+   named range computes `0`, never refuses). Engine `TEXT` / `PV` / `WEEKNUM` divergences
+   from Excel are recorded in the formula-parity fixture descriptions.
+7. **Conformance.** The fixture tranche (`corpus/fixtures/formula-parity/` — six files,
+   ≥25 formulas, incl. the W4 `COUNTIF`/`XNPV`/`XIRR` rows and the `RATE` rows) is
+   machine-verified by the `gp-core/src/formula/fixture_parity.rs` loader test (collects
+   all failures; asserts fixture and formula minimums).
+
 ## 3. Cached-vs-Computed Parity Rules
 
 1. If a cell has a cached `<v>` value AND the formula is in the supported subset, the evaluator
@@ -170,3 +222,4 @@ the evaluator must emit a diagnostic explaining why.
 | 1.0.0-draft | 2026-09-21 | Initial draft (P6-07) |
 | 1.0.0 | 2026-09-23 | Frozen at M6 (P6-34, ADR-0011 accepted) |
 | 1.0.0 (additive) | 2026-12-07 | W4 formula-eval tranche (§2.6): `COUNTIF`, `XNPV`, `XIRR` added to the supported set; `$`-anchored range-end parsing; tracked limits recorded (§2.7). Additive per §5 — no version bump. |
+| 1.0.0 (additive) | 2026-12-20 | C8 production-resolution tranche (§2.8): named-range single-cell resolution in both production contexts (xlsx `localSheetId` = sheet-position semantics; ods dot-addresses), structured table refs (`Table1[Col]`, `[Col]`, `[@Col]`), GP-F-001 bracket-rule refinement (parse-gated exemption), GP-F-022/023 diagnostic surfacing, xlsx sheet-diagnostic drop fix + nested `<tableColumns>` parse fix, formula-parity fixture loader (§2.8.7). Additive per §5 — no version bump. |

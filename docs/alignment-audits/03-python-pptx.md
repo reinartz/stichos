@@ -217,6 +217,20 @@ The only unloadable outputs come from the CREATE path (P15b/P16/P17).
 
 ## 5. Ranked GAP / PARTIAL / defect list
 
+> **UPDATE 2026-12-27 — this list and the §6 verdict deductions are
+> SUPERSEDED:** every blocker and major finding below was re-tested and is
+> fixed on the 2026-12-27 binary — G1/V2 create blocker dead, G2/E22
+> silent-accept dead (honest OOX-E-080 refusals), G3 geometry units, G4 chart
+> read, G5 read surface (43/43 read probes), G6 chart-slide delete, G7 chart
+> create, G9/G10/G11/G16 fixed, G8 partial (cell merge/split still absent);
+> G12 mis-target, G13 exit code, G14 preview, G15 CSV/TSV remain open
+> (`06-reverify-pptx-2026-12-27.md` §2 F1–F17 + §4). *(Lead note 2026-12-29:
+> G13 exit code + G14 preview were closed the same day by Wave E3/E4 —
+> `docs/reverify-workplan-2026-12-27.md` §3.1 status update; G12/G15 remain
+> open.)* The §6 verdict
+> ("Read PARTIAL / Creation NOT ACHIEVED") is superseded by report 06 §1:
+> all three surfaces achieved-with-limits.
+
 | # | Sev | Finding | Evidence | Suggested fix (one line) |
 |---|-----|---------|----------|--------------------------|
 | G1 | **BLOCKER** | `create --source-type presentation --format pptx` output is unloadable by python-pptx (rels root xmlns = officeDocument instead of package relationships ns) + orphan layout/master/theme parts (no slide→layout/layout→master/master→theme rels) + missing CT overrides + schema-invalid clrMap (namespace URIs as scheme-color values) + no sldSz + dangling rIds when IR layouts/masters empty; CLI reports created/exit 0 with empty diagnostics; no test asserts reference-reader loadability | create_pptx.rs:25, 388-391, 401-438; probes P15b/P16 | Fix build_presentation_rels root ns to `package/2006/relationships`, emit per-part .rels (slide→layout, layout→master, master→theme), CT overrides, real clrMap values, sldSz; gate `create` on `validate` before reporting success; add a pyoracle create→python-pptx-load oracle |

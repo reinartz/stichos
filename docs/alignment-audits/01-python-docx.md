@@ -109,6 +109,12 @@ Verdict key: **COVERED** = working stichos surface matching python-docx capabili
 
 COVERED: 19 · PARTIAL: 8 · GAP: 13 (of which 1 critical: E7 comment-add; 6 read-surface gaps R2/R3/R4/R6/R7/R9; E2 counted COVERED-for-paragraphs, its table half is a no-op) · BEYOND: 6 (R14/R15/R18/E9/E12/E13) · N/A: 6 (R13/R16/R17/R20/E8/E11).
 
+> **UPDATE 2026-12-26 — this tally, the §4 ranked list, and the §5 verdict
+> are SUPERSEDED:** `04-reverify-docx-2026-12-26.md` re-tested all 52 rows
+> (§3): blocker #1 (comment-add) and majors #2–#7 fixed, #8 (delete policy)
+> still open; report 04 §8 verdict: read achieved-with-limits (B1), creation
+> achieved, editing achieved-with-limits — **zero blockers**.
+
 ---
 
 ## 2. Runtime probe log (command → outcome)

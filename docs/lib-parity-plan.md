@@ -111,7 +111,7 @@ Legend: ✅ parity · 🟡 partial · ❌ missing · 🐛 broken at runtime (202
 | CF: full rule kinds (formula, dataBar, iconSet, top10, containsText…) | ✅ all six kinds cellIs/formula/top10/containsText/dataBar/iconSet with cfvo/icon fields (W4; `formula` serializes as OOXML `type="expression"`) |
 | Data validation write | ✅ full matrix whole/decimal/list/date/time/textLength/custom + prompt/error fields, probed via openpyxl (W4) |
 | Hyperlinks, defined names, tables add/remove | ✅ |
-| Sheet/workbook protection write | ✅ sheet (`set_sheet_protection`) + workbook (`set_workbook_protection`, W4) |
+| Sheet/workbook protection write | ✅ sheet (`set_sheet_protection`, incl. legacy `password=` — spec-legal on CT_SheetProtection) + workbook (`set_workbook_protection`, W4; flag-only — a password operand refuses OOX-E-087 since A6/audit V6, hash form unimplemented) |
 | Sort ranges | ✅ `sort_range` (W4) |
 
 ### 3.4 python-pptx
@@ -287,9 +287,12 @@ Known limits (recorded honestly): `copy_sheet` refuses sheets carrying internal 
 do not rewrite deleted-span formula refs to #REF! (stichos never evaluates), and do not
 adjust relative refs inside sorted rows; 3-D refs and in-place CF-rule evaluation remain
 refused; xlsx comment READ is still missing (write-only capability row); workbookProtection
-password is a raw XML attribute (openpyxl cannot read it back; flags verified via
-`wb.security`); comments carry no VML legacyDrawing (Excel UI display only); sheet ops within
-one batch validate against the batch-start snapshot (chain batches for add→edit→delete).
+password was a raw XML attribute — **superseded by Wave A task A6 (2026-12-14, audit V6):
+that output was unloadable in openpyxl (CT_WorkbookProtection has no plaintext `password`
+attr), and the route now refuses a password operand with OOX-E-087; flag-only writes verified
+via `wb.security` (see §10)**; comments carry no VML legacyDrawing (Excel UI display only);
+sheet ops within one batch validate against the batch-start snapshot (chain batches for
+add→edit→delete).
 
 Ops: `add_sheet`/`delete_sheet`/`rename_sheet`/`reorder_sheet`/`copy_sheet`,
 `merge_cells`/`unmerge_cells`, `insert_rows`/`delete_rows`/`insert_cols`/`delete_cols`
@@ -334,9 +337,21 @@ writer unit tests (`pptx_w5_slide_lifecycle.rs` 31, `pptx_w5_shape_table_text.rs
 CLI smokes (add_slide→add_shape+add_run_text→add_table+cell-props chain; set_picture_crop→
 delete_shape media cascade; `finish --delete-leading 1` on a 2-slide deck) with
 `stichos validate` ok on every output.
-Known limits (recorded honestly): within one batch, slide targets resolve against the
-batch-start snapshot and `duplicate_slide` copies the ORIGINAL package bytes — chain batches
-for add→edit→duplicate; dirty-part re-serialization normalizes attribute order (shared
+Known limits (recorded honestly): within one batch, slide targets resolved against the
+batch-start snapshot (chain batches) — that limit held until 2026-12-30 (carried G12 /
+pptx reverify N5: same-batch `duplicate_slide` + `move` by ordinal silently mis-targeted —
+the ordinal resolved to the slideN part-name fallback on the pre-batch deck, no diagnostic).
+**A2 (2026-12-30)** replaced it with sequential semantics: the executor re-derives the
+ordinal→part mapping after EACH slide-structurally-relevant mutation in the batch
+(`effective_slide_order` reads back the batch-shared presentation DOM + queued rels/parts),
+so later ops address the post-mutation deck; id-… targets keep mapping through the
+batch-start deck (content addresses). Honesty net: the residual snapshot path (an
+out-of-range ordinal resolving via the slideN part-name fallback against the batch-start
+part map) warns **OOX-W-401**; a target resolving to a slide part an earlier op in the
+batch deleted refuses **OOX-E-104** (never a silently discarded ghost edit); a part-level
+op addressing a slide the batch created refuses **OOX-E-105** (batch-created slide bytes
+are queued for commit) — `pptx_w5_slide_lifecycle` 31 → 38. `duplicate_slide` still copies
+the ORIGINAL package bytes — chain batches for add→edit→duplicate; dirty-part re-serialization normalizes attribute order (shared
 `xml.rs` BTreeMap serializer) and drops the post-declaration newline — pre-existing across
 all three writers, rides along on real changes (identity moves now stay byte-identical);
 `add_run_text` on a table shape appends into the first cell's txBody; notes duplication is
@@ -462,7 +477,9 @@ refine at W6 planning review). Owner-ordered sequence (2026-11-30): W0 → **rel
 W7 → W8 → W10 → **release 0.3.0** (no winget version trigger).
 **Progress: W1–W10 complete (W10 2026-12-13, §16) — the owner-ordered sequence is done.
 Version 0.3.0 is bumped in-tree; the release tag/publish (release-playbook steps 4–6) is
-the remaining owner action. No winget trigger (owner decision 5).**
+the remaining owner action. No winget trigger (owner decision 5).
+Alignment-audit remediation (Waves A–D) complete 2026-12-20 — §17; grounded record:
+`docs/alignment-audit-2026-12-13.md` §§8–11.**
 
 ---
 
@@ -725,8 +742,21 @@ pinned (GP-F-022 error, no panic); C15 contract doc updated additively (§2.6 fu
   rows — all documented limits, not implemented.
 - 3-D reference evaluation and in-place CF-rule evaluation remain refused (C15 §2.7);
   COUNTIF-in-CF evaluates only when passed through the formula engine as a formula string.
-- workbookProtection password hashing representation (raw attribute only; openpyxl cannot
-  read it back); no VML legacyDrawing for comments (Excel UI display only).
+- workbookProtection password — **note understated severity; corrected by Wave A task A6
+  (2026-12-14, audit V6).** Original W4 limit read "raw attribute only; openpyxl cannot
+  read it back". The true pre-fix severity was worse: CT_WorkbookProtection has NO
+  plaintext `password` attribute (the legacy raw-password attribute exists only on
+  CT_SheetProtection), so the emitted `password=` made openpyxl `load_workbook`
+  HARD-CRASH on the output — the WHOLE workbook became unreadable — while stichos
+  reported accepted=true. Fix (A6): a `password` operand now refuses honestly with
+  **OOX-E-087** (workbook password hashing — the SHA-512/salt/spin-count form — is not
+  implemented; refusing avoids both non-spec XML and protection implying an unstored
+  password, INV-2); flag-only protection (lockStructure/lockWindows, spec attrs) applies
+  as before and is verified loadable via openpyxl `wb.security` (pyoracle + corpus sweep).
+  Sheet protection is UNCHANGED — its `password=` attribute is spec-legal on
+  CT_SheetProtection; a pyoracle load assertion now covers it too. Remaining limit:
+  workbook-password hashing itself (refusal, not silent corruption).
+- no VML legacyDrawing for comments (Excel UI display only).
 - `docs/support-matrix.md` sync, CHANGELOG, `project_concept.md` decision-log entry, version
   bump — W9/W10 scope, deliberately not touched here.
 - W5–W10 not started; owner-ordered sequence resumes at **W5 (PPTX edit parity)**.
@@ -1577,3 +1607,85 @@ No commits were made (owner has not requested any).
   recorded as such.
 - **No commits** — owner has not requested any; the tree carries all W2–W10 + W10
   changes uncommitted on `main`.
+
+---
+
+## 17. Session log (2026-12-20) — alignment-audit remediation Waves A–D
+
+**Scope:** the pylib alignment-audit workplan (`docs/alignment-audit-2026-12-13.md` §4,
+waves A–D) executed 2026-12-14…2026-12-20 — one subagent session per task, lead-verified,
+nothing committed. The **authoritative detailed record is the audit doc's execution logs**
+(Wave A §8, Wave B §9, Wave C §10, Wave D §11 — §11 written by the lead); this section is
+the pointer + the tree-level numbers only, in the §16 session-log style.
+
+**What landed (one line per wave; per-task detail + deferrals in the audit doc):**
+
+- **Wave A (2026-12-14, audit §8):** 11 defect fixes (A1–A11 — the V1–V15 audit classes:
+  xlsx shared-string write path, unloadable pptx/odf creates, dead comment-add, the
+  silent-accept class, xlsx id-addressing, tracked-insert validity + help-text honesty) +
+  codes OOX-E-080…088 / ENG-E-031…034 / ENG-I-001 + the deep create-gate. Workspace lib
+  2 784 → 2 857; pyoracle 115 → 142.
+- **Wave B (2026-12-19, audit §9):** read-surface parity B1–B5 — docx/xlsx/pptx content
+  surfaces with pagination + `--export` (`inspect_document` schema 1.9.0; GP-W-317 first
+  emission), chart read completion, matrix honesty sync (79 rows). Tests → 2 864;
+  pyoracle → 161; 5 xlsx goldens re-blessed IDs-only.
+- **Wave C (2026-12-20, audit §10):** feature gaps C1–C8 — para props, core props ×3,
+  hyperlinks, docx sections/vertical-merges/style-delete, pptx table/para props, xlsx
+  minors, chart create/read (32 python-pptx-creatable types; the V12 chart-slide-delete
+  cascade fixed), Track F formula remainders; codes OOX-E-089…098 / ENG-W-012; matrix
+  84 rows. Tests → 2 926; pyoracle → 231.
+- **Wave D (2026-12-20, audit §11):** hardening + doc-sync — D1 load-assertion sweep
+  (**72 of 73** write wires load-asserted; new `ooxml_load_assertion_coverage` net; five
+  legacy pptx span routes' silent no-op fixed → OOX-E-081), D2 corpus 171→**174** +
+  pr.yml nightly-set sync, D3 `e2e-cycle` CI job (create→load→edit→load per format),
+  D4 doc-sync (AGENTS.md, support-matrix test counts, CHANGELOG 0.3.0 subsection, C7 +
+  phase2/4-concept + ADR-0007 A9 corrections, this §17, remaining-work Rev 10).
+
+**Final measured state (2026-12-20, D4 doc-sync session):** workspace lib **2 927 / 0 /
+2 ignored**, all-targets **3 532 / 0 / 4 ignored**; pyoracle **248**; `tools/parity_gate.sh`
+green (capability-matrix two-way projection **84↔84** exact; with `STICHOS_BIN` pinned the
+summary counts 8 checks — the build sub-check is the ninth and is skipped by the override);
+goldens **12/12**; corpus **174** fixtures (`EXPECTED_CORPUS_COUNT`, gp-core testkit).
+
+**What was NOT completed (honest list):**
+
+- **The audit §10.5 deferrals** (C1 pPr-position/shading-whitelist items, C2 pdf-props +
+  create-as-revisions metadata + ODF meta.xml route, C3 pptx hyperlink read surface, C4
+  vMerge split, C5 table-cell paragraphs/bullets, C6 autofilter criteria write, C7
+  embedded worksheet workbook + the 41 python-pptx-uncreatable chart types, C8 frozen
+  evaluator semantics) — recorded there, not re-litigated here.
+- **D3-discovered defect (open):** `validate` is not wired for ODF — the OOXML package
+  validator misreads ODF's manifest-based layout (bogus orphan-part "errors" on a freshly
+  created odt, pre-existing; pinned in `harness/pyoracle/test_e2e_cycle.py`). A3's
+  `crates/adapters-odf/src/validate.rs` exists unrouted; the fix is a routing task for a
+  future wave.
+- **D3 runner-green pending owner push** — the `e2e-cycle` pr.yml job has not run on a GH
+  runner (nothing is committed).
+- **No commits** — all Waves A–D work sits uncommitted on `main` (session-start baseline
+  `27ff953`); repo convention: no commits without owner request. The 0.3.0 tag/publish
+  (release-playbook steps 4–6) remains the owner action, now also carrying the A–D batch.
+
+## 18. Session log (2026-12-21) — post-Wave-D remaining-tasks tranche (T1–T11 + doc-sync)
+
+**Scope:** the "everything open" tranche after Waves A–D — the §11.4 doable items plus all
+actionable §9.5/§10.5 deferrals, executed 2026-12-20/21 one subagent at a time,
+lead-verified between tasks: T1 validate-ODF wiring (closes the §11.4 #2 D3-discovered
+defect), T2 ods/odp e2e edit legs (the create phantom-cell fix), T3 ODF core props
+read+write (matrix 84→87), T4 docx read remainder (sections + space_between), T5/T6 pptx
+read remainder (chart caches/embedded workbook/orphans/masters/placeholder-type/`<a:br>`),
+T7 xlsx autofilter criteria WRITE + the two §9.5 B3 decisions (new code OOX-E-099;
+grounded record audit §12), T8 docx write remainder (pPr position, ST_Shd whitelist,
+vMerge split), T9 pptx write remainder C5 (bullets, table-cell paragraphs, frame-ext
+honesty), T10 pptx hyperlink READ (capability `hyperlinks` Write→ReadWrite), T11
+chart-type refusal audit (docs-only; grounded record audit §13) — plus doc-sync (C7.md
+version reconciliation, AGENTS.md, CHANGELOG, this §18, gate-verified support-matrix).
+**The authoritative detailed record is audit-doc §14**
+(`docs/alignment-audit-2026-12-13.md` — per-task record, gate trajectory, the explicitly
+NOT-executable list, and out-of-scope observations); this section is the pointer +
+tree-level numbers only, in the §17 style. Final measured state (2026-12-21): workspace
+lib **2 986 / 0 / 2 ignored** (baseline 2 927), all-targets **3 616 / 0 / 3 ignored**,
+pyoracle **277** (baseline 248), capability matrix **87 rows** (two-way projection 87↔87
+green), `tools/parity_gate.sh` normal run **9/9**, goldens **12/12**; one transient
+workspace-lib flake was observed once during T9 verification (five subsequent runs clean,
+non-reproducing — audit §14.3). Nothing committed (repo convention); the 0.3.0 tag/publish
+remains the owner action, now also carrying the tranche.
