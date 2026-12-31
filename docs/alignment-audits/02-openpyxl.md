@@ -37,6 +37,12 @@ PYO = harness/pyoracle/test_write_parity.py; EXEC = crates/adapters-ooxml/src/ex
 
 ### 1a. Read / analysis
 
+> **UPDATE 2026-12-27:** rows R5/R6/R11/R12/R24/R34 below are **SUPERSEDED** —
+> fixed by audit Waves A–D and re-tested fixed with openpyxl read-backs in
+> `05-reverify-xlsx-2026-12-27.md` §2 (all five read-surface claims in §2.8:
+> sheet state + tabColor; SST rich runs; per-cell styles — "R12 is closed";
+> comments — "2026-12-13 R24 GAP closed"; core properties).
+
 | # | Feature | openpyxl API | stichos surface | Verdict | Evidence |
 |---|---------|--------------|-----------------|---------|----------|
 | R1 | Load workbook, sheets, order | `load_workbook`, `wb.sheetnames` | `read_xlsx` → Spreadsheet IR, document order | COVERED | XLSX:2708; probe: inspect kinds sheet:Data/Hidden/VeryHidden in order |
@@ -212,6 +218,15 @@ All under /tmp/opencode/alignment/. BIN = target/debug/stichos.
 | G18 | MINOR | External links, workbook properties (creator/title), named-style create: no read/write surface (R33/R34/C24). | Low priority: parse docProps/core.xml + externalLink presence; named-style op if demand. |
 | G19 | MINOR | `edit --kind comment` sugar refuses xlsx (honest, rc=1) while `apply set_cell_comment` works — asymmetric UX (probe 26). | Route the sugar to set_cell_comment for xlsx or document the split. |
 | G20 | INFO | `stichos validate` passes schema-invalid outputs (double-`<is>`, bad workbookProtection) — OPC-scope only (probe 20). | Optional: add a worksheet-schema well-formedness check (single `<is>`, attr whitelist) to validate. |
+
+> **Reader flag (2026-12-27):** the G12 row's citation "EXEC:604-607 comment
+> admits 'the commit's own diagnostics are not carried over'" is **stale** —
+> the A1 diagnostic-carry now exists at `executor.rs:475/617/759`; the
+> warning-drop mechanism is now locatable at the structural-op `local_diags`
+> (`xlsx_writer.rs:870-905`) and `finish_structural`
+> (`xlsx_writer.rs:7092-7103`, propagates Errors only). The behavior itself
+> (OOX-W-032 never reaches the CLI JSON) still holds — grounded record:
+> `05-reverify-xlsx-2026-12-27.md` §4 item 4.
 
 ### N/A / exceeds (not gaps)
 

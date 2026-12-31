@@ -214,7 +214,7 @@ The `stichos` binary. Entry point, clap parsing, subcommand dispatch, engine/ada
 |--------|---------|
 | `main` | CLI entry, 24-verb dispatch |
 | `inspect` / `region` / `render` / `diff_tool` / `doctor_tool` | Read-side verbs (doctor incl. PDF/A revalidation row) |
-| `apply_tool` / `sugar_edits` | `apply`, `edit` — surgical edits + sugar (tracked revisions default) |
+| `apply_tool` / `sugar_edits` | `apply`, `edit` — surgical edits + sugar (committed edits; tracked-revision markup only via track_insert/track_delete ops) |
 | `journal_tool` | `journal` / `revert` |
 | `annots` | `annots list` / `annots resolve` — PDF annotation enumeration and write-back |
 | `sign` | `sign` — PAdES-B-B sign-later |

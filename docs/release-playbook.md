@@ -149,6 +149,13 @@ This makes the release and all artifacts publicly visible.
 
 ## 4. How to Update Winget
 
+> **Policy (owner, 2026-12-14): no winget version bump or submission for any new
+> release until further notice.** The merged `OleReinartz.stichos` 0.2.2 package
+> ([winget-pkgs#454769](https://github.com/microsoft/winget-pkgs/pull/454769)) stays
+> as the published winget version. The release workflow only emits a draft manifest
+> artifact; it must not open a submission PR. The procedure below is retained for
+> when the owner lifts this hold.
+
 ### Winget submission
 
 After the release is published:

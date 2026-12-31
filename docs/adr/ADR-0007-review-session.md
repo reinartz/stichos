@@ -105,3 +105,17 @@ pub struct AuditEntry {
 - The server runs until explicitly closed or the session expires.
 - The review verb starts a temporary server, prints the URL, and blocks.
 - A separate `stichos review close` command can be used to terminate early.
+
+## Addendum (2026-12-20) — behavioral-claim correction (alignment-audit A9)
+
+The Context section's premise — "The agent writes tracked revisions (D7)" — did not match the
+shipped M2 behavior. Per the owner decision recorded in
+[`../alignment-audit-2026-12-13.md`](../alignment-audit-2026-12-13.md) §8.2 (A9, 2026-12-14):
+the default `apply`/`edit`/`apply_patch` path is a **committed direct edit**; tracked revisions
+are **opt-in** (the `revisions` verbs; create-as-revisions via `target` + `direct=false`). The
+D7 insert-scoped revision machinery exists and is tested — only the "writes tracked revisions
+by default" characterization was false.
+
+This ADR's decision is unaffected: the review-session model consumes whatever revisions exist
+in a document version, however they were created. The ADR body is left unmodified per ADR
+convention (no decision change; status is owner-only).
