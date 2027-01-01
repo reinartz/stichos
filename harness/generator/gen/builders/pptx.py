@@ -3,7 +3,15 @@
 
 import re
 
-from ..core import BuildResult, builder, pin_pptx_props, png_rgb_bytes, zip_read, zip_write
+from ..core import (
+    BuildResult,
+    FIXED_ZIP_DT,
+    builder,
+    pin_pptx_props,
+    png_rgb_bytes,
+    zip_read,
+    zip_write,
+)
 
 _CMT_NS = "http://schemas.microsoft.com/office/powerpoint/2012/main"
 _CMT_CT = "application/vnd.openxmlformats-officedocument.presentationml.comments+xml"
@@ -1558,4 +1566,349 @@ def multi_master(ctx, nnn):
     )
     return BuildResult(
         path=path, title=f"Multi master pptx {nnn:03d}", reference_text=ref, notes=notes
+    )
+
+
+_FIXED_ISO_TS = "2026-01-01T00:00:00Z"
+_ISO_TS_RE = rb"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z"
+
+
+def _sheet_of(entries, i: int) -> str:
+    import io
+    import zipfile
+
+    with zipfile.ZipFile(io.BytesIO(entries[f"ppt/embeddings/Microsoft_Excel_Sheet{i}.xlsx"])) as w:
+        return w.read("xl/worksheets/sheet1.xml").decode("utf-8")
+
+
+def _sst_of(entries, i: int) -> str:
+    import io
+    import zipfile
+
+    with zipfile.ZipFile(io.BytesIO(entries[f"ppt/embeddings/Microsoft_Excel_Sheet{i}.xlsx"])) as w:
+        return w.read("xl/sharedStrings.xml").decode("utf-8")
+
+
+def _core_of(entries, i: int) -> bytes:
+    import io
+    import zipfile
+
+    with zipfile.ZipFile(io.BytesIO(entries[f"ppt/embeddings/Microsoft_Excel_Sheet{i}.xlsx"])) as w:
+        return w.read("docProps/core.xml")
+
+
+def _pin_chart_workbooks(path) -> None:
+    """Rewrite every embedded chart workbook's wall clock (INV-4).
+
+    python-pptx's ChartXlsxWriter stamps each embedded workbook's inner
+    docProps/core.xml (dcterms:created/modified) with NOW; those parts are the
+    only wall-clock bytes inside an add_chart deck. Rewrite them to FIXED_DT
+    and re-serialize each inner zip deterministically (ZIP_STORED + fixed
+    date_time — same rule as normalize_zip, so the bytes do not depend on a
+    compressor) and the whole deck rebuilds byte-stable.
+    """
+    import io
+    import re
+    import zipfile
+
+    entries = zip_read(path)
+    pinned = 0
+    for name in entries:
+        if not (name.startswith("ppt/embeddings/") and name.endswith(".xlsx")):
+            continue
+        with zipfile.ZipFile(io.BytesIO(entries[name])) as inner:
+            parts = [(i.filename, inner.read(i.filename)) for i in inner.infolist()]
+        out = []
+        for part, data in parts:
+            if part.startswith("docProps/") and part.endswith(".xml"):
+                data = re.sub(_ISO_TS_RE, _FIXED_ISO_TS.encode(), data)
+            out.append((part, data))
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as zf:
+            for part, data in out:
+                zi = zipfile.ZipInfo(part, date_time=FIXED_ZIP_DT)
+                zi.compress_type = zipfile.ZIP_STORED
+                zi.create_system = 3
+                zi.external_attr = 0o644 << 16
+                zf.writestr(zi, data)
+        entries[name] = buf.getvalue()
+        pinned += 1
+    assert pinned > 0, "no embedded chart workbooks found to pin"
+    zip_write(path, entries)
+
+
+@builder("charts", "pptx")
+def charts(ctx, nnn):
+    """B4 (001) + D2 (002) chart fixtures: real chart parts reached through
+    slide relationships via python-pptx add_chart (the read-side ground truth
+    library), one chart per blank slide.
+
+    001 = clustered column + pie (the alignment audit's V11 class:
+    charts:Read overstated, Presentation.charts never populated); 002 extends
+    the chart-type spread (stacked area / doughnut / radar / XY scatter with
+    c:xVal caches / bubble with c:bubbleSize caches). Deterministic: core
+    properties pinned to the committed values (stichos-corpus,
+    2026-12-14T12:00:00Z) and the embedded workbooks' inner docProps
+    timestamps rewritten to FIXED_DT by _pin_chart_workbooks (python-pptx's
+    ChartXlsxWriter stamps them with wall clock); every other part is pure
+    python-pptx template output, so the deck rebuilds byte-stable.
+    """
+    import xml.etree.ElementTree as ET
+    from datetime import datetime
+
+    from pptx import Presentation
+    from pptx.chart.data import BubbleChartData, CategoryChartData, XyChartData
+    from pptx.enum.chart import XL_CHART_TYPE, XL_LEGEND_POSITION
+    from pptx.util import Inches
+
+    xy_families = (XL_CHART_TYPE.XY_SCATTER_LINES, XL_CHART_TYPE.BUBBLE)
+    if nnn == 1:
+        deck_title = "Charts corpus fixture 001"
+        # (chart type, frame (x, y, cx, cy) inches, legend position,
+        #  chart title, categories, [(series name, values) or (name, data)])
+        specs = [
+            (
+                XL_CHART_TYPE.COLUMN_CLUSTERED, (0.8, 0.8, 8, 5.6),
+                XL_LEGEND_POSITION.BOTTOM, "Quarterly Revenue vs Expenses",
+                ["Q1", "Q2", "Q3", "Q4"],
+                [("Revenue", (1850.25, 2140.5, 1975.75, 2380.0)),
+                 ("Expenses", (1420.0, 1585.5, 1510.25, 1690.75))],
+            ),
+            (
+                XL_CHART_TYPE.PIE, (1.5, 1, 6.5, 5),
+                XL_LEGEND_POSITION.RIGHT, "Market Share by Region",
+                ["Alpha", "Beta", "Gamma"],
+                [("Share", (0.42, 0.33, 0.25))],
+            ),
+        ]
+    else:
+        deck_title = "Charts corpus fixture 002"
+        specs = [
+            (
+                XL_CHART_TYPE.AREA_STACKED, (1, 1, 6, 4),
+                XL_LEGEND_POSITION.BOTTOM, "Stacked Area Totals",
+                ["Q1", "Q2", "Q3"],
+                [("North", (10.0, 20.0, 30.0)), ("South", (15.0, 25.0, 35.0))],
+            ),
+            (
+                XL_CHART_TYPE.DOUGHNUT, (1, 1, 5, 4),
+                XL_LEGEND_POSITION.LEFT, "Doughnut Share",
+                ["Alpha", "Beta", "Gamma"],
+                [("Share", (0.5, 0.3, 0.2))],
+            ),
+            (
+                XL_CHART_TYPE.RADAR, (1, 1, 5, 4),
+                XL_LEGEND_POSITION.TOP, "Radar Signal",
+                ["Mon", "Tue", "Wed", "Thu"],
+                [("Signal", (4.0, 7.0, 3.0, 5.0))],
+            ),
+            (
+                XL_CHART_TYPE.XY_SCATTER_LINES, (1, 1, 6, 4),
+                XL_LEGEND_POSITION.RIGHT, "Scatter Trajectory",
+                [],
+                [("Trajectory", ((1.0, 2.0, 3.0, 4.0), (2.0, 4.0, 9.0, 16.0)))],
+            ),
+            (
+                XL_CHART_TYPE.BUBBLE, (1, 1, 6, 4),
+                XL_LEGEND_POSITION.BOTTOM, "Bubble Sizes",
+                [],
+                [("Bubbles", ((1.0, 2.0, 10.0), (2.0, 4.0, 20.0), (3.0, 6.0, 30.0)))],
+            ),
+        ]
+
+    prs = Presentation()
+    for ct, geom, pos, title, cats, series in specs:
+        slide = prs.slides.add_slide(prs.slide_layouts[6])
+        if ct in xy_families:
+            cd = BubbleChartData() if ct == XL_CHART_TYPE.BUBBLE else XyChartData()
+            for name, payload in series:
+                ser = cd.add_series(name)
+                if ct == XL_CHART_TYPE.BUBBLE:
+                    for x, y, size in payload:
+                        ser.add_data_point(x, y, size)
+                else:
+                    xs, ys = payload
+                    for x, y in zip(xs, ys):
+                        ser.add_data_point(x, y)
+        else:
+            cd = CategoryChartData()
+            cd.categories = cats
+            for name, values in series:
+                cd.add_series(name, values)
+        x, y, cx, cy = geom
+        gf = slide.shapes.add_chart(ct, Inches(x), Inches(y), Inches(cx), Inches(cy), cd)
+        ch = gf.chart
+        ch.has_title = True
+        ch.chart_title.text_frame.text = title
+        ch.has_legend = True
+        # RIGHT is CT_LegendPos.val's library default, so python-pptx REMOVES
+        # the val attribute and the part carries an empty <c:legendPos/> — the
+        # quirk the b4/d2 oracles pin (the surface omits legend_pos there).
+        ch.legend.position = pos
+        ch.legend.include_in_layout = False
+
+    prs.core_properties.title = deck_title
+    prs.core_properties.author = prs.core_properties.last_modified_by = "stichos-corpus"
+    prs.core_properties.revision = 1
+    prs.core_properties.created = prs.core_properties.modified = datetime(
+        2026, 12, 14, 12, 0, 0
+    )
+    path = ctx.tmp / "fixture.pptx"
+    prs.save(path)
+    _pin_chart_workbooks(path)
+
+    # In-builder asserts: fail loudly if python-pptx ever changes the chart
+    # part layout this fixture's read-side oracles depend on.
+    entries = zip_read(path)
+    for i in range(1, len(specs) + 1):
+        assert f"ppt/charts/chart{i}.xml" in entries, f"chart{i} part missing"
+        assert (
+            f"ppt/embeddings/Microsoft_Excel_Sheet{i}.xlsx" in entries
+        ), f"chart{i} embedded workbook missing"
+        ET.fromstring(entries[f"ppt/charts/chart{i}.xml"].decode("utf-8"))
+        sheet = _sheet_of(entries, i)
+        assert '<c r="B2"' in sheet and "<v>" in sheet, f"chart{i} workbook cells lost"
+        core = _core_of(entries, i)
+        assert re.findall(_ISO_TS_RE, core) == [
+            b"2026-01-01T00:00:00Z",
+            b"2026-01-01T00:00:00Z",
+        ], f"chart{i} workbook wall clock not pinned"
+
+    def raw(chart_idx: int) -> str:
+        return entries[f"ppt/charts/chart{chart_idx}.xml"].decode("utf-8")
+
+    for i, (_ct, _geom, _pos, title, _cats, _series) in enumerate(specs, start=1):
+        x = raw(i)
+        # Titles are rich text (never strRef caches); series names carry caches.
+        assert f"<c:v>{title}</c:v>" not in x, f"chart{i} title must be rich text"
+        for name, _payload_or_values in _series:
+            assert f"<c:v>{name}</c:v>" in x, f"chart{i} series name cache lost: {name}"
+    if nnn == 1:
+        assert '<c:legendPos val="b"/>' in raw(1), "chart1 bottom legend lost"
+        assert "<c:legendPos/>" in raw(2), "pie RIGHT legendPos quirk lost"
+        assert '<c:grouping val="clustered"/>' in raw(1)
+        assert "<c:barDir" in raw(1) and "<c:pieChart>" in raw(2)
+        assert "<v>1850.25</v>" in _sheet_of(entries, 1)
+        assert "<v>0.42</v>" in _sheet_of(entries, 2)
+    else:
+        assert '<c:legendPos val="b"/>' in raw(1), "chart1 bottom legend lost"
+        assert '<c:legendPos val="l"/>' in raw(2), "chart2 left legend lost"
+        assert '<c:legendPos val="t"/>' in raw(3), "chart3 top legend lost"
+        assert "<c:legendPos/>" in raw(4), "scatter RIGHT legendPos quirk lost"
+        assert '<c:legendPos val="b"/>' in raw(5), "chart5 bottom legend lost"
+        assert '<c:grouping val="stacked"/>' in raw(1)
+        assert "<c:areaChart>" in raw(1) and "<c:doughnutChart>" in raw(2)
+        assert "<c:radarChart>" in raw(3) and "<c:scatterChart>" in raw(4)
+        assert "<c:bubbleChart>" in raw(5)
+        for i in (1, 2, 3, 5):
+            assert '<c:overlay val="0"/>' in raw(i), f"chart{i} legend overlay lost"
+        assert "<c:xVal>" in raw(4) and "<c:yVal>" in raw(4), "x/y caches lost"
+        assert "<c:bubbleSize>" in raw(5), "bubble-size cache lost"
+        assert "<v>10</v>" in _sheet_of(entries, 1) and "<v>35</v>" in _sheet_of(entries, 1)
+        assert ">North<" in _sst_of(entries, 1) and ">South<" in _sst_of(entries, 1)
+
+    # python-pptx read-back of the saved deck: the same view the pyoracle
+    # ground truth uses, so construction alone cannot drift from it.
+    p2 = Presentation(str(path))
+    got = [(shape.chart, slide) for slide in p2.slides for shape in slide.shapes if shape.has_chart]
+    assert len(got) == len(specs), f"expected {len(specs)} charts, got {len(got)}"
+    for (ch, _slide), (ct, _geom, pos, title, _cats, series) in zip(got, specs):
+        assert ch.chart_type == ct, f"{title}: chart type drift"
+        assert ch.has_title and ch.chart_title.text_frame.text == title
+        assert ch.has_legend and ch.legend.position == pos, f"{title}: legend drift"
+        plot = ch.plots[0]
+        sers = list(plot.series)
+        assert [s.name for s in sers] == [n for n, _ in series], f"{title}: series names"
+        for s, (_n, payload_or_values) in zip(sers, series):
+            if ct == XL_CHART_TYPE.BUBBLE:
+                assert list(s.values) == [p[1] for p in payload_or_values]
+            elif ct == XL_CHART_TYPE.XY_SCATTER_LINES:
+                assert list(s.values) == list(payload_or_values[1])
+            else:
+                assert list(s.values) == list(payload_or_values)
+
+    # reference_text: chart data in reading order per slide (title, series
+    # names, categories or x values, then values; scatter = x then y, bubble =
+    # x then y then sizes) — the committed convention, with the hand-made
+    # files' trailing newline preserved so rebuilds are byte-identical.
+    lines: list[str] = []
+    for ct, _geom, _pos, title, cats, series in specs:
+        lines.append(title)
+        lines.extend(name for name, _payload in series)
+        lines.extend(cats)
+        for _name, payload in series:
+            if ct == XL_CHART_TYPE.BUBBLE:
+                pts = payload
+                lines.extend(str(p[0]) for p in pts)
+                lines.extend(str(p[1]) for p in pts)
+                lines.extend(str(p[2]) for p in pts)
+            elif ct == XL_CHART_TYPE.XY_SCATTER_LINES:
+                xs, ys = payload
+                lines.extend(str(v) for v in xs)
+                lines.extend(str(v) for v in ys)
+            else:
+                lines.extend(str(v) for v in payload)
+    ref = "\n".join(lines) + "\n"
+
+    if nnn == 1:
+        notes = (
+            "B4 chart-read fixture (alignment audit V11: charts:Read overstated "
+            "— Presentation.charts was never populated). Two real chart parts "
+            "reached through slide relationships: chart1.xml = COLUMN_CLUSTERED "
+            "(c:barChart + c:barDir col + c:grouping clustered), title 'Quarterly "
+            "Revenue vs Expenses', legend bottom (c:legendPos b), series "
+            "Revenue/Expenses over categories Q1-Q4; chart2.xml = PIE, title "
+            "'Market Share by Region', series Share over categories "
+            "Alpha/Beta/Gamma with the legend RIGHT-set — python-pptx removes the "
+            "legendPos val attribute for its library default, so the pie "
+            "serializes an EMPTY <c:legendPos/> and the surface honestly omits "
+            "legend_pos for that chart (the b4 oracle pins this). Builder-produced "
+            "with python-pptx (the read-side ground truth library): core "
+            "properties pinned (title 'Charts corpus fixture 001', "
+            "creator/lastModifiedBy 'stichos-corpus', revision 1, "
+            "created/modified 2026-12-14T12:00:00Z) and the embedded workbooks' "
+            "inner docProps timestamps rewritten to FIXED_DT (python-pptx's "
+            "ChartXlsxWriter stamps them with wall clock), so rebuilds are "
+            "byte-stable and gen verify's determinism check applies. Every chart "
+            "value comes from the chart part's own caches (c:strCache/c:numCache); "
+            "the reader does not parse the embedded worksheets. reference_text "
+            "lists the fixture's chart data in reading order (chart titles, "
+            "series names, categories, raw cached values); the deck carries no "
+            "slide text shapes, so text-extraction harnesses see this data only "
+            "via the chart parts."
+        )
+    else:
+        notes = (
+            "B4 chart-read fixture 002 (D2): five chart parts on five blank "
+            "slides, extending the chart-type spread beyond 001's clustered "
+            "column + pie — chart1.xml = AREA_STACKED (c:areaChart, grouping "
+            "stacked, two series North/South over Q1-Q3, legend bottom "
+            "c:legendPos b), chart2.xml = DOUGHNUT (c:doughnutChart, series Share "
+            "over Alpha/Beta/Gamma, legend left c:legendPos l), chart3.xml = "
+            "RADAR (c:radarChart, series Signal over Mon-Thu, legend top "
+            "c:legendPos t), chart4.xml = XY_SCATTER_LINES (c:scatterChart with "
+            "c:xVal + c:yVal caches — the first corpus chart with numeric x "
+            "values), chart5.xml = BUBBLE (c:bubbleChart with c:xVal + c:yVal + "
+            "c:bubbleSize caches). Known quirk pinned by the d2 oracle: slide 4's "
+            "legend position is RIGHT, and python-pptx serializes that as an "
+            "EMPTY <c:legendPos/> element (no val attribute — library-default "
+            "attribute removal), so the surface honestly omits legend_pos for "
+            "that chart only. Builder-produced with python-pptx (the read-side "
+            "ground truth library): core properties pinned (title 'Charts corpus "
+            "fixture 002', creator/lastModifiedBy 'stichos-corpus', revision 1, "
+            "created/modified 2026-12-14T12:00:00Z) and the embedded workbooks' "
+            "inner docProps timestamps rewritten to FIXED_DT (python-pptx's "
+            "ChartXlsxWriter stamps them with wall clock), so rebuilds are "
+            "byte-stable and gen verify's determinism check applies. Every value "
+            "comes from the chart part's own caches (c:strCache/c:numCache); the "
+            "reader does not parse the embedded worksheets. reference_text lists "
+            "the fixture's chart data in reading order per slide (chart title, "
+            "series names, categories or x values, then values; for the "
+            "scatter/bubble charts the x values come first, then the y values, "
+            "then — bubble chart — the bubble sizes); the deck carries no slide "
+            "text shapes, so text-extraction harnesses see this data only via "
+            "the chart parts."
+        )
+    return BuildResult(
+        path=path, title=f"Charts pptx {nnn:03d}", reference_text=ref, notes=notes
     )
