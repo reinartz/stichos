@@ -93,12 +93,12 @@ BUDGET: dict[tuple[str, str], int] = {
     # Wave B (B4): real chart parts (chart1.xml clustered column + chart2.xml pie)
     # reached through slide relationships — the fixture class the alignment
     # audit's V11 finding needed (charts:Read overstated; Presentation.charts was
-    # never populated). Generated with python-pptx, frozen bytes (one-shot
-    # fixture like shared-strings: no BUILDERS entry, rebuild-determinism check
-    # skipped by design).
+    # never populated). Generated with python-pptx (the read-side ground truth
+    # library): the builder pins core properties AND rewrites the embedded
+    # workbooks' inner docProps timestamps (python-pptx's ChartXlsxWriter stamps
+    # them with wall clock), so rebuilds are byte-stable (INV-4).
     # D2: 002 extends the chart-type spread (stacked area / doughnut / radar /
-    # XY scatter with c:xVal caches / bubble with c:bubbleSize caches), same
-    # frozen-bytes rationale (embedded worksheets carry writer timestamps).
+    # XY scatter with c:xVal caches / bubble with c:bubbleSize caches).
     ("charts", "pptx"): 2,  # ✚ D2 pptx 1->2
     # D2: multi-master decks — two slide masters in one package (master2 +
     # cloned layout + theme2 via string-level zip surgery on a python-pptx

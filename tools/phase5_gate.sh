@@ -615,9 +615,9 @@ fi
 echo ""
 
 # ---------------------------------------------------------------------------
-# Gate 7: C7 v1.7.0 frozen additive
+# Gate 7: C7 >= 1.7.0 frozen additive
 # ---------------------------------------------------------------------------
-echo "=== 7. C7 v1.7.0 frozen additive ==="
+echo "=== 7. C7 >= 1.7.0 frozen additive ==="
 
 # 7a. Run C7 compliance tests
 echo "  Running: cargo test -p stichos-mcp --lib tests -- c7"
@@ -635,7 +635,7 @@ else
     fail "cargo test -p stichos-mcp all_tools count failed"
 fi
 
-# 7c. Check C7.md version is 1.5.0
+# 7c. Check C7.md version is >= 1.7.0
 if [ -f "docs/contracts/C7.md" ]; then
     C7_VERSION=$(grep -oP 'Version \| \K[0-9]+\.[0-9]+\.[0-9]+' docs/contracts/C7.md | head -1 || true)
     if [ -z "$C7_VERSION" ]; then
@@ -645,10 +645,10 @@ if [ -f "docs/contracts/C7.md" ]; then
         C7_VERSION=$(grep -oP 'Version \| ([0-9]+\.[0-9]+\.[0-9]+)' docs/contracts/C7.md | grep -oP '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
     fi
     if [ -n "$C7_VERSION" ]; then
-        if echo "$C7_VERSION" | grep -q "1\.7\.0"; then
+        if [ "$(printf '1.7.0\n%s\n' "$C7_VERSION" | sort -V | head -1)" = "1.7.0" ]; then
             pass "C7: version is ${C7_VERSION}"
         else
-            fail "C7: version is ${C7_VERSION}, expected 1.7.0"
+            fail "C7: version is ${C7_VERSION}, expected >= 1.7.0 (frozen additive)"
         fi
     else
         fail "C7: version header not found in docs/contracts/C7.md"
@@ -675,12 +675,12 @@ elif [ -f "docs/CHANGELOG.md" ]; then
     fi
 fi
 
-# 7e. Check spec.rs has 24 tools
+# 7e. Check spec.rs has 27 tools
 if [ -f "crates/mcp/src/spec.rs" ]; then
-    if grep -q "TOOLS\.len(), 24" crates/mcp/src/spec.rs 2>/dev/null; then
-        pass "crates/mcp/src/spec.rs references 24 tools"
+    if grep -q "TOOLS\.len(), 27" crates/mcp/src/spec.rs 2>/dev/null; then
+        pass "crates/mcp/src/spec.rs references 27 tools"
     else
-        fail "crates/mcp/src/spec.rs missing 24 tools count"
+        fail "crates/mcp/src/spec.rs missing 27 tools count"
     fi
 else
     fail "crates/mcp/src/spec.rs missing"
